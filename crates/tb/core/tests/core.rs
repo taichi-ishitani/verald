@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use verald_tb_core::prelude::*;
 use verald_tb_core::{Kind, Methodology};
 use verald_tb_runtime::testbench::Registered;
-use verald_tb_runtime::{Clock, Clocks, Signals, TestError};
+use verald_tb_runtime::{Clock, Clocks, Ports, TestError};
 use veryl_component::Value;
 use veryl_component::testing::MockSim;
 

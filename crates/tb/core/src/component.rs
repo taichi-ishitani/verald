@@ -429,7 +429,7 @@ impl Scope {
     }
 }
 
-verald_tb_runtime::__registered_signals!(Scope);
+verald_tb_runtime::__registered_ports!(Scope);
 
 macro_rules! logging {
     ($ty:ty) => {

@@ -7,7 +7,7 @@ use std::cell::RefCell;
 
 use veryl_component::{ClockPort, InputPort, MemberPort, ModportRef, OutputPort, ResetPort};
 
-use super::{HostError, Signals};
+use super::{HostError, Ports};
 
 enum Entry {
     Clock(ClockPort),
@@ -292,20 +292,20 @@ pub fn output(path: &str) -> Result<OutputPort, HostError> {
     }
 }
 
-/// The test module's registrations as `Signals`: what the layers above
+/// The test module's registrations as `Ports`: what the layers above
 /// bind through.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Registered;
 
-impl Signals for Registered {
+impl Ports for Registered {
     type Members = ModportRef;
     fn modport(&self, name: &str) -> Result<ModportRef, HostError> {
         modport(name)
     }
-    fn input(&self, path: &str) -> Result<InputPort, HostError> {
+    fn input_port(&self, path: &str) -> Result<InputPort, HostError> {
         input(path)
     }
-    fn output(&self, path: &str) -> Result<OutputPort, HostError> {
+    fn output_port(&self, path: &str) -> Result<OutputPort, HostError> {
         output(path)
     }
     fn clock_port(&self, name: &str) -> Result<ClockPort, HostError> {

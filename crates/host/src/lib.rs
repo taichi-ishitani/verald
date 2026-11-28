@@ -13,7 +13,6 @@
 
 mod component;
 mod registry;
-mod signal;
 
 use std::cell::{Cell, RefCell};
 use std::fmt;
@@ -24,8 +23,13 @@ pub use veryl_component::{
 };
 
 pub use registry::Registered;
-pub use signal::{
-    InputOnly, InputSignal, MemberSource, ModportRead, OutputSignal, SignalValue, Signals,
+/// Typed variables and modports are the component SDK's: a value of a
+/// packed type (`Packed`), an input read as one and an output driven from
+/// one (`InputVariable`, `OutputVariable`), and a struct of a modport's
+/// members (`#[modport]`, or one `import!` generates), bound from a member
+/// source.
+pub use veryl_component::{
+    InputOnly, InputVariable, MemberSource, Modport, OutputVariable, Packed, modport,
 };
 
 /// The test module's registrations, closed by `start`.
@@ -34,6 +38,27 @@ pub mod registrations {
         Registered, clock, clocks, input, instance_paths, modport, output, reset, resets,
         set_clock, set_input, set_modport, set_output, set_reset, started,
     };
+}
+
+/// Where names bind, resolved to ports only. Which names exist is decided
+/// by the implementer: the runtime's registrations (`Start`, the
+/// methodology's `Scope`), later an instance's ports and observed signals.
+pub trait Ports {
+    /// What a modport's name resolves to: the component SDK's member
+    /// source, which its `Modport::bind` takes.
+    type Members: MemberSource;
+    /// The modport registered as `name`.
+    fn modport(&self, name: &str) -> Result<Self::Members, HostError>;
+    /// The signal read at `path`: a signal of its own, or an interface's
+    /// member (`"bus.done"`).
+    fn input_port(&self, path: &str) -> Result<InputPort, HostError>;
+    /// The signal driven at `path`: a signal of its own, or an interface's
+    /// member (`"bus.start"`).
+    fn output_port(&self, path: &str) -> Result<OutputPort, HostError>;
+    /// The clock at `name` (an interface's clock member as `"bus.clk"`).
+    fn clock_port(&self, name: &str) -> Result<ClockPort, HostError>;
+    /// The reset at `name` (an interface's reset member as `"bus.rst"`).
+    fn reset_port(&self, name: &str) -> Result<ResetPort, HostError>;
 }
 
 /// A layer the hooks are dispatched to: the runtime, later the assertions.
@@ -129,7 +154,6 @@ pub mod entry {
         dispatch: impl FnOnce() -> Result<(), HostError>,
     ) -> veryl_component::Result<()> {
         init();
-        FOUR_STATE.set(ctx.is_4state());
         event(ctx, || {}, dispatch)
     }
 
@@ -220,8 +244,6 @@ thread_local! {
     /// Whether the simulation has failed: `fail` called, or a subscriber's
     /// error returned from a hook.
     static FAILED: Cell<bool> = const { Cell::new(false) };
-    /// Whether the simulation is four-state, taken at `on_init`.
-    static FOUR_STATE: Cell<bool> = const { Cell::new(false) };
     /// The runtime arguments, taken at `create`.
     static RUNTIME_ARGS: RefCell<Vec<RuntimeArg>> = const { RefCell::new(Vec::new()) };
     /// The resets tracked (`track_reset`), and whether each is in force.
@@ -387,69 +409,60 @@ fn with_ctx<R>(f: impl FnOnce(&mut SimCtx) -> R) -> Option<R> {
     }
 }
 
-fn outside(what: &str) -> ! {
-    panic!("{what} is only possible within a simulator hook")
+/// Runs `f` with the simulator's context of the hook being run, for the
+/// component SDK's calls taking it (a modport's `load` and `store`).
+/// Panics outside a hook.
+pub fn with_sim<R>(f: impl FnOnce(&mut SimCtx) -> R) -> R {
+    with_ctx(f).unwrap_or_else(|| outside("reaching the simulator"))
 }
 
-/// The number of 64-bit words holding `width` bits.
-pub fn words_for(width: u32) -> usize {
-    (width as usize).div_ceil(64).max(1)
-}
-
-/// The words of an input read through the host with its X/Z mask, X and Z
-/// as 0: a four-state run, where a port's buffer holds Z as a 1 and only
-/// the mask tells it.
-fn read_two_state(ctx: &mut SimCtx, port: InputPort, out: &mut [u64]) {
-    let value = ctx.read(port);
-    let mask = value.mask_xz();
-    for (i, (out, word)) in out.iter_mut().zip(value.as_slice()).enumerate() {
-        *out = word & !mask.get(i).copied().unwrap_or(0);
+/// Reads with `f` in the hook being run (a modport's `load`, or `load_<x>`
+/// for one member); a value that does not convert (no value of an enum)
+/// fails the test, naming `what`.
+pub fn read_modport(what: &str, f: impl FnOnce(&mut SimCtx) -> veryl_component::Result<()>) {
+    if let Err(error) = with_sim(f) {
+        fail(&format!("reading `{what}`: {error:#}"));
     }
 }
 
-/// The value of an input up to 64 bits wide before the current edge, X and
-/// Z as 0. Read through the port's buffer without a host call in a
-/// two-state run.
-pub fn read_u64(port: InputPort) -> u64 {
-    with_ctx(|ctx| {
-        if FOUR_STATE.get() {
-            let mut word = [0];
-            read_two_state(ctx, port, &mut word);
-            word[0]
-        } else {
-            ctx.read_u64(port)
-        }
-    })
-    .unwrap_or_else(|| outside("reading a signal"))
+/// Reads every input of `modport` in the hook being run.
+pub fn load_modport<M: Modport>(modport: &mut M, what: &str) {
+    read_modport(what, |ctx| modport.load(ctx));
 }
 
-/// The words of an input (least significant first) before the current
-/// edge into `out`, which holds at least `words_for(width)` words; X and Z
-/// as 0. Read through the port's buffer without a host call in a two-state
-/// run.
-pub fn read_words(port: InputPort, out: &mut [u64]) {
-    with_ctx(|ctx| {
-        if FOUR_STATE.get() {
-            read_two_state(ctx, port, out);
-        } else {
-            ctx.read_words(port, out);
-        }
-    })
-    .unwrap_or_else(|| outside("reading a signal"))
+/// Drives the outputs of `modport` changed since they were last driven.
+pub fn store_modport<M: Modport>(modport: &mut M) {
+    with_sim(|ctx| modport.store(ctx));
 }
 
-/// Drives an output up to 64 bits wide; the value reaches the design at the
-/// current edge. Written into the port's buffer without building a `Value`;
-/// X and Z are not driven.
-pub fn write_u64(port: OutputPort, word: u64) {
-    with_ctx(|ctx| ctx.write_u64(port, word)).unwrap_or_else(|| outside("writing a signal"))
+/// Reads `variable` into `value` in the hook being run; a value that does
+/// not convert (no value of an enum) fails the test, naming `what`, and
+/// leaves `value` as it was.
+pub fn load_variable<T: Packed>(variable: &InputVariable<T>, value: &mut T, what: &str) {
+    match with_sim(|ctx| variable.read(ctx)) {
+        Ok(read) => *value = read,
+        Err(error) => fail(&format!("reading `{what}`: {error:#}")),
+    }
 }
 
-/// Drives an output from its words (least significant first, at least
-/// `words_for(width)` of them); the value reaches the design at the current
-/// edge. X and Z are not driven.
-pub fn write_words(port: OutputPort, words: &[u64]) {
-    with_ctx(|ctx| ctx.write_words(port, words)).unwrap_or_else(|| outside("writing a signal"))
+/// Drives `value` on `variable` if it differs from the value last driven.
+pub fn store_variable<T: Packed + Clone + PartialEq + Default>(
+    variable: &mut OutputVariable<T>,
+    value: &T,
+) {
+    with_sim(|ctx| variable.store(ctx, value));
+}
+
+/// Drives `value` on `variable` whatever was last driven.
+pub fn force_variable<T: Packed + Clone + PartialEq + Default>(
+    variable: &mut OutputVariable<T>,
+    value: &T,
+) {
+    with_sim(|ctx| variable.force(ctx, value));
+}
+
+fn outside(what: &str) -> ! {
+    panic!("{what} is only possible within a simulator hook")
 }
 
 /// The current simulation time; 0 outside a hook.

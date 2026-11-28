@@ -3,7 +3,7 @@
 
 use std::cell::RefCell;
 
-use verald_host::{self as host, HookSubscriber, HostError, Signals};
+use verald_host::{self as host, HookSubscriber, HostError, Ports};
 use veryl_component::Value;
 use veryl_component::testing::MockSim;
 

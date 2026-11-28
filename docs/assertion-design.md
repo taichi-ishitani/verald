@@ -1,7 +1,7 @@
 # Assertions: design study
 
-> **Status:** a design, implemented in part (see
-> [Proof of concept](#proof-of-concept)): assertion blocks with
+> **Status:** a design, implemented in part, in `crates/assertion` and
+> used in `examples/regblock`: assertion blocks with
 > properties over cycles (`seq!` with `delay`, `let`, `wait`, `happen`,
 > `repeat`, `throughout`, `until` and `ended`, implication by `if`,
 > `eventually`, `never`, `past` and the functions on values), the reports
@@ -25,7 +25,6 @@
 - [Evaluation in the simulator](#evaluation-in-the-simulator)
 - [Failures and reporting](#failures-and-reporting)
 - [Changes to Veryl](#changes-to-veryl)
-- [Proof of concept](#proof-of-concept)
 - [Formal verification: a later study](#formal-verification-a-later-study)
 - [Deferred items](#deferred-items)
 - [Decisions and rejected alternatives](#decisions-and-rejected-alternatives)
@@ -170,10 +169,12 @@ impl BridgeAssertions {
   [modport-clocking-design.md](modport-clocking-design.md#clock-and-reset-as-fields)).
 - Signal fields are named in property bodies by their bare names; auxiliary
   state through `self`.
-- Field types are those of clocking blocks (`SignalValue`): `bool`, the
-  unsigned integers up to `u128` and `BigUint`. Signals are two-state for
-  now (see
-  [host-layer-design.md](host-layer-design.md#two-state-signals-first)).
+- The struct comes before its impl, in the same module: the impl's
+  expansion learns from the struct's which bare names are signals.
+- Methods of the impl may call each other.
+- Field types are those of clocking blocks, the component SDK's `Packed`
+  types (see
+  [host-layer-design.md](host-layer-design.md#values-and-typed-variables)).
 
 ## Temporal syntax
 
@@ -457,10 +458,11 @@ is not involved. The expansion:
   taken at the call (`data` in `stable_until_ready` is the data of the
   cycle after the condition);
 - **renames local `let`s** so that they do not collide where expanded;
-- **rejects recursion**;
+- **rejects recursion**, direct or not, and a named item used outside a
+  property;
 - **checks the arguments' types** against the signature, by bindings
   generated only for the check; the signature is plain Rust, so
-  rust-analyzer sees it.
+  rust-analyzer sees it, and a type error points at the argument.
 
 Only the same impl's are visible: a proc macro sees its own tokens alone.
 Reuse beyond it is by assertion blocks as types (see
@@ -470,10 +472,10 @@ Reuse beyond it is by assertion blocks as types (see
 
 Property `and` / `or` (two asserts do for `and`; `or` is rare), SVA's
 `if`/`else` property, `intersect`, `within`, `first_match`, non-consecutive
-repetition (`[=n]`). The subset is to be
-confirmed. Sequences written as `;`-separated statements, beside `seq!`,
-are left out until long sequences show the need: adding a second form
-later breaks nothing, while removing one would.
+repetition (`[=n]`), added as uses show the need. Sequences written as
+`;`-separated statements, beside `seq!`, are left out until long sequences
+show the need: adding a second form later breaks nothing, while removing
+one would.
 
 ## Semantics
 
@@ -490,9 +492,7 @@ The semantics are SVA's (IEEE 1800, chapter 16) except where noted.
   is written or looked at. A block without a reset is never disabled. Properties of another clock
   domain go in another block; a property cannot override its block's clock.
 - **Reset** (`disable iff`): while the reset is asserted, attempts are
-  dropped and no attempts start. Whether a synchronous reset reaches the
-  component at its assertion as an asynchronous one does (`on_reset`) is to
-  be checked.
+  dropped and no attempts start.
 - **Strength**: sequences in an expectation are weak, as in SVA:
   in `if req { seq!(wait(ack)); }`, an attempt whose `ack` has not come is
   left incomplete. At the end of the simulation, attempts still running are
@@ -516,7 +516,9 @@ The semantics are SVA's (IEEE 1800, chapter 16) except where noted.
   counts too.
 - **`ended(s)`** is true at a cycle where a match of `s` ends, whenever
   that match started, as SVA's `s.triggered` (`.ended` in its earlier
-  versions).
+  versions). Its sequence runs apart from the attempts, so it reads no
+  `let` and holds no `ended`; outside a property (hooks, helpers) it is an
+  error.
 - **`repeat` is consecutive, `happen` intermittent.** `repeat(3, rose(a))`
   asks for three rises in three consecutive cycles, which a one-bit signal
   cannot do (a rise needs the cycle before at 0), so it never matches;
@@ -528,11 +530,10 @@ The semantics are SVA's (IEEE 1800, chapter 16) except where noted.
   [An empty repetition is skipped](#an-empty-repetition-is-skipped).
 - **`rose` / `fell`** look at the least significant bit, as `$rose` and
   `$fell` do.
-- **X and Z read as 0** (deviation from SV). Fields are converted as
-  clocking blocks convert them, so `a == b` with an X in `a` may be true
-  where SV's would be X (false as a condition). Checks for unknown values
-  (`!data.is_unknown()`) wait for four-state fields, deferred with the
-  host layer's.
+- **X and Z read as 0** (deviation from SV; see
+  [host-layer-design.md](host-layer-design.md#two-state-signals-first)):
+  `a == b` with an X in `a` may be true where SV's would be X. Checks for
+  unknown values (`!data.is_unknown()`) wait for four-state fields.
 
 ## Auxiliary logic
 
@@ -577,9 +578,9 @@ Members bind by name, as clocking blocks' fields do, with the widths
 checked against the field types when bound; a map, where given, overrides
 some of the names. Binds of the same name at the same instance are an
 error (the name is the block's unless given); reports name a bind by its
-name and instance path (`FifoAssertions@dut0`). The proof of concept binds
-through the test module's methods only, by member names; the
-configuration file comes later.
+name and instance path (`FifoAssertions@dut0`). Binding is through the
+test module's methods only for now, by member names; the configuration
+file comes later.
 
 ### The test module's signals
 
@@ -624,9 +625,6 @@ module fifo_test {
   See [One component](#one-component-with-or-without-the-testbench).
 - Signals reached this way are the test module's, which connect to the
   DUT's ports: enough for assertions on a DUT's inputs and outputs.
-- It relies on references passed to component methods
-  ([veryl-lang/veryl#3701](https://github.com/veryl-lang/veryl/pull/3701)),
-  so it runs on Veryl's master with `veryl +local`.
 - Blocks are bound when the component starts, once the registrations and
   the configuration are complete. `export!` lists the blocks a component
   has; where they bind is not in it.
@@ -661,57 +659,22 @@ struct FifoAssertions {
   declared as an array at the top level instead.
 - `proto` modules cannot be targets: they do not exist in a simulation.
 - Signals are first bound at run time, by name. Later the struct is
-  generated by a build script from metadata Veryl emits, so that names and
-  widths are checked by rustc and completed by rust-analyzer.
+  generated from a description Veryl emits of the module's ports and
+  observed signals, as `import!` does for an interface's modports, so
+  that names and widths are checked by rustc.
 
 ## Sharing the host layer
 
-Clocking blocks and assertions both read the design's signals. What they
-share is not clocking's mechanism (`tick`, the waits, driving outputs) but
-what talks to Veryl's host API: the host layer, a crate of its own below
-the runtime and the assertions, specified in
-[host-layer-design.md](host-layer-design.md). It is separated from the
-runtime before the proof of concept, which is built on it.
-
-What the assertions take from it:
-
-- `Signals` and `MemberSource`: an assertion block's binding is generated
-  over `S: Signals`, so it binds to the test module's registrations (the
-  proof of concept) and later to an instance's probes, unchanged;
-- `InputSignal<T>`, `SignalValue` and the direct reads: assertions read
-  every field at every edge, through the staged buffers' pointers, without
-  a host call;
-- `ModportRead` and `InputOnly`, generated by `#[modport]`;
-- the services (`fail`, `log`, `time`, `fired`, the reset state);
-- `HookSubscriber`, from the proof of concept on: the assertions are a
-  subscriber of the hooks, evaluating synchronously, without the runtime.
-
-What the layer is to gain before the proof of concept:
-
-- **`export!` over a list of subscribers**
-  ([host-layer-design.md](host-layer-design.md#exporting-a-component)):
-  one component holding the testbench, the assertions, or both, the hooks
-  dispatched to them in order (assertions first).
-- **The registrations in the layer**: the table of names to ports
-  (`set_clock`, `set_reset`, `set_modport`, `set_input`, `set_output`)
-  and its `Signals`, moved from the runtime, so that a component without
-  the testbench has them too. What a name means beyond a port (`Clock` and
-  `Reset`, which tasks wait on) stays in the runtime, over the layer's
-  table.
-- **The start, as an event of the layer**: the test module's `start`
-  ends the registrations; the subscribers are told (to bind, and the
-  runtime to run its test). Without the testbench, `start` takes no test
-  name.
-- **A failure known to the layer**: a subscriber's failure is recorded, so
-  that the runtime, at the end, does not report the finish it caused as
-  an unexpected one.
+Assertion blocks read the design's signals through the host layer
+([host-layer-design.md](host-layer-design.md)), as clocking blocks do:
+they share its types and services, not clocking's mechanism (`tick`, the
+waits, driving outputs).
 
 ### Reusing users' modport structs
 
 A `#[modport]` struct a testbench declares for its monitor (all members
 `#[input]`) is used as it is in an assertion block, so an interface's
-signals are declared once (`#[modport]` itself is described in
-[modport-clocking-design.md](modport-clocking-design.md#typed-modports)):
+signals are declared once (`#[modport]` is the component SDK's):
 
 ```rust
 #[modport]
@@ -764,29 +727,12 @@ is rejected in an assertion block.
 
 ## Evaluation in the simulator
 
-What exists, in Veryl's simulator (`crates/simulator/src/component`):
-
-- A component's inputs are staged before the flip-flops commit and its
-  hooks run after (`stage_inputs`, `fire`): the values before the edge, as
-  SVA samples.
-- An input's source is either a direct pointer to the variable's storage
-  or an expression.
-- `on_clock` / `on_reset` run for the events a component listens to;
-  `fired_clock` tells which.
-
+A component's hooks run after the edge with the values from before it,
+as SVA samples (see [host-layer-design.md](host-layer-design.md#hooks)).
 One component holds every assertion block and evaluates all of them in one
 hook call per event, rather than one call per bound instance, so the cost
 across the C ABI is per edge, not per instance. The properties are state
 machines stepped synchronously at each edge.
-
-From the proof of concept on, the assertions are a subscriber of the host
-layer's hooks (see [host-layer-design.md](host-layer-design.md#hooks)), not
-tasks of the runtime: at `on_clock`, each block whose clock fired reads the
-sampled values, steps its properties and runs `#[on_clock]`; at `on_reset`,
-a block whose reset fired drops its attempts and re-initializes its
-auxiliary state; at `on_finish`, incomplete attempts and cover counts are
-reported. Bound instances on module instances, later, are evaluated the
-same way.
 
 ### Attempts as bit sets
 
@@ -829,27 +775,29 @@ cannot be told from one whose branches live on in the same bits. Also
 rejected: branches kept one by one in a list as the only form, which
 needs a copy per fork and a merge by comparison where bit operations do.
 
-Possible optimizations:
-
-- Staging only the inputs bound to the event that fired (today every input
-  is staged before every hook).
-- Reading, while no attempt of a property is running, only what the first
-  cycle of its condition needs, as the wait macros read only what their
-  condition names.
+A possible optimization: reading, while no attempt of a property is
+running, only what the first cycle of its condition needs, as the wait
+macros read only what their condition names.
 
 ## Failures and reporting
 
 - Failures are reported through the existing services (`fail`, `log`), as
-  Verald's errors: the property, the block, the simulation time and the
-  attempt's start time.
+  Verald's errors: the property, the block, the simulation time, the
+  expectation as written, and the attempt's start when it started at an
+  earlier edge.
 - **A failure ends the test.** A limit on the number of failures is
   deferred; it would use the reporting's `max_errors`.
-- At the end: incomplete attempts and cover counts.
+- At the end (`on_finish`, not on a poisoned component): each
+  expectation's attempts still running are logged as incomplete (how
+  many, and the earliest start); a strong one's (`eventually`) fail the
+  test instead, unless it failed already: a test ended by a failure cuts
+  them short, so they are logged as incomplete too. Cover counts come
+  with `#[cover]`.
 
 ## Changes to Veryl
 
-None for the proof of concept beyond veryl-lang/veryl#3701 and #3717. For
-assertions on module instances:
+None for assertions on the test module's signals. For assertions on
+module instances:
 
 - **Analysis metadata**: per module definition, its ports, top-level
   variables and interface members, their types and widths, and the kinds of
@@ -867,127 +815,6 @@ assertions on module instances:
     top-level variables always kept in storage.
 
 Veryl's `bind` is not involved: the component reads the signals itself.
-
-## Proof of concept
-
-Scope:
-
-- one component, with the testbench or without it, through `export!`
-  over subscribers;
-- assertion blocks on the test module's signals, bound at instance paths
-  among the registrations, which the host layer keeps, with
-  `bind_to_instance` (`Verald.toml` comes later);
-- the temporal syntax above, compiled through the property IR into state
-  machines;
-- auxiliary state with `#[on_clock]` and `check!`;
-- failures ending the test.
-
-Implemented so far (`crates/assertion`, `examples/regblock`):
-
-- `#[assertions]` on the struct and the impl. The struct's signal fields
-  move to a generated signals struct, sampled at each edge; the fields left
-  are the auxiliary state (`Default`, re-initialized at a reset). The
-  struct's expansion defines a `macro_rules!` carrying the signals' names,
-  through which the impl's goes, so that bare names are rewritten into the
-  sampled values: **the struct comes before its impl, in the same module**.
-- Properties: `if` conditions without `else`, `let`s, and expectations,
-  every one of which must hold; a failure names the expectation as
-  written, and the attempt's start when it started at an earlier edge.
-- `seq!` with booleans, `delay(n)`, `delay(m..=n)`, `delay(m..)`,
-  `let name: T = x`, `wait(b)`, `happen(n, b)` (and ranges), `repeat(n, s)`
-  (and ranges), `throughout(a, s)`, and `ended(s)` as a boolean anywhere in
-  a property; as an expectation ending a body and as an `if`'s condition
-  (every match evaluates the body). A statement holding a `seq!` ends its
-  block. `repeat`'s and `happen`'s ranges may start at 0: none at all
-  skips the element (see [An empty repetition is skipped](#an-empty-repetition-is-skipped));
-  a count alone is 1 or more. `until(a, b)` is an element as well as a
-  property ending a body. `#[cover]` is an error (deferred).
-- `#[sequence]` and `#[property]` (see
-  [Named sequences and properties](#named-sequences-and-properties)),
-  expanded where used, before the NFA is built: a sequence's call is an
-  element (in `seq!`, or as a sequence argument), a property's call a
-  statement of a body. Arguments are substituted for the parameters as
-  tokens (in parentheses unless an operand of their own, such as a name, a
-  field or a call), not where a name is a field or a path's segment; the
-  body's `let`s are renamed per expansion; recursion, direct or not, is an
-  error, as is a named item used outside a property. The types are checked
-  by binding each argument, by reference, to a variable of its
-  parameter's type, in `if false` (checked by rustc, never evaluated: an
-  argument is evaluated where the body refers to it, not at the call): a
-  type error points at the argument and notes the parameter's type. A named
-  property that takes time (directly or through another) ends its body as
-  a `seq!` does.
-- `eventually(x)` and `never(s)` end a body. `eventually` is an
-  expectation `delay(0..) -> x`, strong; `never` a condition sequence of
-  its own whose match fails the property, reported with the attempt's
-  start.
-- At the end of the test (`on_finish`, not on a poisoned component), each
-  expectation's attempts still running are logged as incomplete (how
-  many, and the earliest start); a strong one's (`eventually`) fail the
-  test instead, unless it failed already: a test ended by a failure cuts
-  them short, so they are logged as incomplete too.
-- The engine as in [Attempts as bit sets](#attempts-as-bit-sets): each
-  `seq!` is built into an NFA whose states are points within a cycle,
-  linked within the cycle (a condition, a `let`), to the next edge (a
-  tick), or by a delay's chain of states. The macro generates a method per
-  state, visiting it at an edge, and one per `seq!` visiting the states a
-  branch occupies; the states are a bit set of `ceil(states / 64)` words.
-  A delay's range takes one state per cycle, moved on by an edge as a
-  one-bit shift of the words, so a long range costs its words, not its
-  states (no counter: a thread may enter one delay at several cycles).
-  `wait` and `happen` loop on a state until their condition holds;
-  `repeat` copies its sequence up to its count (an unbounded one loops on
-  its last copy), a `let` in it shared by the copies; `throughout` adds its
-  condition to every state and delay inside. Condition threads with equal
-  states and `let`s merge, keeping the earliest start; an expectation's
-  attempt holds one bit set per value of its `let`s, and attempts with
-  equal ones merge; a branch reaching a match by several paths counts once.
-  At an edge the `ended` matchers are stepped first, then the `seq!`s from
-  the last to the first, then the body, so what starts at an edge is not
-  stepped again there.
-- `ended(s)`: a matcher of its own per use, started at every edge and
-  stepped as a condition sequence; its result at the edge is passed to
-  every generated method. Its sequence runs apart from the attempts, so it
-  reads no `let` and holds no `ended`; elsewhere than in a property
-  (hooks, helpers) it is an error.
-- Errors point at what the user wrote: the code the macros write in
-  place of a name (a signal's read, a `let`'s, a check's reference) has
-  spans in the macro's context, so that its names resolve and its
-  parentheses are not linted, located at the user's name
-  (`Span::located_at`), so that rustc points a type error there. Which
-  span rustc reports is not guaranteed; if it changes, errors fall back to
-  the `#[assertions]` attribute, with nothing else affected.
-- `past(x)`, `past(x, n)`, `rose`, `fell`, `stable`, `changed` over the
-  samples of earlier edges (a ring of `n + 1` signals structs, moved on
-  at each edge by `on_clock` and, in reset, `on_reset`); `onehot`, `onehot0`, `countones` as functions on
-  `verald_assertion::Bits` (in `verald::prelude`).
-- `#[on_clock]` and `#[on_reset]` hooks, run after the properties;
-  `check!` in them, an error elsewhere.
-- Methods of the impl may call each other; the samples (and a hook's
-  report) are passed on as hidden arguments.
-- `bind_to_instance(path, block)`, wildcards included;
-  `bind_to_module` is an error saying it is not supported yet.
-- `verald::export!` with `assertions = [..]`, with the testbench or alone;
-  the subscriber is dispatched before the testbench.
-- `examples/regblock`: the same block (`regblock_assertions::BusAssertions`,
-  in a library crate shared by two components, over the VIP crate's
-  monitor modport) beside the testbench, and alone in a test
-  module driving the bus itself. The protocol is written with `seq!` and
-  `past`/`stable`; the registers' contents with auxiliary state and
-  `check!`. Bugs injected for a check (a master not holding its request,
-  wrong read data, `rvalid` after a write or never) were caught.
-
-Checked while building it:
-
-- `#[test]` modules' signals stay readable: the block reads the bus through
-  the monitor modport the test module registers;
-- a failure is reported as the assertion's (the property, the bind, the
-  time and the expectation), and the testbench does not report the finish
-  it causes as unexpected;
-- when `on_reset` runs: at each edge of a reset the testbench holds
-  (`$tb::reset_gen`), synchronous or asynchronous, in place of `on_clock`
-  (see [host-layer-design.md](host-layer-design.md#the-state-of-a-reset));
-  not checked yet: a reset the design drives.
 
 ## Formal verification: a later study
 
@@ -1092,16 +919,13 @@ for quick checks.
 ## Deferred items
 
 - Formal verification (see [above](#formal-verification-a-later-study)).
-- The subset of temporal operators.
-- **Reusing assertion blocks** (next after the first version), as SVA's
-  checkers bound in several places: an assertion block is a Rust type, so
-  the same block is instantiated for several interfaces, from a shared
-  crate too (a VIP's). Binding one block several times, and maps of its
-  members, come with the first version (see
-  [Binding to the design](#binding-to-the-design)). Needed for
-  interfaces of other widths: generic blocks and modport structs, which
-  `#[modport]` rejects today (`check_plain` in the macros' codegen), or
-  fields of `BigUint` at a cost in speed.
+- The operators left out of the first version (see
+  [Not in the first version](#not-in-the-first-version)).
+- **Reusing assertion blocks for interfaces of other widths**: an
+  assertion block is a Rust type, bound several times and shared from a
+  crate (a VIP's) already; other widths need generic blocks and modport
+  structs, which the SDK's `#[modport]` rejects today (a change to the
+  SDK), or fields of `BigUint` at a cost in speed.
 - Named sequences and properties across impls and crates (a library of
   protocol sequences): a proc macro sees its own tokens only, so either
   definitions expanded into `macro_rules!` that pass their tokens on
@@ -1118,7 +942,8 @@ for quick checks.
 - Assertions on module instances, with the host API and metadata above
   (`bind_to_module`, `[[modules]]` and `connections` in
   [config-design.md](config-design.md) are reserved for them).
-- Structs generated from metadata.
+- Structs generated from metadata for module instances (their ports and
+  observed signals; an interface's modports come from `import!`).
 - Emitting SVA from the property IR.
 
 ## Decisions and rejected alternatives
@@ -1264,28 +1089,6 @@ in the same expressions (`count * 2 == x`), and ranges need parentheses
 (`busy * 1..` is `(busy * 1)..` in Rust). `repeat(n, s)` stays the one way
 to write a repetition.
 
-### `implies`, not `then`
-
-Considered for the separator (in the forms that have one): `then` suggests
-"afterwards", inviting `a then b` to be read as `|=>`, and a sequence
-`a then b` cannot be told from an implication.
-
-### Blocks rather than closures
-
-(Superseded by `seq!`: sequence arguments are now one element or a
-`seq!`. Kept for the reasoning against closures.)
-
-A closure (`repeat(1.., || { busy; })`) matches Rust's intuition of code
-evaluated later and repeatedly, and is a value that could be passed around.
-But a proc macro sees only its own tokens, so a closure defined elsewhere
-could not be compiled into a state machine; the benefit would come only
-with an embedded combinator library evaluated at run time, which is slower.
-Blocks add no symbols.
-
-Also rejected: properties as `async fn` with `delay(1).await`, which needs
-no macro rewriting but allocates a future per attempt and needs attempts
-forked for every match of a ranged delay.
-
 ### Notation: Rust functions, with sequences in `seq!`
 
 Compared on twelve properties, then refined:
@@ -1312,6 +1115,11 @@ Compared on twelve properties, then refined:
 - **Also considered**: a comma-separated macro,
   `prop!(a, delay(1..=3), b, implies, c)`, formatted by rustfmt, but with
   the separator one argument among the others and no `let`.
+- **Also rejected**: closures for sequence arguments
+  (`repeat(1.., || { busy; })`), since a proc macro cannot compile a
+  closure defined elsewhere into a state machine; and properties as
+  `async fn` with `delay(1).await`, which allocates a future per attempt
+  and forks attempts for every match of a ranged delay.
 - **Adopted**: (A)'s Rust functions, with sequences only in `seq!` chained
   by `->`: the structure (conditions in `if` headers, bodies, `let`s,
   helpers, hooks) stays Rust that the tools handle, and only the sequences,

@@ -9,7 +9,10 @@ clocking blocks with `run_with_reset` (step 2), the methodology's skeleton
 sequences, sequencers and agents (step 4), test scenarios, and constrained
 random with seeds per component and sequence (step 5; `examples/regblock`
 puts them together), and tests written as functions calling a VIP's
-methods as tasks (`#[testcase]`, proxies). Notes
+methods as tasks (`#[testcase]`, proxies). Beside them: the host layer
+([host-layer-design.md](host-layer-design.md)), the assertions
+([assertion-design.md](assertion-design.md)), and a prototype host for
+SystemVerilog simulators ([sv-simulators.md](sv-simulators.md)). Notes
 marked "for now" record where the implementation stops short of the design.
 
 - [Principles](#principles)
@@ -44,7 +47,8 @@ The decisions below come back to these:
 - **No settings addressed by strings.** No config_db-like store: settings
   travel down in typed configurations, and handles are taken from the
   children a level has just made. Strings remain only where Veryl hands
-  things over (interface paths, test names, `option` / `set`).
+  things over (interface paths, test names, `option` / `set`, runtime
+  arguments).
 - **A light run.** Where run-time cost and convenience pull apart, the
   lighter run wins: a single-threaded executor, a per-edge path that wakes
   only the tasks waiting, static dispatch, synchronous callbacks, no
@@ -67,64 +71,28 @@ The decisions below come back to these:
 
 ## Simulator interface
 
-The framework is built around Veryl's simulator, behind an interface of its
-own, so that VPI or DPI adapters can be added when a testbench has to run
-elsewhere.
-
-The interface covers only what a testbench needs, not VPI's general
-name-lookup-and-callback model:
+The framework reaches the simulator only through Veryl's component SDK
+(`veryl-component`): its hooks, its methods, and the host's services
+behind `SimCtx`. Running on another simulator is a second host behind the
+same API, with the testbench's code and Verald unchanged (a DPI host is
+prototyped; see [sv-simulators.md](sv-simulators.md)).
 
 | Area | Contents |
 |---|---|
 | Time | clock and reset events; the current time |
-| Signals | typed handles bound at elaboration (as a `ModportRef`'s members), never looked up by name |
-| Timing | inputs read the value before the edge; outputs written as non-blocking assignments (clocking-block semantics), specified as part of the interface |
-| Control | finishing, reporting the result, logging |
+| Signals | ports bound when the test starts (the test module's registrations, a `ModportRef`'s members), read and written as typed variables |
+| Timing | inputs read the value before the edge; outputs written as non-blocking assignments (clocking-block semantics) |
+| Control | finishing, failing, logging |
 
-Decided: the boundary is shaped for Veryl's simulator, since its shape
-holds for the others too.
-
-- The adapter calls the executor; the executor never registers callbacks
-  with the simulator. Its entry points are `start`, `clock_edge(clock)`
-  (once per edge of a clock), `reset_edge(reset)` and `finish`. The wait
-  lists are the executor's own: what a task can wait for starts only at
-  clock and reset events, so a general callback mechanism (condition and
-  action per registration, scanned at every event, as VPI has) is not
-  needed. Waiting for a signal is sampling it at edges
-  (`tick_until!`); delays are counted in edges.
+- The executor never registers callbacks with the simulator: what a task
+  can wait for starts only at clock and reset events, so waiting for a
+  signal is sampling it at edges (`tick_until!`), and delays are counted
+  in edges.
 - Signals are read and written only within a hook, with clocking-block
   semantics: a read returns the value before the edge, a write reaches the
-  design at the edge. The boundary promises no more, so an adapter may read
-  on demand (Veryl's `ctx.read`) or otherwise.
-- Besides signals, the boundary has the current time, finishing, failing
-  and logging.
-- Static dispatch (a type parameter or a feature), not a trait object: reads
-  and writes are on the per-edge path. Until a second adapter exists, the
-  boundary is a module split inside the framework, not a public trait.
-- The code on veryl-component's side of this boundary is a layer of its
-  own, shared with the assertions: see
-  [host-layer-design.md](host-layer-design.md).
-
-How other simulators would fit (not implemented):
-
-- Veryl simulator: veryl-component's hooks call the entry points;
-  `ctx.read` / `ctx.write` are the reads and writes.
-- DPI: Veryl generates the SV side from its interfaces: a module per clock
-  whose `always @(posedge clk)` calls the edge entry point through an
-  imported function (one hook per clock and edge, not per modport, so the
-  executor runs once all inputs are in), and a bridge per modport with a
-  clocking block whose sampled inputs and drives are reached through
-  exported functions called from Rust within the hook. The SV language then
-  gives the timing. To be verified when built: clocking drives from an
-  exported function, and the clocking block having sampled before the
-  `always` calls in.
-- VPI (for simulators without DPI): the adapter binds signals by name at
-  start, registers a value-change callback on each clock that calls the
-  edge entry point, reads in that callback and writes with a zero inertial
-  delay; the regions must be handled precisely to be race-free, as cocotb
-  does.
-- Verilator: DPI, or a Rust main loop over the C++ model that calls the
-  edge entry point after each `eval`, as Veryl's simulator does.
+  design at the edge.
+- The code on veryl-component's side is a layer of its own, shared with
+  the assertions: see [host-layer-design.md](host-layer-design.md).
 
 ## Replacing inheritance
 
@@ -289,22 +257,26 @@ Decided:
   Behaviour a value cannot express stays with callbacks.
 - Interfaces are found by path: the Veryl test module
   registers each under a path (`tb.set_modport("apb", apb.master)`), the
-  configuration holds that path as a string, and the component that drives or
-  watches the bus (the driver, the monitor) looks the interface up by it in
-  the interface registry, typed, failing at construction if the path is
-  missing or the type differs. `build` returns `Result`, so such failures
-  propagate with `?`; `create_instance` passes them up, and `start` reports
-  the first with the path of the component being built and fails the test:
+  configuration holds that path as a string, and the component that drives
+  or watches the bus (the driver, the monitor) binds a clocking block to it
+  (see [modport-clocking-design.md](modport-clocking-design.md)), failing
+  at construction if the path is missing or a member's width does not fit.
+  `build` returns `Result`, so such failures propagate with `?`;
+  `create_instance` passes them up, and `start` reports the first with the
+  path of the component being built and fails the test:
 
   ```rust
   pub struct ApbConfig {
-      pub driver_if: String,                  // the path the test module registered
-      pub monitor_if: String,
+      pub driver_if: &'static str,           // the path the test module registered
+      pub monitor_if: &'static str,
       ..
   }
 
   // the driver's build
-  let bus: ApbMasterMP = scope.modport(&context.config().driver_if)?;
+  let cb = scope.clocking_with(ApbDriverCbPaths {
+      bus: Some(context.config().driver_if),
+      ..Default::default()
+  })?;
   ```
 
 - Random stability follows UVM. Every component has its own random
@@ -360,12 +332,14 @@ Decided:
   There is no config_db-like store until a need appears: what it would
   carry (settings, callbacks, a default sequence, an arbiter) goes in the
   configuration or through a typed handle.
-- Callbacks (UVM's `uvm_callback`) are part of the configuration. A VIP
-  defines a trait per component with a no-op default at each point; the
-  component's configuration holds a `Callbacks<dyn Trait>`, a shared list
-  like a `Knob` (cloning shares it, so it can be added to after the
-  configuration is frozen in an `InstanceContext`); the component calls
-  every callback in the order added, and decides how their results combine.
+- Callbacks (UVM's `uvm_callback`) are part of the configuration.
+  Designed, not implemented yet: `Callbacks` and `CallbackContext` do not
+  exist yet. A VIP defines a trait per component with a no-op default at
+  each point; the component's configuration holds a `Callbacks<dyn
+  Trait>`, a shared list like a `Knob` (cloning shares it, so it can be
+  added to after the configuration is frozen in an `InstanceContext`); the
+  component calls every callback in the order added, and decides how
+  their results combine.
 
   ```rust
   // the VIP
@@ -1036,8 +1010,9 @@ output_monitor.analysis_port().connect_export(&scoreboard.output_export());
 
 A passive component, like every component, lives in an `Rc<RefCell<T>>`
 (see [Executor](#executor)), and a port keeps a weak reference to it; with no `run` holding a borrow, the write can borrow
-it. The two kinds are separate traits, so a passive component cannot grow a
-`run` by mistake. Connecting to a passive component is a closure underneath,
+it. `#[component(.., passive)]` on the impl rejects a `run` (see
+[Implementation notes](#implementation-notes)), and `connect` panics on a
+component that is not passive. Connecting to a passive component is a closure underneath,
 so there is one mechanism. Writes are synchronous, so arrival order across
 ports is kept; `write` is not `async` (as UVM's `write` is a function). A
 chain of writes that loops back to the same component would panic on the
@@ -1151,10 +1126,7 @@ Decided:
 
 ## Executor
 
-Where choices trade run-time cost against convenience, the lighter run
-wins.
-
-Decided:
+Decided (the lighter run wins, as the [principles](#principles) say):
 
 - The executor is single-threaded and deterministic. A testbench runs only
   at the simulator's hooks, while the simulator waits, and does little per
@@ -1351,29 +1323,18 @@ Decided:
 
 ### Veryl's simulator
 
-What the executor builds on (veryl-component, as of the reference-arguments
-work):
+What the executor relies on in veryl-component's hooks (the details, and
+what was checked against the simulator, are in
+[host-layer-design.md](host-layer-design.md#hooks)):
 
-- A component runs only in its hooks: `on_init`, methods the test module
-  calls (`inst.name(..)`, at zero time), `on_clock`, `on_reset`,
-  `on_finish`. `on_clock` is called once per firing clock, at its active
-  edge only, in a deterministic order when several fire at once, and at
-  every edge: there is no way to skip one.
-- In `on_clock` and `on_reset`, reads return the value before the edge, and
-  writes reach the design after the edge's flip-flops commit.
-- In a method, writes are held until the component's next hook (so they
-  reach the design after the next edge), and reads return the value of the
-  last edge the component saw (at time 0, the value when the port was bound).
-- `on_clock` and `on_reset` are exclusive: while a reset is asserted, every
-  edge calls `on_reset` and none calls `on_clock`, whatever drives the
-  reset; the release calls no hook. (Whether a flip-flop resets
-  synchronously or asynchronously is the flip-flop's matter, not the
-  hooks'.)
-- `finish` and `fail` take effect at the end of the current cycle (`fail`
-  from a method at once). `on_finish` is always called, and does not say why
-  the simulation ended.
-- A test's hooks are all called on one thread; tests run in parallel on
-  other threads.
+- A component runs only in its hooks. `on_clock` is called at every active
+  edge of a firing clock; while a reset is asserted, each edge calls
+  `on_reset` in its place (see
+  [The state of a reset](host-layer-design.md#the-state-of-a-reset)).
+- In a hook, reads return the value before the edge and writes reach the
+  design after it; writes from a method the test module calls reach it
+  after the next edge.
+- A test's hooks are all called on one thread.
 
 Decided:
 
@@ -1390,15 +1351,11 @@ Decided:
   returns at once, which matters since it is called at every edge. Every
   hook that polls (`start`, `on_clock`, `on_reset`) ends the run phase once
   its ready queue is empty if the test's `run` has returned.
-- Resets are tracked from the hooks: an `on_reset` sets the reset
-  asserted, and the next `on_clock` sets it released, since the two hooks
-  are exclusive and every edge in reset calls `on_reset`. No reset port is
-  read, so no polarity is needed. The tasks waiting for assertion or
-  release are woken when the state changes. In reset no `on_clock` comes,
-  so tasks waiting for clock edges do not wake: the clock stops in reset,
-  as Veryl models it. (Confirmed against the simulator by
-  `examples/hooks`: no `on_clock` comes in reset, and the release is seen
-  at the first `on_clock` after it.)
+- Resets are tracked by the host layer from the hooks (see
+  [The state of a reset](host-layer-design.md#the-state-of-a-reset)); the
+  runtime wakes the tasks waiting for assertion or release when the state
+  changes. In reset no `on_clock` comes, so tasks waiting for clock edges
+  do not wake: the clock stops in reset, as Veryl models it.
 
   A driver initializes its outputs on a reset from its `run`: it waits for
   the assertion (`run_with_reset` runs its work until a reset, then an
@@ -1429,32 +1386,23 @@ Decided:
   `$finish`, its `initial` block ending, another component) while the
   test's `run` was going; `on_finish` cannot tell which. It is fatal:
   `check` is skipped and the test fails.
-- Panics are not caught by the framework. veryl-component wraps every hook
-  (and the component's drop) in `catch_unwind` and fails the test with the
-  panic's message, which already names the file and line. Catching them
-  here would only add the component's path, and going on with `check` and
-  `report` would work on state the panic left half-updated.
-  - A hook left by a panic poisons the executor. Every hook sets a flag on
-    entry and clears it on a normal return; a hook that finds it still set
-    knows the previous one unwound. The executor is single-threaded, so a
-    plain flag is enough: two writes per hook. It sits in the code that
-    every hook runs anyway (publishing the `SimCtx` to thread-local storage
-    for the clocking blocks, through a guard set on entry).
-  - Once poisoned, later hooks (`on_finish` among them) only clear the
-    thread-local state (dropping it, with nothing polled): no `check` runs,
-    and no further error (an unexpected finish) is reported.
-- The timeout is the framework's, as in UVM (`set_timeout`): when it runs
-  out before the test's `run` returns, the run phase ends with a fatal
-  error. The test module only starts the clocks (`clk.start()`, which keeps
-  a clock running until the test ends) and leaves the end to the
-  testbench; a test module ending the simulation itself (`$finish`, a
-  bound on its clock) while the test runs is an unexpected finish.
+- Panics are not caught by the framework: veryl-component fails the test
+  with the panic's message, and going on with `check` and `report` would
+  work on state the panic left half-updated. A hook left by a panic
+  poisons the component (see
+  [Panic detection](host-layer-design.md#panic-detection)); at
+  `on_finish` the runtime then only drops its tasks, with nothing polled:
+  no `check` runs, and no further error (an unexpected finish) is
+  reported.
+- The timeout is the framework's, as in UVM (`set_timeout`; see
+  [Runner](#runner)). A test module ending the simulation itself
+  (`$finish`, a bound on its clock) while the test runs is an unexpected
+  finish.
 - No deadlock detection (every task waiting on something only another task
   could give, none on a clock or a reset): such a test runs into the
-  timeout, as in UVM, and the hooks it costs meanwhile return at once. The
-  timeout reports the tasks still alive, by the path of the component that
-  owns each; what each one waits for is not recorded, which would cost at
-  every wait.
+  timeout, as in UVM, and the hooks it costs meanwhile return at once.
+  What each task still alive waits for is not recorded, which would cost
+  at every wait.
 - The executor's state lives in thread-local storage, since a Veryl
   component must be `Send` and the testbench uses `Rc`.
   - One testbench root per simulation, as UVM's `uvm_root`: the testbench is
@@ -1483,8 +1431,7 @@ Decided:
   that the harness is the same in every test: `veryl test` builds a
   component that recurs across tests once and reuses it in the others
   (`DutReuseCache`, `ChunkArtifactCache` in the simulator), and the more
-  of the hierarchy is identical, the more is reused. To be measured once
-  implemented.
+  of the hierarchy is identical, the more is reused. Not measured yet.
 - The runner takes the name from the adapter; another simulator's adapter
   may take it from elsewhere (a plusarg).
 - Tests are registered with `register_test!`, collected across the crate
@@ -1579,14 +1526,14 @@ Decided:
   - The runtime's exported component has the two generic methods and hands
     their keys and values to `core`, so the runtime needs no knowledge of
     either.
-  - To check when implemented: the width an unsized literal (`200000`) is
+  - Not checked yet: the width an unsized literal (`200000`) is
     passed with; values beyond 32 bits may need a sized literal (`64'd..`).
   - Every value from the design, a bus's width included, comes through
     `set`, so that values have one source rather than several. A modport
     found with `scope.modport(..)` is not read for values.
   - Values are assigned on the Veryl side, so Veryl is their source; one
-    value per `set` is the way until Veryl can hand its types to Rust (see
-    [TODO](#todo)).
+    value per `set` is the way until settings are taken as the structs
+    `import!` generates (see [TODO](#todo)).
 
 - Runtime arguments (`veryl test --runtime-arg=..`, Veryl's plusargs;
   [veryl-lang/veryl#3717](https://github.com/veryl-lang/veryl/pull/3717))
@@ -1629,16 +1576,11 @@ Decided:
 ## The name
 
 Decided: **Verald** (Verification + Emerald, after Veryl's Verilog +
-Beryl, the emerald being a variety of beryl), in place of veryl-tbf. With assertions planned (see
-[assertion-design.md](assertion-design.md)) beside the testbench and
-constrained random, and coverage likely later, "testbench framework" no
-longer covered what the project is; the name covers verification as a
-whole and serves as a short prefix for the crates and in paths
-(`verald::prelude`). Others considered: `veryl-verify` (plain, longer),
-`veryl-dv` (short, but close to rustdv and rustdv-veryl), `veryl-vf`
-(short, but unclear). The name was free on crates.io (`verald` and
-`verald-*`, checked on 2026-11-20). The runtime arguments and the DPI
-functions are prefixed `VERALD_` and `verald_`.
+Beryl, the emerald being a variety of beryl): the project covers
+verification as a whole (the testbench, constrained random, assertions),
+and the name serves as a short prefix for the crates and in paths
+(`verald::prelude`). The runtime arguments and the DPI functions are
+prefixed `VERALD_` and `verald_`.
 
 ## Crate layout
 
@@ -1651,15 +1593,14 @@ hierarchy.
 | Crate (directory) | Contents |
 |---|---|
 | `verald` (`crates/verald`) | the entry point users depend on: re-exports the others (`verald::host`, `verald::tb::{runtime, core}`, `verald::random`, `verald::assertion`) with one prelude and `export!`; the parts are chosen by features (`tb`, `random` and `assertion` by default) |
-| `verald-host` (`crates/host`) | the host layer: the hook entry and its dispatch, the hook's context and services, panic detection, value conversion, typed signals and modports, `Signals` (see [host-layer-design.md](host-layer-design.md)) |
-| `verald-macros` (`crates/macros`) | the proc macros shared by the parts: `#[modport]` |
-| `verald-macros-codegen` (`crates/macros/codegen`) | a library: `#[modport]`'s code generation and the parts `#[clocking]` shares with it, as functions both macro crates call |
+| `verald-host` (`crates/host`) | the host layer: the hook entry and its dispatch, the hook's context and services, panic detection, the test module's registrations and the start, `Ports`, and the component SDK's typed variables and modports re-exported with the calls taking the hook's context (see [host-layer-design.md](host-layer-design.md)) |
+| `verald-macros-codegen` (`crates/macros/codegen`) | a library: the code generation shared by the macro crates (the fields of `#[clocking]` structs and assertion blocks, the crates' paths), as functions both call |
 | `verald-assertion` (`crates/assertion`) | assertions: the blocks' traits, the subscriber binding and evaluating them (see [assertion-design.md](assertion-design.md)) |
 | `verald-assertion-macros` (`crates/assertion/macros`) | its proc macros (`#[assertions]`) |
 | `verald-random` (`crates/random`) | constrained random; depends on nothing else here, so it can be used on its own |
 | `verald-random-macros` (`crates/random/macros`) | its proc macros (`#[randomize]`, `#[constraints]`, ..) |
-| `verald-tb-runtime` (`crates/tb/runtime`) | the executor, tasks and their concurrency (`fork_scope`, `join`, `first`), waits for clocks and resets (`run_with_reset`), the shared parts (`Fifo`, events, `Semaphore`), clocking blocks, the registrations and Veryl's adapter as a subscriber of the host layer (`testbench`), the timeout, unexpected finishes |
-| `verald-tb-core` (`crates/tb/core`) | the UVM-like part: `Component`, `Test`, `Instance`, `Scope`, the phases, `Knob`, `Callbacks`, TLM, items (`ItemHandle`), sequences and sequencers, agents' and monitors' helpers, `ItemWaiter`, `Spec` / `BundledSpecs`, the runner (`register_test!`, test selection, reporting, the error limit) |
+| `verald-tb-runtime` (`crates/tb/runtime`) | the executor, tasks and their concurrency (`fork_scope`, `join`, `first`), waits for clocks and resets (`run_with_reset`), the shared parts (`Fifo`, events, `Semaphore`), clocking blocks, Veryl's adapter as a subscriber of the host layer (`testbench`), the timeout, unexpected finishes |
+| `verald-tb-core` (`crates/tb/core`) | the UVM-like part: `Component`, `Test`, `Instance`, `Scope`, the phases, `Knob`, TLM, items (`ItemHandle`), sequences and sequencers, agents' and monitors' helpers, `ItemWaiter`, `Spec` / `BundledSpecs`, the runner (`register_test!`, test selection, reporting, the error limit) |
 | `verald-tb-macros` (`crates/tb/macros`) | the testbench's proc macros (`#[clocking]`, the wait macros; `#[component(..)]`, `#[sequence]`, `#[testcase]`, `register_test!`; `bundled_specs!` is a `macro_rules!` of the core) |
 | `verald-tb-dpi` (`crates/tb/dpi`) | a DPI host (a prototype) running a testbench on a SystemVerilog simulator; its functions call the testbench component's methods (`set_clock`, `start`, ..), so it belongs to the testbench |
 
@@ -1671,11 +1612,20 @@ entry point is `verald` alone, with features, rather than an entry point
 per part as well (`verald-tb`): one `export!` covers a component holding
 several parts.
 
-`#[modport]` is shared (the assertions bind modports too), and kept apart
-from `#[clocking]`: structs for an interface's modports may come to be
-generated from Veryl's description (veryl-lang/veryl#3712, for packages so
-far), with `verald-macros-codegen` moved to Veryl's component SDK as the
-functions it is.
+Modports and the signal fields' values are the component SDK's
+([veryl-lang/veryl#3772](https://github.com/veryl-lang/veryl/pull/3772)),
+re-exported by Verald; clocking blocks' use of them is in
+[modport-clocking-design.md](modport-clocking-design.md).
+
+A VIP provides what a project using its interface needs, in one place
+(as `examples/regblock/vip` does): the interface and the packages used in
+Veryl, marked `#[export(rust)]` so that its Rust code generates their
+types with `import!`; the agent for the testbench; and the assertions on
+the interface. It is a Veryl project of its own, which a project takes in
+as a dependency (its names then qualified by the project's:
+`regblock_vip::bus_if`); its Rust crate, depending on `verald` and on
+`veryl-component` (which the generated code names), is a component of
+that project marked `library = true`.
 
 What each side holds where they meet:
 
@@ -1691,14 +1641,6 @@ What each side holds where they meet:
 Static dispatch across the crates is kept with generics and `#[inline]`, so
 the split costs nothing per edge.
 
-The host layer (`verald-host`) is below the runtime: what talks to
-Veryl's host API, which the runtime and the assertions both build on. See
-[host-layer-design.md](host-layer-design.md).
-
-The project's configuration file, `Verald.toml` (defaults of runtime
-arguments, the assertions bound, later the signals registered), is read
-by the host layer: see [config-design.md](config-design.md).
-
 ## Implementation notes
 
 What the implementation settled where the design left room, and where it
@@ -1712,11 +1654,10 @@ stops short for now:
   sets `Component::KIND` / `PASSIVE`, fails to compile if the struct's kind
   differs or the struct has no attribute, and checks `run`: a component
   with a `run` is not `passive`, one without is (`#[component(env,
-  passive)]`), and a test has one. A passive component gets no run task, so
-  it is never borrowed during the run phase (an env or agent stays
-  reachable with `borrow()` from the test's `run`). The generated
-  components (a sequencer, an agent) are passive by the macro. An impl
-  without the attribute is given a task, to be safe.
+  passive)]`), and a test has one (a passive component gets no run task;
+  see [Executor](#executor)). The generated components (a sequencer, an
+  agent) are passive by the macro. An impl without the attribute is given
+  a task, to be safe.
 - For now the unbound-handle check covers the `SequencerHandle` fields of
   generated sequencers only. Handles in other components (a test's, an
   env's), the elements of a `Vec<SequencerHandle<T>>`, and a driver's
@@ -1725,20 +1666,15 @@ stops short for now:
   started on an unbound handle, `get_next_item` on an unconnected port).
   Widening the check (the attribute on every component's struct generating
   it from the fields' types) is left until it is wanted.
-- Seeds are kept by `SeedSource` of the random crate: a SplitMix64
-  generator shared by its clones. One is made for every component (in
-  `Scope::create_instance`, before its `build`) and for every sequence (in
-  `start`), and is entered (made the thread's seed source) while its owner
-  builds or runs: `build` runs entered; a run task and a sequence's `body`
-  are wrapped in `seeded(source, future)`, which enters the source for the
-  span of each poll, so tasks interleaving on one thread never draw from
-  each other's sources. `randomize()` (an object's first seed),
-  `urandom()`, `randcase!` and `std_randomize!` take from the entered
-  source, else from the thread's own one (the random crate used on its
-  own). The test's source is entered for `setup` as well. A sequencer's
-  arbiter gets the sequencer's source, taken while it builds. The seed of
-  a source is FNV-1a over the names (type, path, and for a sequence its
-  count), mixed with the test's seed by SplitMix64.
+- Seeds are kept by the random crate's `SeedSource` (see
+  [random-design.md](random-design.md#seeds)). One is made for every
+  component (in `Scope::create_instance`, before its `build`) and for every
+  sequence (in `start`), and is entered while its owner builds or runs:
+  `build` runs entered, and a run task and a sequence's `body` are wrapped
+  in `seeded(source, future)`. The test's source is entered for `setup` as
+  well. A sequencer's arbiter gets the sequencer's source, taken while it
+  builds. The seed of a source is derived from the names (type, path, and
+  for a sequence its count) and the test's seed.
 - The sequence item port follows UVM's sequencer: `item_done` removes the
   item at once (UVM's `m_req_fifo.try_get`), so `get_next_item` never sees
   it again; before choosing the next request, `get_next_item` and
@@ -1769,7 +1705,7 @@ stops short for now:
 - Each component's run task borrows the component and yields once before
   running it, so every component is borrowed before any user code runs.
 - Reaching the error limit asks the runtime to end the run phase
-  (`host::fatal`); it ends once the task that reported the error yields.
+  (`testbench::fatal`); it ends once the task that reported the error yields.
 
 ## Taken from UVM
 
@@ -1778,19 +1714,19 @@ phases, TLM, sequences and sequencers, callbacks):
 
 | UVM | Here |
 |---|---|
-| `uvm_object`'s field automation | Rust's own: `Clone` (copy), `Debug` (print), `PartialEq` (compare); bit packing by a derive. A compare that reports where items differ is added when needed |
+| `uvm_object`'s field automation | Rust's own: `Clone` (copy), `Debug` (print), `PartialEq` (compare); bit packing by the component SDK's `Packed` (the types `import!` generates). A compare that reports where items differ is added when needed |
 | `uvm_sequence_item` | a plain struct shared as `ItemHandle<T>`, which holds the transaction id responses are matched by (see [Items](#items)) |
 | `uvm_event` | the runtime's events (`trigger`, `wait`, carrying data) |
 | `uvm_env`, `uvm_agent`, `uvm_driver`, `uvm_monitor`, `uvm_scoreboard`, .. | no types (in UVM they are nearly empty subclasses that name a role); a marker in the component attribute instead: `#[component(monitor)]`, `#[component(scoreboard, passive)]`, one attribute so that `test` does not clash with Rust's `#[test]`. Kinds: `test`, `env`, `agent`, `driver`, `monitor`, `sequencer`, `scoreboard`, `subscriber`. The kind shows in the hierarchy printout and in logs and can be queried; checks by kind (a monitor driving nothing) may come later |
 | verbosity | log levels with a threshold (see [Components](#components)) |
 | report summary, `max_quit_count` | as in UVM (see [Runner](#runner)) |
+| `uvm_cmdline_processor`, `+UVM_TESTNAME` | runtime arguments: `VERALD_*` for the framework, `runtime_arg_value` and its kin for a test's own (see [Runner](#runner)) |
 
 Not taken:
 
 | UVM | Why |
 |---|---|
 | factory, `uvm_config_db` / `uvm_resource_db`, objections | settled above: callbacks and specs, typed configuration, the test's `run` |
-| `uvm_cmdline_processor` | Veryl passes no arguments; `option` / `set` instead |
 | `uvm_heartbeat` | the timeout, which lists the tasks still alive |
 | `uvm_event_pool` | a global pool looked up by strings; events are handed over as handles |
 | `uvm_pool`, `uvm_queue` | Rust's collections |
@@ -1827,7 +1763,7 @@ what VIPs keep writing; Verald takes these in:
 | `tue_fifo` (a bounded mailbox: `put`, `get`, `peek`, `try_*`) | the runtime's `Fifo`, with a capacity, `peek` and the `try_` forms |
 | `tue_do` / `tue_fork_do` macros | with the `` `uvm_do ``-like macros, later, the fork form included |
 | the register model extensions (`tue_reg*`) | with the register model, later |
-| plusarg macros | not taken: `option` / `set` |
+| plusarg macros | not needed: runtime arguments are read typed (`runtime_arg_value`) |
 | automatic phase objection for UVM before 1.2 | not taken: no objections |
 | `tue_id_manager`, `tue_sequence_item_dispatcher`, `tue_address_allocator` | parts for VIPs, not the framework (see [TODO](#todo)) |
 
@@ -1838,6 +1774,10 @@ None at present; deferred work is under [TODO](#todo).
 ## TODO
 
 ### Verald
+
+- Settings taken as the structs the component SDK's `import!` generates
+  ([veryl-lang/veryl#3772](https://github.com/veryl-lang/veryl/pull/3772))
+  rather than sliced from a `Value`.
 
 - Drain time: a wait between the test's `run` returning and the end of the
   run phase (UVM's `set_drain_time`), in time or in clock edges. Not needed
@@ -1862,8 +1802,8 @@ None at present; deferred work is under [TODO](#todo).
   or a printout, as `UVM_NOCOMPARE` / `UVM_NOPRINT`), a printout in a
   fixed, readable form (UVM's table printer, for logs), and recording
   for a waveform or a transaction database. Packing to bits is the
-  component SDK's (see
-  [veryl-proposals.md](veryl-proposals.md#rust-types-generated-from-veryl-packages)).
+  component SDK's (`Packed`,
+  [veryl-lang/veryl#3772](https://github.com/veryl-lang/veryl/pull/3772)).
   Not needed yet.
 
 The UVM features left for later are listed under

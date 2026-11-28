@@ -151,13 +151,13 @@ fn block_struct(mut item: ItemStruct) -> syn::Result<TokenStream2> {
     });
     let bind_fields = inputs.iter().map(|f| {
         let (ident, ty) = (&f.ident, &f.ty);
-        quote!(#ident: #p::InputSignal<#ty>)
+        quote!(#ident: #p::InputVariable<#ty>)
     });
     let clock_name = &clock.name;
     let reset_bind = match reset {
         Some(reset) => {
             let name = &reset.name;
-            quote!(::core::option::Option::Some(#p::Signals::reset_port(signals, &at(#name))?))
+            quote!(::core::option::Option::Some(#p::Ports::reset_port(signals, &at(#name))?))
         }
         None => quote!(::core::option::Option::None),
     };
@@ -166,29 +166,31 @@ fn block_struct(mut item: ItemStruct) -> syn::Result<TokenStream2> {
         quote! {
             #ident: {
                 let path = at(#name);
-                #p::InputSignal::<#ty>::bind(#p::Signals::input(signals, &path)?, &path)?
+                #p::InputVariable::<#ty>::bind(#p::Ports::input_port(signals, &path)?, &path)
+                    .map_err(#p::HostError::from)?
             }
         }
     });
     let input_zeros = inputs.iter().map(|f| {
         let ident = &f.ident;
-        quote!(#ident: members.#ident.zero())
+        quote!(#ident: ::core::default::Default::default())
     });
     let modport_binds = modports.iter().map(|f| {
         let (ident, ty, name) = (&f.ident, &f.ty, &f.name);
         quote! {
-            #ident: <#ty as #p::ModportRead>::__bind(&#p::Signals::modport(signals, &at(#name))?)?
+            #ident: <#ty as #p::Modport>::bind(&#p::Ports::modport(signals, &at(#name))?)
+                .map_err(#p::HostError::from)?
         }
     });
     let samples = inputs
         .iter()
         .map(|f| {
-            let ident = &f.ident;
-            quote!(self.#ident = self.__verald.#ident.read();)
+            let (ident, name) = (&f.ident, &f.name);
+            quote!(#p::load_variable(&self.__verald.#ident, &mut self.#ident, #name);)
         })
         .chain(modports.iter().map(|f| {
-            let ident = &f.ident;
-            quote!(#p::ModportRead::__load(&mut self.#ident);)
+            let (ident, name) = (&f.ident, &f.name);
+            quote!(#p::load_modport(&mut self.#ident, #name);)
         }));
     let input_only = modports.iter().map(|f| {
         let ty = &f.ty;
@@ -229,7 +231,7 @@ fn block_struct(mut item: ItemStruct) -> syn::Result<TokenStream2> {
         impl #a::AssertionSignals for #sig {
             const NAME: &'static str = #block_name;
 
-            fn bind<S: #p::Signals + ?::core::marker::Sized>(
+            fn bind<S: #p::Ports + ?::core::marker::Sized>(
                 signals: &S,
                 path: &str,
             ) -> ::core::result::Result<Self, #p::HostError> {
@@ -241,7 +243,7 @@ fn block_struct(mut item: ItemStruct) -> syn::Result<TokenStream2> {
                     }
                 };
                 let members = #bind {
-                    clock: #p::Signals::clock_port(signals, &at(#clock_name))?,
+                    clock: #p::Ports::clock_port(signals, &at(#clock_name))?,
                     reset: #reset_bind,
                     #(#input_binds,)*
                 };

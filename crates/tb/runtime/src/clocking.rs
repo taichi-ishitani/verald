@@ -1,8 +1,9 @@
 //! Clocking blocks: signals read and written as plain struct fields.
 //!
-//! A `#[modport]` struct declares the members of an interface's modport as
-//! fields: `#[input]` fields are sampled, `#[output]` fields are driven. A
-//! `#[clocking]` struct holds modports and a clock, as SystemVerilog's
+//! A `#[modport]` struct (the component SDK's) declares the members of an
+//! interface's modport as fields: `#[input]` fields are sampled, `#[output]`
+//! fields are driven. A `#[clocking]` struct holds modports and a clock, as
+//! SystemVerilog's
 //! `clocking cb @(posedge clk)`: a `#[clock]` field, bound by name as the
 //! other fields are. `tick!(cb)` drives the outputs changed since
 //! the last tick, waits for the clock's next edge, and samples the inputs.
@@ -19,7 +20,9 @@
 //! #[clocking]
 //! struct AdderCb {
 //!     #[clock]   clk: Clock,
-//!     #[modport] bus: AdderBus,
+//!     // `cb.init()` drives `start` low (at a reset).
+//!     #[modport(init(start = false))]
+//!     bus: AdderBus,
 //! }
 //!
 //! let mut cb = start.clocking::<AdderCb>()?;
@@ -37,74 +40,14 @@ use std::fmt;
 use std::future::{Future, IntoFuture};
 use std::pin::Pin;
 
-use veryl_component::OutputPort;
-
-use crate::host::{HostError, MemberSource, ModportRead, OutputSignal, SignalValue, Signals};
+use crate::host::Ports;
 use crate::{Clock, Reset, TestError};
 
-/// An output of a clocking block or a modport, driven only when its value
-/// changed: the host layer's `OutputSignal` and the value last driven.
-/// Generated code holds one per output field.
-#[doc(hidden)]
-pub struct Driven<T> {
-    signal: OutputSignal<T>,
-    /// The value last driven: unchanged outputs are not written again.
-    last: T,
-}
-
-impl<T> fmt::Debug for Driven<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Driven")
-    }
-}
-
-impl<T: SignalValue> Driven<T> {
-    /// Binds the output member `name` of `source`, checking that it fits
-    /// `T`.
-    pub fn member<M: MemberSource + ?Sized>(source: &M, name: &str) -> Result<Self, HostError> {
-        Ok(Self::new(OutputSignal::member(source, name)?))
-    }
-
-    /// Binds the output signal `port`; `what` names it in an error.
-    pub fn bind(port: OutputPort, what: &str) -> Result<Self, HostError> {
-        Ok(Self::new(OutputSignal::bind(port, what)?))
-    }
-
-    fn new(signal: OutputSignal<T>) -> Self {
-        let last = signal.zero();
-        Driven { signal, last }
-    }
-
-    /// The field's value before it is assigned: all zeros.
-    pub fn initial(&self) -> T {
-        self.signal.zero()
-    }
-
-    /// Takes `value` as the value last driven, without driving it.
-    pub fn assume(&mut self, value: &T) {
-        self.last = value.clone();
-    }
-
-    /// Drives `value`, whatever was last driven.
-    pub fn force(&mut self, value: &T) {
-        self.signal.write(value);
-        self.last = value.clone();
-    }
-
-    /// Drives `value` if it differs from the value last driven.
-    pub fn store(&mut self, value: &T) {
-        if *value != self.last {
-            self.signal.write(value);
-            self.last = value.clone();
-        }
-    }
-}
-
-/// Where a clocking block binds, over the host layer's `Signals`: the
+/// Where a clocking block binds, over the host layer's `Ports`: the
 /// clocks and resets the test module registered, as the runtime's `Clock`
 /// and `Reset`. `Start` implements it, and so does the methodology's
 /// `Scope`.
-pub trait Clocks: Signals {
+pub trait Clocks: Ports {
     /// The clock registered as `name` (an interface's clock member as
     /// `"bus.clk"`).
     fn clock(&self, name: &str) -> Result<Clock, TestError>;
@@ -146,14 +89,6 @@ pub trait ClockingPaths {
     type Block;
     /// Binds the block at these paths.
     fn bind<S: Clocks + ?Sized>(self, signals: &S) -> Result<Self::Block, TestError>;
-}
-
-/// Implemented by `#[modport]` for its struct: driving the outputs, on top
-/// of the host layer's binding and reading (`ModportRead`).
-#[doc(hidden)]
-pub trait ModportDrive: ModportRead {
-    fn __store(&mut self);
-    fn __init(&mut self);
 }
 
 /// Implemented by `#[clocking]` for its struct.
@@ -419,6 +354,9 @@ pub mod waits {
 /// Items the generated code names, independent of the user's imports.
 #[doc(hidden)]
 pub mod __private {
-    pub use crate::host::{HostError, InputOnly, InputSignal, MemberSource, ModportRead, Signals};
+    pub use crate::host::{
+        HostError, InputOnly, InputVariable, Modport, OutputVariable, Ports, force_variable,
+        load_modport, load_variable, read_modport, store_modport, store_variable, with_sim,
+    };
     pub use crate::{Clock, TestError};
 }

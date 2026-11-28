@@ -131,8 +131,7 @@ end
   outputs are driven together, the ones not yet written at 0.
 - The table and the wrapper are written by hand for now. Generating them
   belongs to Veryl, which alone knows the interfaces, their parameters and
-  the bindings of a test module (see
-  [veryl-proposals.md](veryl-proposals.md)).
+  the bindings of a test module; not proposed yet.
 
 ```toml
 [layout.bus_master]
@@ -294,3 +293,6 @@ What the prototype leaves out:
 - Not tried yet: several clocks, an unexpected finish (`final`),
   `verald_set_output`, a release build of the library.
 - The table and the wrapper are written by hand.
+- After veryl-lang/veryl#3767 (references bound as deferred connections)
+  is merged: the host's `port_event` and port descriptions without the
+  event port, and the host layer's `fired` on the SDK's `ctx.fired`.

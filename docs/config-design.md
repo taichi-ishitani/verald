@@ -5,9 +5,9 @@
 > module's methods that do the same as parts of it, so that the
 > implementation and later changes can refer back to it. Parts marked
 > *reserved* are in the schema but wait for changes to Veryl; until then a
-> file using them is rejected with an error saying so. The file comes after
-> the assertions' proof of concept, which binds through the test module's
-> methods only (`bind_to_instance`).
+> file using them is rejected with an error saying so. Until the file is
+> implemented, assertions bind through the test module's methods only
+> (`bind_to_instance`, `bind_to_module`).
 
 ## Contents
 

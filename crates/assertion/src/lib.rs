@@ -67,9 +67,9 @@ pub use engine::{Assertions, BlockList, Instance};
 pub use functions::{Bits, countones, onehot, onehot0};
 pub use temporal::History;
 pub use verald_assertion_macros::assertions;
-pub use verald_macros::modport;
+pub use verald_host::modport;
 
-use verald_host::{self as host, ClockPort, HostError, ResetPort, Signals};
+use verald_host::{self as host, ClockPort, HostError, Ports, ResetPort};
 
 /// The signals of an assertion block, as `#[assertions]` on its struct
 /// generates them: bound by name at an instance path, read at each edge.
@@ -78,7 +78,7 @@ pub trait AssertionSignals: Sized {
     const NAME: &'static str;
     /// Binds every member at `path` (`<path>.<member>`, or the member's
     /// name at the root).
-    fn bind<S: Signals + ?Sized>(signals: &S, path: &str) -> Result<Self, HostError>;
+    fn bind<S: Ports + ?Sized>(signals: &S, path: &str) -> Result<Self, HostError>;
     /// The clock the block is evaluated at.
     fn clock(&self) -> ClockPort;
     /// The reset that disables it, if any.
@@ -232,6 +232,7 @@ pub mod __private {
     pub use crate::temporal::{Antecedent, Consequent, Failed, Out, States};
     pub use verald_assertion_macros::__assertions_impl;
     pub use verald_host::{
-        ClockPort, HostError, InputOnly, InputSignal, ModportRead, ResetPort, Signals, failed, time,
+        ClockPort, HostError, InputOnly, InputVariable, Modport, Ports, ResetPort, failed,
+        load_modport, load_variable, time,
     };
 }

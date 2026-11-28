@@ -28,26 +28,26 @@ pub use args::{
 pub use clocking::{Clocking, ClockingPaths, ClockingTimeout, Clocks};
 pub use concurrency::{Either, ForkScope, first, fork_scope, join, try_join, yield_now};
 pub use error::TestError;
-pub use host::{HostError, SignalValue, Signals};
+pub use host::{HostError, Packed, Ports};
 pub use signals::{Clock, Edges, Reset, ResetWait, run_with_reset};
 pub use state::RunEnd;
 pub use sync::{Event, Fifo, Permit, Semaphore};
 pub use testbench::{Start, Testbench};
-pub use verald_macros::modport;
 pub use verald_tb_macros::{
     changed, changed_within, clocking, edge, edge_within, negedge, negedge_within, posedge,
     posedge_within, tick_until, tick_until_within, tick_while, tick_while_within,
 };
+pub use veryl_component::modport;
 
 /// The names a testbench usually needs.
 pub mod prelude {
     pub use crate::{
         ArgValue, Clock, Clocking, ClockingPaths, ClockingTimeout, Clocks, Either, Event, Fifo,
-        ForkScope, Permit, Reset, Semaphore, SignalValue, Signals, Start, TestError, Testbench,
-        changed, changed_within, clocking, edge, edge_within, first, fork_scope, join, modport,
-        negedge, negedge_within, posedge, posedge_within, run_with_reset, runtime_arg,
-        runtime_arg_exists, runtime_arg_value, runtime_args, tick, tick_until, tick_until_within,
-        tick_while, tick_while_within, try_join,
+        ForkScope, Packed, Permit, Reset, Semaphore, Start, TestError, Testbench, changed,
+        changed_within, clocking, edge, edge_within, first, fork_scope, join, modport, negedge,
+        negedge_within, posedge, posedge_within, run_with_reset, runtime_arg, runtime_arg_exists,
+        runtime_arg_value, runtime_args, tick, tick_until, tick_until_within, tick_while,
+        tick_while_within, try_join,
     };
 }
 

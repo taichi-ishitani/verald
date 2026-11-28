@@ -36,7 +36,7 @@ use crate::TestError;
 use crate::args::{self, ArgValue};
 use crate::clocking::Clocks;
 use crate::executor::{self, Polled};
-use crate::host::{self, HookSubscriber, HostError, Signals, registrations};
+use crate::host::{self, HookSubscriber, HostError, Ports, registrations};
 use crate::signals::{Clock, ClockState, Reset, ResetState};
 use crate::state::{self, EndHandler, Phase, RunEnd, Setting, with_state};
 
@@ -158,21 +158,21 @@ impl Start {
     }
 }
 
-/// The test module's registrations, as the host layer's `Signals` and the
+/// The test module's registrations, as the host layer's `Ports` and the
 /// runtime's `Clocks`: what `Start` and the methodology's `Scope` bind
 /// through, and what code outside both (a test's `setup`) may use.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Registered;
 
-impl Signals for Registered {
+impl Ports for Registered {
     type Members = ModportRef;
     fn modport(&self, name: &str) -> Result<ModportRef, HostError> {
         registrations::modport(name)
     }
-    fn input(&self, path: &str) -> Result<InputPort, HostError> {
+    fn input_port(&self, path: &str) -> Result<InputPort, HostError> {
         registrations::input(path)
     }
-    fn output(&self, path: &str) -> Result<OutputPort, HostError> {
+    fn output_port(&self, path: &str) -> Result<OutputPort, HostError> {
         registrations::output(path)
     }
     fn clock_port(&self, name: &str) -> Result<ClockPort, HostError> {
@@ -192,43 +192,43 @@ impl Clocks for Registered {
     }
 }
 
-/// Implements the host layer's `Signals` and the runtime's `Clocks` for
+/// Implements the host layer's `Ports` and the runtime's `Clocks` for
 /// `$ty` over the test module's registrations ([`testbench::Registered`]).
 #[macro_export]
 #[doc(hidden)]
-macro_rules! __registered_signals {
+macro_rules! __registered_ports {
     ($ty:ty) => {
-        impl $crate::Signals for $ty {
+        impl $crate::Ports for $ty {
             type Members = $crate::host::ModportRef;
             fn modport(
                 &self,
                 name: &str,
             ) -> ::core::result::Result<Self::Members, $crate::HostError> {
-                $crate::Signals::modport(&$crate::testbench::Registered, name)
+                $crate::Ports::modport(&$crate::testbench::Registered, name)
             }
-            fn input(
+            fn input_port(
                 &self,
                 path: &str,
             ) -> ::core::result::Result<$crate::host::InputPort, $crate::HostError> {
-                $crate::Signals::input(&$crate::testbench::Registered, path)
+                $crate::Ports::input_port(&$crate::testbench::Registered, path)
             }
-            fn output(
+            fn output_port(
                 &self,
                 path: &str,
             ) -> ::core::result::Result<$crate::host::OutputPort, $crate::HostError> {
-                $crate::Signals::output(&$crate::testbench::Registered, path)
+                $crate::Ports::output_port(&$crate::testbench::Registered, path)
             }
             fn clock_port(
                 &self,
                 name: &str,
             ) -> ::core::result::Result<$crate::host::ClockPort, $crate::HostError> {
-                $crate::Signals::clock_port(&$crate::testbench::Registered, name)
+                $crate::Ports::clock_port(&$crate::testbench::Registered, name)
             }
             fn reset_port(
                 &self,
                 name: &str,
             ) -> ::core::result::Result<$crate::host::ResetPort, $crate::HostError> {
-                $crate::Signals::reset_port(&$crate::testbench::Registered, name)
+                $crate::Ports::reset_port(&$crate::testbench::Registered, name)
             }
         }
 
@@ -249,7 +249,7 @@ macro_rules! __registered_signals {
     };
 }
 
-crate::__registered_signals!(Start);
+crate::__registered_ports!(Start);
 
 /// The modport registered as `name`.
 pub fn registered_modport(name: &str) -> Result<ModportRef, TestError> {

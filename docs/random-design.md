@@ -38,8 +38,7 @@ randomize()                             (run time)
      post_randomize; on failure: return RandError, nothing changed
 ```
 
-The code lives in `crates/random/src/` (brought over from
-rustdv-veryl's `random`):
+The code lives in `crates/random/src/`:
 
 | File | Contents |
 |---|---|
@@ -50,6 +49,7 @@ rustdv-veryl's `random`):
 | `sat.rs` | the `SatSolver` trait and the batsat implementation |
 | `solve.rs` | the staged solver |
 | `rng.rs` | SplitMix64 |
+| `value.rs` | the values that can be random variables or constants in constraints |
 | `tests.rs` | the differential test |
 
 The macros are in `crates/random/macros/src/random.rs`.
@@ -123,11 +123,10 @@ per element: `(idx == 0 -> v_0 == 3) && (idx == 1 -> v_1 == 3) && ...`.
 Elements whose constraints refer only to themselves may be split into
 independent sub-problems (see [staged solver](#staged-solver)).
 
-Multi-dimensional arrays are not supported. If added, only fixed-size
-ones (`[[T; M]; N]`), which flatten the same way; nested variable sizes
-(`Vec<Vec<T>>`) would need sizes solved per row and are out of scope.
-
 ## Seeds
+
+The rules as users see them are in
+[random.md](random.md#seeds-and-random-stability); how they are kept:
 
 - The crate keeps a seed source per thread. Used on its own, a test seeds
   it with `random::set_seed(seed)`; unseeded, it starts from
@@ -140,8 +139,7 @@ ones (`[[T; M]; N]`), which flatten the same way; nested variable sizes
   `derive_seed(seed, names)` makes a source's seed from names, as UVM's
   `uvm_create_random_seed`. Verald gives every component and sequence
   one (see the framework's design).
-- An object takes a seed from it on its first `randomize()` and keeps its
-  own generator in the hidden field (random stability).
+- An object's generator lives in the hidden field `#[randomize]` adds.
 - `randomize()` takes no RNG argument, so that a call reads as SV's
   `randomize()`; where the seed of an object comes from is the
   framework's concern.
@@ -247,13 +245,13 @@ the call and committed only on success.
   an earlier PoC of an SV constraint IR, interval CSP and bit-blasting
   to SAT. Used as a design reference only; it is not a dependency and
   its code is not the starting point.
-- Notes in the xezim work (`softmx/`): the batsat switch, the
-  `XEZIM_RAND_DIAG` report used as the model for `RandError`.
 
 ## Deferred items
 
 - `randc`
-- multi-dimensional arrays (fixed-size only, if ever)
+- multi-dimensional arrays: fixed-size ones only (`[[T; M]; N]`), which
+  flatten the same way; nested variable sizes (`Vec<Vec<T>>`) would need
+  sizes solved per row and are out of scope
 - signed values wider than 128 bits
 - `randsequence`
 - caching the IR per type, and reusing the CNF across calls
@@ -263,14 +261,12 @@ the call and committed only on success.
 
 ## Differences from SV
 
-Exact SV rules are kept only where they are cheap:
+The rules are in [random.md](random.md#semantics); why they differ from
+SV's:
 
 - **Widths (§11.6):** SV re-sizes operands from the surrounding context
-  and lets results wrap. That propagation is the costly part; instead,
-  `+`, `-`, `*` are overflow-free, with widths decided bottom-up (`+`/`-`:
-  the wider operand plus one bit, `*`: the sum of the widths). Literals
-  take their smallest width, not 32 bits. Comparisons are on values,
-  regardless of signedness.
+  and lets results wrap. That propagation is the costly part, so widths
+  are decided bottom-up and `+`, `-`, `*` cannot overflow.
 - **Functions (§18.5.12):** SV lets a plain function take random
   arguments by solving them first, which needs the problem split into
   ordered parts. Here plain functions run only inside `{ }`, as
