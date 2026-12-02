@@ -3,7 +3,7 @@
 Verald is a UVM-style verification framework in Rust for Veryl. The design
 is recorded in [docs/design.md](docs/design.md); read it before working on the
 framework. Implementation proceeds step by step (the runtime's core first);
-`examples/` holds Veryl projects run with `veryl +local test`.
+`examples/` holds Veryl projects run with `veryl +latest test`.
 
 ## How to work
 
@@ -33,9 +33,11 @@ framework. Implementation proceeds step by step (the runtime's core first);
 - Test with `cargo test`. Run test, fmt and clippy together when verifying.
 - Fetching git dependencies needs `CARGO_NET_GIT_FETCH_WITH_CLI=true`
   (git URLs are rewritten to ssh).
-- Unreleased Veryl is run as `veryl +local`; rebuild it with
-  `verylup install local` in the veryl repository. Otherwise use
-  `veryl +latest`.
+- Veryl is run as `veryl +latest`, with `veryl-component` of the version
+  released with it (the component's ABI follows Veryl's). Unreleased
+  Veryl, when needed, is run as `veryl +local`, built with
+  `verylup install local` in the veryl repository from the same commit
+  as the lock's `veryl-component`.
 
 ## Related repositories
 
@@ -49,6 +51,6 @@ For design reference only; code is not copied from them unless the user asks.
 | [rggen/rggen-sv-ral](https://github.com/rggen/rggen-sv-ral) | a register model | |
 | [rggen/rggen-sample-testbench](https://github.com/rggen/rggen-sample-testbench) | a testbench using the register model | |
 | [accellera-official/uvm-core](https://github.com/accellera-official/uvm-core) | UVM's behaviour | |
-| [veryl-lang/veryl](https://github.com/veryl-lang/veryl) | veryl-component (`crates/component`) and the simulator (`crates/simulator`) | Verald and its examples depend on the branch `feat/export-rust` of the fork (PR #3772) until it is merged, then on master; `veryl +local` is built from the same commit as the lock's `veryl-component` (the component's ABI follows Veryl's). What Verald needs of Veryl, and which PRs are merged, is in README's status. The documentation of #3701 is pushed to the veryl-doc fork (branch `component_method_ref_args`), no PR yet. PR #3767 (dalance's, open): references bound as deferred connections; what Verald does after it is in `WORK_NOTES_veryl_pr3767.md` (local) and `docs/todo.md` |
+| [veryl-lang/veryl](https://github.com/veryl-lang/veryl) | veryl-component (`crates/component`) and the simulator (`crates/simulator`) | Verald and its examples depend on the released `veryl-component` (0.2, with Veryl 0.23). The documentation of #3701 is pushed to the veryl-doc fork (branch `component_method_ref_args`), no PR yet. |
 
 tue and tvip may be named in this repository's documents.

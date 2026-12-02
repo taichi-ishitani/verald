@@ -406,8 +406,9 @@ dependencies = [
 
 [[package]]
 name = "veryl-component"
-version = "0.1.2"
-source = "git+https://github.com/taichi-ishitani/veryl?branch=feat%2Fexport-rust#f864ce3b571734c0a2ba1767f5ff42be530c5e9b"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "27558700612a07a54c042b3c661b432cea84cd0d0cc3233cab4d1afd9dd59776"
 dependencies = [
  "anyhow",
  "num-bigint",
@@ -418,8 +419,9 @@ dependencies = [
 
 [[package]]
 name = "veryl-component-macros"
-version = "0.1.2"
-source = "git+https://github.com/taichi-ishitani/veryl?branch=feat%2Fexport-rust#f864ce3b571734c0a2ba1767f5ff42be530c5e9b"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "56edef4df948b4e41e93fd66df95f4c383b948cb4dbef7fb00f474d1a3523671"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -430,8 +432,9 @@ dependencies = [
 
 [[package]]
 name = "veryl-component-sys"
-version = "0.1.2"
-source = "git+https://github.com/taichi-ishitani/veryl?branch=feat%2Fexport-rust#f864ce3b571734c0a2ba1767f5ff42be530c5e9b"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85f0e6dcd7876dd42e335f50d20ff2c783205708a5eb66a88116d5b7d1ab77f2"
 
 [[package]]
 name = "winnow"

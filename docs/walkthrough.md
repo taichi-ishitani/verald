@@ -22,7 +22,7 @@ examples/regblock/
 └── assertions_component/   a component holding the assertions alone
 ```
 
-Run it with `veryl +local test` in `examples/regblock`; the test and the
+Run it with `veryl +latest test` in `examples/regblock`; the test and the
 options are given as runtime arguments
 (`--runtime-arg=VERALD_TESTNAME=ReverseTest`, see section 2). `make` there
 runs every test, one after another (`make ReverseTest` one, `make SEED=5`
@@ -47,13 +47,13 @@ with a seed, `make ARGS=..` with more arguments).
 `valid` and `ready` are both high; a read's data comes back at the next
 edge, with `rvalid`. The interface has a modport for each side, and one
 for watching. It is the bus VIP's (`vip/bus_if.veryl`), marked
-`#[export(rust)]` so that its modports are generated for the VIP's Rust
+`#[export]` so that its modports are generated for the VIP's Rust
 code (see [section 4](#4-the-bus-vip)). The VIP is a Veryl project of its
 own, which `Veryl.toml` takes in as a dependency, so the interface is
 named with the VIP project's name, `regblock_vip::bus_if`:
 
 ```veryl
-#[export(rust)]
+#[export]
 interface bus_if {
     var valid : logic    ;
     var ready : logic    ;
@@ -126,7 +126,7 @@ framework's options, are given when it runs, as runtime arguments, as
 UVM's `+UVM_*` plusargs:
 
 ```text
-veryl +local test --runtime-arg=VERALD_TESTNAME=ReverseTest --runtime-arg=VERALD_TIMEOUT=100000
+veryl +latest test --runtime-arg=VERALD_TESTNAME=ReverseTest --runtime-arg=VERALD_TIMEOUT=100000
 ```
 
 - `VERALD_TESTNAME` names the test over the one given to `start`: the
@@ -162,7 +162,7 @@ crate-type = ["cdylib"]
 [dependencies]
 regblock_vip = { path = "../vip" }
 verald = { path = "../../../crates/verald" }
-veryl-component = { git = "https://github.com/taichi-ishitani/veryl", branch = "feat/export-rust" }
+veryl-component = "0.2"
 ```
 
 `src/lib.rs` imports the VIP and the prelude, and at its end registers
@@ -273,10 +273,10 @@ no string-keyed database. A configuration, once made, is put in one with
 The driver and the monitor see the bus through clocking blocks. A
 modport struct lists the members of a modport as fields: inputs are
 sampled, outputs are driven. The VIP writes none by hand: `bus_if` is
-marked `#[export(rust)]`, and `import!` generates a struct per modport
+marked `#[export]`, and `import!` generates a struct per modport
 (`bus_if::Master`, `bus_if::Monitor`, `bus_if::Slave`); the VIP's crate is
-a library component (`library = true`) of the VIP project, which Veryl
-writes the interface's description into (see
+an `[[exports]]` package of the VIP project, which Veryl writes the
+interface's description into (see
 [design.md](design.md#crate-layout)). A `#[clocking]` struct
 ties modports to a clock, its `#[clock]` field, and gives the outputs'
 idle values:
@@ -887,12 +887,12 @@ Results are reproducible from Veryl's seed. Every component and every
 started sequence has its own seed source, derived from the test's seed and
 its names (its type and path), as UVM seeds them, so adding a component
 or a sequence elsewhere changes no other numbers. The seed is printed in
-the report summary; `veryl +local test --seed 5` gives the same run every
+the report summary; `veryl +latest test --seed 5` gives the same run every
 time.
 
 ## 10. Running and reading the output
 
-`veryl +local test` builds the crate, then runs the `#[test]` module. For
+`veryl +latest test` builds the crate, then runs the `#[test]` module. For
 `BasicTest`:
 
 ```text

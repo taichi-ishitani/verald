@@ -9,9 +9,9 @@ may want it. The framework's own design is in
 [design.md](design.md); until a proposal is taken up, Verald works around
 it as the proposal says.
 
-The proposals refer to Veryl's master, with
+The proposals refer to Veryl 0.23, with
 [veryl-lang/veryl#3772](https://github.com/veryl-lang/veryl/pull/3772)
-(Rust types generated from `#[export(rust)]` packages and interfaces). A
+(Rust types generated from `#[export]` packages and interfaces). A
 proposal taken up and implemented is removed from here; the design
 documents refer to what Veryl does instead.
 
@@ -31,7 +31,7 @@ that is small:
 - Fewer per-signal costs: little, as a component already reads and writes
   its signals through direct pointers, and drives only what changed.
 - Definitions checked at compile time: given as well by the Rust types
-  `import!` generates for `#[export(rust)]` interfaces and their modports
+  `import!` generates for `#[export]` interfaces and their modports
   (#3772).
 - A component not called at edges it waits through: the largest gain, on
   buses idle for long, but wake conditions in the SDK give it without a
@@ -155,7 +155,7 @@ today. How signals map to a testbench's types is the testbench's
 ### A clocking passed to a component has no parameters
 
 A clocking passed to a component belongs to an interface marked `#[export]`,
-as boundary types belong to `#[export(rust)]` packages
+as boundary types belong to `#[export]` packages
 ([veryl-lang/veryl#3772](https://github.com/veryl-lang/veryl/pull/3772)):
 such an interface, and the types of its signals,
 have no parameters and no generics, so every width is fixed by the

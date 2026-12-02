@@ -2,6 +2,5 @@
 name = "regblock_vip"
 version = "0.1.0"
 
-[[components]]
+[[exports]]
 path = "."
-library = true

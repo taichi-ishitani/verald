@@ -4,7 +4,7 @@
 use verald_tb_runtime::host;
 use verald_tb_runtime::prelude::*;
 
-// `adder_if` is marked `#[export(rust)]`: its modports are generated
+// `adder_if` is marked `#[export]`: its modports are generated
 // (`adder_if::Tb` for `tb`), from the description Veryl writes into this
 // crate (`veryl.types.json`).
 veryl_component::import!(adder_if);

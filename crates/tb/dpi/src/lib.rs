@@ -112,9 +112,12 @@ struct Port {
     /// Set by the component's writes (the host API's or a direct one).
     dirty: Box<u8>,
     desc: String,
+    /// For a clock or a reset, the event it hears (`port_event`): the index
+    /// of the first port of its role bound to the same signal.
+    event: u32,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Role {
     Data,
     Clock,
@@ -150,6 +153,7 @@ struct Host {
     /// 32-bit words of the vectors the DPI functions carry
     /// (`VERALD_MAX_W`, which the wrapper gives `verald_init`).
     vector_words: usize,
+    /// The event of the hook running (`fired_clock`).
     fired: u32,
     status: Status,
 }
@@ -296,6 +300,11 @@ unsafe extern "C" fn api_seed(ctx: *mut sys::VrlCtx) -> u64 {
 
 unsafe extern "C" fn api_fired_clock(ctx: *mut sys::VrlCtx) -> u32 {
     unsafe { host_of(ctx) }.fired
+}
+
+unsafe extern "C" fn api_port_event(ctx: *mut sys::VrlCtx, idx: u32) -> u32 {
+    let host = unsafe { host_of(ctx) };
+    host.ports.get(idx as usize).map_or(u32::MAX, |p| p.event)
 }
 
 unsafe extern "C" fn api_file_open(_ctx: *mut sys::VrlCtx, _path: sys::VrlStr, _mode: u32) -> i32 {
@@ -449,6 +458,7 @@ static API: sys::VrlHostApi = sys::VrlHostApi {
     runtime_arg_count: api_runtime_arg_count,
     runtime_arg_name: api_runtime_arg_text,
     runtime_arg_value: api_runtime_arg_text,
+    port_event: api_port_event,
 };
 
 // ---------------------------------------------------------------------------
@@ -495,18 +505,38 @@ fn add_port(
         mask: vec![0; n],
         dirty: Box::new(0),
         desc,
+        event: u32::MAX,
     });
     (ports.len() - 1) as u32
 }
 
-/// A port's description, as `port_desc` gives it: the fields up to the
-/// modport's name, then for a clock or a reset the port its hook fires
-/// through (`fires`: itself here, each port hearing an event of its own).
-fn desc(fields: [&str; 8], fires: Option<usize>) -> String {
-    let fires = fires.map(|i| i.to_string()).unwrap_or_default();
-    let mut all: Vec<&str> = fields.to_vec();
-    all.push(&fires);
-    all.join(&sys::VRL_PORT_DESC_SEP.to_string())
+/// A port's description, as `port_desc` gives it.
+fn desc(dir: sys::PortDescDir, width: u32, path: &str, member: [&str; 3]) -> String {
+    let [member, interface, modport] = member.map(str::to_string);
+    sys::PortDesc {
+        dir,
+        width,
+        dims: vec![width],
+        unpacked_dims: Vec::new(),
+        path: path.to_string(),
+        member,
+        interface,
+        modport,
+    }
+    .encode()
+}
+
+/// The event of each clock and reset: ports of one role bound to the same
+/// signal hear one event, named by the first of them.
+fn set_events(ports: &mut [Port]) {
+    let mut first: HashMap<(Role, String), u32> = HashMap::new();
+    for (idx, port) in ports.iter_mut().enumerate() {
+        if matches!(port.role, Role::Clock | Role::Reset) {
+            port.event = *first
+                .entry((port.role, port.name.clone()))
+                .or_insert(idx as u32);
+        }
+    }
 }
 
 /// `verald_init(label, table, seed, vector_width)`: loads the table, makes the
@@ -556,28 +586,24 @@ pub fn init(
             };
             for m in &layout.members {
                 let output = m.dir == Dir::Out;
-                let dirtext = if output { "output" } else { "input" };
-                let width = m.width.to_string();
+                let dir = if output {
+                    sys::PortDescDir::Output
+                } else {
+                    sys::PortDescDir::Input
+                };
                 let idx = match entry.kind {
                     Kind::Modport => {
                         let name = sys::member_port_name(&entry.path, &m.name);
                         let d = desc(
-                            [
-                                dirtext,
-                                &width,
-                                &width,
-                                "",
-                                &name,
-                                &m.name,
-                                &entry.interface,
-                                &entry.modport,
-                            ],
-                            None,
+                            dir,
+                            m.width,
+                            &name,
+                            [&m.name, &entry.interface, &entry.modport],
                         );
                         add_port(&mut ports, name, output, Role::Data, m.width, d)
                     }
                     Kind::Signal => {
-                        let d = desc([dirtext, &width, &width, "", &entry.path, "", "", ""], None);
+                        let d = desc(dir, m.width, &entry.path, ["", "", ""]);
                         add_port(
                             &mut ports,
                             entry.path.clone(),
@@ -599,10 +625,7 @@ pub fn init(
         }
         let mut resets = HashMap::new();
         for r in &table.reset {
-            let d = desc(
-                ["reset", "1", "1", "", &r.path, "", "", ""],
-                Some(ports.len()),
-            );
+            let d = desc(sys::PortDescDir::Reset, 1, &r.path, ["", "", ""]);
             resets.insert(
                 r.key,
                 add_port(&mut ports, r.path.clone(), false, Role::Reset, 1, d),
@@ -610,13 +633,11 @@ pub fn init(
         }
         let mut clocks = HashMap::new();
         for c in &table.clock {
-            let d = desc(
-                ["clock", "1", "1", "", &c.path, "", "", ""],
-                Some(ports.len()),
-            );
+            let d = desc(sys::PortDescDir::Clock, 1, &c.path, ["", "", ""]);
             let idx = add_port(&mut ports, c.path.clone(), false, Role::Clock, 1, d);
             clocks.insert(c.key, (idx, c.reset));
         }
+        set_events(&mut ports);
         let host = Box::into_raw(Box::new(Host {
             vtable,
             state: std::ptr::null_mut(),
@@ -867,7 +888,7 @@ pub fn hook(reset: bool, clock: i32, time: u64) {
             } else {
                 h.vtable.on_clock
             };
-            (fired, f, h.state)
+            (h.ports[fired as usize].event, f, h.state)
         };
         CYCLE.with(|c| c.set(c.get() + 1));
         unsafe { (*host).fired = fired };

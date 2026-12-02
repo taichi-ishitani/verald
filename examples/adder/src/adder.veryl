@@ -1,5 +1,5 @@
 /// Request/response bus of the adder.
-#[export(rust)]
+#[export]
 interface adder_if {
     var start : logic   ;
     var a     : logic<8>;

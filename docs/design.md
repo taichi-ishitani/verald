@@ -1541,7 +1541,7 @@ Decided:
   the testbench's own settings:
 
   ```
-  veryl +local test -t regblock_test --runtime-arg=VERALD_TESTNAME=ReverseTest --runtime-arg=VERALD_LOG_LEVEL=debug
+  veryl +latest test -t regblock_test --runtime-arg=VERALD_TESTNAME=ReverseTest --runtime-arg=VERALD_LOG_LEVEL=debug
   ```
 
   - The runtime takes a copy of them at `start`; they do not change during
@@ -1619,13 +1619,13 @@ re-exported by Verald; clocking blocks' use of them is in
 
 A VIP provides what a project using its interface needs, in one place
 (as `examples/regblock/vip` does): the interface and the packages used in
-Veryl, marked `#[export(rust)]` so that its Rust code generates their
+Veryl, marked `#[export]` so that its Rust code generates their
 types with `import!`; the agent for the testbench; and the assertions on
 the interface. It is a Veryl project of its own, which a project takes in
 as a dependency (its names then qualified by the project's:
 `regblock_vip::bus_if`); its Rust crate, depending on `verald` and on
-`veryl-component` (which the generated code names), is a component of
-that project marked `library = true`.
+`veryl-component` (which the generated code names), is an `[[exports]]`
+package of that project, into which Veryl writes the description.
 
 What each side holds where they meet:
 

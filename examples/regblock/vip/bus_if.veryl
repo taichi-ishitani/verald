@@ -1,6 +1,6 @@
 /// A simple bus: a request is accepted at an edge where `valid` and `ready`
 /// are both high; a read's data comes back at the next edge, with `rvalid`.
-#[export(rust)]
+#[export]
 interface bus_if {
     var valid : logic    ;
     var ready : logic    ;

@@ -18,8 +18,8 @@ use std::cell::{Cell, RefCell};
 use std::fmt;
 
 pub use veryl_component::{
-    ArgError, ArgValue, BuildCtx, ClockPort, InputPort, MemberPort, ModportRef, OutputPort,
-    ResetPort, RuntimeArg, SimCtx, Value,
+    ArgError, ArgValue, BuildCtx, ClockPort, EventPort, InputPort, MemberPort, ModportRef,
+    OutputPort, ResetPort, RuntimeArg, SimCtx, Value,
 };
 
 pub use registry::Registered;
@@ -494,8 +494,8 @@ pub fn failed() -> bool {
     FAILED.get()
 }
 
-/// Whether `port` is the clock or reset that fired the current hook.
-pub fn fired(port: impl Into<InputPort>) -> bool {
-    let port = port.into();
-    with_ctx(|ctx| ctx.clock() == port).unwrap_or(false)
+/// Whether `port` (a clock or a reset) hears the event that fired the
+/// current hook: any port bound to that signal does.
+pub fn fired(port: impl EventPort) -> bool {
+    with_ctx(|ctx| ctx.fired(port)).unwrap_or(false)
 }

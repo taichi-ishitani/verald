@@ -1,7 +1,7 @@
 //! A VIP for the register block's valid/ready bus. It provides what a
 //! project using the bus needs:
 //!
-//! - the interface, for Veryl (`bus_if.veryl`, marked `#[export(rust)]`),
+//! - the interface, for Veryl (`bus_if.veryl`, marked `#[export]`),
 //!   its modports generated here ([`bus_if`]);
 //! - the testbench's agent ([`agent`]);
 //! - the bus's assertions ([`assertions`]).

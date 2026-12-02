@@ -137,9 +137,6 @@ leaves out.
 - Generating the table and the wrapper.
 - The cases not tried yet: several clocks, an unexpected finish,
   `verald_set_output`, a release build of the library.
-- After veryl-lang/veryl#3767 is merged: the host's `port_event` and port
-  descriptions without the event port, the host layer's `fired` on
-  `ctx.fired`.
 
 ## Veryl
 

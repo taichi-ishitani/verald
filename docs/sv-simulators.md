@@ -293,6 +293,3 @@ What the prototype leaves out:
 - Not tried yet: several clocks, an unexpected finish (`final`),
   `verald_set_output`, a release build of the library.
 - The table and the wrapper are written by hand.
-- After veryl-lang/veryl#3767 (references bound as deferred connections)
-  is merged: the host's `port_event` and port descriptions without the
-  event port, and the host layer's `fired` on the SDK's `ctx.fired`.

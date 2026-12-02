@@ -32,7 +32,6 @@ verald-random-macros = { path = "crates/random/macros" }
 verald-tb-core = { path = "crates/tb/core" }
 verald-tb-macros = { path = "crates/tb/macros" }
 verald-tb-runtime = { path = "crates/tb/runtime" }
-# Unreleased Veryl: master with veryl-lang/veryl#3772 (types generated
-# from `#[export(rust)]`, the SDK's signals), its branch until merged; the
-# `veryl +local` build is of the same commit.
-veryl-component = { git = "https://github.com/taichi-ishitani/veryl", branch = "feat/export-rust" }
+# The SDK released with Veryl 0.23 (`veryl +latest`): the component's ABI
+# follows Veryl's.
+veryl-component = "0.2"
