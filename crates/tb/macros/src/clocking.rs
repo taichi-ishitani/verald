@@ -270,6 +270,13 @@ pub(crate) fn clocking(attr: TokenStream2, item: TokenStream2) -> syn::Result<To
                 #ck::tick(self).await
             }
 
+            /// `tick` `n` times (`repeat (n) @(cb)`): drives the changed
+            /// outputs, waits for `n` edges, and samples every input at the
+            /// last. Returns at once for 0.
+            #vis async fn ticks(&mut self, n: u64) {
+                #ck::ticks(self, n).await
+            }
+
             /// Drives the outputs changed since the last tick now, without
             /// waiting for an edge: in a hook they reach the design when it
             /// ends (at a reset, to bring a bus to idle).

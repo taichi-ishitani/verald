@@ -63,6 +63,11 @@ Decided (implemented in the runtime, the macros in `verald-tb-macros`):
   undefined), so `init` leaves it alone. A modport's initial values are the
   clocking block's, not the modport's, since one modport struct serves
   blocks with different idle states and the SDK's `#[modport]` has none.
+- `tick!(cb, n)` (`cb.ticks(n)`) waits for `n` edges, as
+  `repeat (n) @(cb)` (`##n`): the changed outputs are driven once, the
+  clock's `n`-th edge awaited, and the inputs sampled once at it, those of
+  the edges between being overwritten unread anyway; 0 returns at once.
+  For a delay in cycles, lighter than `n` ticks.
 - `tick!(cb)`, and the waits `posedge`, `negedge`, `edge`, `changed`,
   `wait`, `tick_until`, `tick_while`, as methods taking a closure (reading
   every input at each edge) and as macros (reading only what the condition

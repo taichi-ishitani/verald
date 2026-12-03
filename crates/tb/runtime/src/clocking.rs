@@ -102,11 +102,15 @@ pub trait ClockingBlock {
 /// Waits for the next edge of a clocking block's clock, like
 /// SystemVerilog's `@(cb)`: drives the outputs assigned since the last tick,
 /// waits for the edge, and samples every input. It stands for
-/// `cb.tick().await`.
+/// `cb.tick().await`. `tick!(cb, n)` waits for `n` edges, like
+/// `repeat (n) @(cb)` (`##n`), and stands for `cb.ticks(n).await`.
 #[macro_export]
 macro_rules! tick {
     ($cb:expr) => {
         ($cb).tick().await
+    };
+    ($cb:expr, $n:expr) => {
+        ($cb).ticks($n).await
     };
 }
 
@@ -122,6 +126,19 @@ pub fn drive<C: ClockingBlock>(c: &mut C) {
 pub async fn tick<C: ClockingBlock>(c: &mut C) {
     c.__store();
     c.__clock().edge().await;
+    c.__load();
+}
+
+/// Drives the changed outputs, waits for `n` edges and samples every input
+/// at the last: the inputs at the edges between would be overwritten
+/// unread, so they are not read. `n == 0` returns at once.
+#[doc(hidden)]
+pub async fn ticks<C: ClockingBlock>(c: &mut C, n: u64) {
+    if n == 0 {
+        return;
+    }
+    c.__store();
+    c.__clock().wait(n).await;
     c.__load();
 }
 

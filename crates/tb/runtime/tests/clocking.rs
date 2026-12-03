@@ -146,6 +146,21 @@ impl Testbench for Tests {
                     Ok(())
                 });
             }
+            "ticks" => {
+                let mut cb = start.clocking::<Cb>()?;
+                start.main("test", async move {
+                    cb.bus.start = true;
+                    tick!(cb, 0);
+                    log(format!("after 0 at {}", cb.clock().edges()));
+                    tick!(cb, 3);
+                    log(format!(
+                        "after 3 at {}: {}",
+                        cb.clock().edges(),
+                        cb.bus.result
+                    ));
+                    Ok(())
+                });
+            }
             "posedge" => {
                 let mut cb = start.clocking::<Cb>()?;
                 start.main("test", async move {
@@ -333,6 +348,20 @@ fn outputs_are_driven_at_a_tick_and_inputs_sampled_after_it() {
     assert_eq!(sim.get("bus.start"), Value::from_u64(0, 1));
     assert_eq!(take_log(), ["result 9", "result 10"]);
     assert!(sim.finish_requested());
+}
+
+#[test]
+fn ticks_waits_for_n_edges_and_samples_at_the_last() {
+    let (mut sim, mut tb) = setup();
+    sim.call(&mut tb, "start", &[str("ticks")]).unwrap();
+    // `ticks(0)` returns at once; `ticks(3)` drives before waiting.
+    assert_eq!(take_log(), ["after 0 at 0"]);
+    assert_eq!(sim.get("bus.start"), Value::from_u64(1, 1));
+    for result in [1, 2, 3] {
+        sim.set("bus.result", Value::from_u64(result, 9));
+        clock(&mut sim, &mut tb);
+    }
+    assert_eq!(take_log(), ["after 3 at 3: 3"]);
 }
 
 #[test]
