@@ -29,8 +29,8 @@
 randomize()                             (run time)
   1. pre_randomize (the object's, then its random nested objects')
   2. if there are random `Vec`s: build the IR in the size phase and
-     solve it for the lengths
-  3. build the IR with the lengths fixed: variables for the random
+     solve it for the lengths and the first side of the `solve_before`s
+  3. build the IR with those fixed: variables for the random
      fields, constants for the state + the type's constraints + the
      attached sets + per-call constraints
   4. solve in stages
@@ -179,6 +179,17 @@ The macros are in `crates/random/macros/src/random.rs`.
    variables are solved together as one problem with the rest of the
    object. A constant index outside the array is an error.
 
+The first side of a `solve_before` is fixed with the sizes: its values
+from the size phase become constants of the elements phase (and are
+written back as such). An `if` on them is then folded, and the elements
+under it become variables alone (see "Variables alone" below), solved
+without SAT; an AXI-style item (`if kind == Write { .. } else { .. }`
+over 256 elements of 1024 bits) went from 0.6 s, or no solution in
+10 s, to about 10 ms (release). Only the variables named there are
+fixed, as SV fixes them before those after them: fixing every scalar
+would break a constraint tying a scalar to the elements
+(`v.sum() == total`), which the size phase does not see whole.
+
 An index that is itself random (`v[idx] == 3`) is expanded into one case
 per element: `(idx == 0 -> v_0 == 3) && (idx == 1 -> v_1 == 3) && ...`.
 
@@ -226,7 +237,9 @@ each stage adds assumptions to those of the stages before it:
    is alone when every top-level item reading it reads no other
    variable and is a hard condition, a `soft` or a `dist` on it in a
    form held as intervals: comparisons with constants, `==`/`!=`,
-   `inside`, `!`, `&&`, `||`, a cast keeping every value; not under an
+   `inside`, `!`, `&&`, `||`, a cast keeping every value, a right shift
+   by a constant (`x >> n op c`: the values of `x >> n`, each standing
+   for the 2^n values of `x` giving it); not under an
    `if`, and not in `solve_before` or a length bound. Its domain (its
    type's range, an enum's variants, each hard item and each `dist`'s
    ranges of nonzero weight) is a set of intervals; an empty one is

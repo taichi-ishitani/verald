@@ -10,7 +10,7 @@ use num_bigint::BigInt;
 use num_traits::Zero;
 
 use super::RandError;
-use super::ir::{BinOp, DistRange, Expr, Item, OriginId, UnOp, VarId};
+use super::ir::{BinOp, DistRange, Expr, Item, OriginId, UnOp, VarId, shift_amount};
 use super::rng::SplitMix64;
 use super::solve::Problem;
 use super::value::Ty;
@@ -121,26 +121,63 @@ fn cond_dom(e: &Expr, id: VarId, full: &Dom) -> Option<Dom> {
             Some(join(cond_dom(a, id, full)?, cond_dom(b, id, full)?))
         }
         Expr::Bin(op, a, b, _) if op.is_compare() => {
-            // `x op c`, or `c op x` turned around.
-            let (op, c) = match (&**a, &**b) {
-                (x, Expr::Const(c, _)) if is_var(x, id) => (*op, c),
-                (Expr::Const(c, _), x) if is_var(x, id) => (flip(*op), c),
+            // `x op c`, or `c op x` turned around; `x` may be shifted right
+            // by a constant (`x >> n op c`).
+            let (n, op, c) = match (&**a, &**b) {
+                (x, Expr::Const(c, _)) => (shifted(x, id)?, *op, c),
+                (Expr::Const(c, _), x) => (shifted(x, id)?, flip(*op), c),
                 _ => return None,
             };
-            let (min, max) = (&full[0].0, &full[full.len() - 1].1);
-            let d = match op {
-                BinOp::Eq => vec![(c.clone(), c.clone())],
-                BinOp::Ne => return Some(complement(&vec![(c.clone(), c.clone())], full)),
-                BinOp::Lt => vec![(min.clone(), c - 1)],
-                BinOp::Le => vec![(min.clone(), c.clone())],
-                BinOp::Gt => vec![(c + 1, max.clone())],
-                BinOp::Ge => vec![(c.clone(), max.clone())],
-                _ => unreachable!("a comparison"),
-            };
-            Some(meet(&norm(d), full))
+            // The values of `x >> n`, then those of `x` giving them: `x >> n`
+            // is `x` divided by 2^n, rounded down.
+            let ys = vec![(&full[0].0 >> n, &full[full.len() - 1].1 >> n)];
+            let d = compare_dom(op, c, &ys)?;
+            let xs = d
+                .into_iter()
+                .map(|(lo, hi)| (lo << n, ((hi + 1) << n) - 1))
+                .collect();
+            Some(meet(&norm(xs), full))
         }
         _ => None,
     }
+}
+
+/// The shift `n` when `e` is variable `id` (0) or `x >> n` of it with a
+/// constant `n`, either maybe cast to a type keeping every value.
+fn shifted(e: &Expr, id: VarId) -> Option<usize> {
+    match e {
+        _ if is_var(e, id) => Some(0),
+        Expr::Un(UnOp::Cast, a, ty) => {
+            let t = a.ty();
+            if ty.min() <= t.min() && t.max() <= ty.max() {
+                shifted(a, id)
+            } else {
+                None
+            }
+        }
+        Expr::Bin(BinOp::Shr, x, n, _) if is_var(x, id) => {
+            let Expr::Const(c, t) = &**n else {
+                return None;
+            };
+            Some(shift_amount(c, *t).min(u64::from(x.ty().width)) as usize)
+        }
+        _ => None,
+    }
+}
+
+/// The values of `full` (a value's range) for which `value op c` holds.
+fn compare_dom(op: BinOp, c: &BigInt, full: &Dom) -> Option<Dom> {
+    let (min, max) = (&full[0].0, &full[full.len() - 1].1);
+    let d = match op {
+        BinOp::Eq => vec![(c.clone(), c.clone())],
+        BinOp::Ne => return Some(complement(&vec![(c.clone(), c.clone())], full)),
+        BinOp::Lt => vec![(min.clone(), c - 1)],
+        BinOp::Le => vec![(min.clone(), c.clone())],
+        BinOp::Gt => vec![(c + 1, max.clone())],
+        BinOp::Ge => vec![(c.clone(), max.clone())],
+        _ => return None,
+    };
+    Some(meet(&norm(d), full))
 }
 
 fn flip(op: BinOp) -> BinOp {

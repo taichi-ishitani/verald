@@ -67,6 +67,9 @@ pub struct Builder<'c> {
     /// Length variables of `Vec`s (size phase).
     pub(crate) lens: Vec<(String, VarId)>,
     sizes: HashMap<String, usize>,
+    /// Random scalars fixed by the size phase (`solve_before`'s first
+    /// side): constants here.
+    fixed: HashMap<String, BigInt>,
     frames: Vec<Frame>,
     origins: Vec<Origin>,
     before: Vec<Vec<VarId>>,
@@ -97,6 +100,7 @@ impl<'c> Builder<'c> {
             by_path: HashMap::new(),
             lens: Vec::new(),
             sizes,
+            fixed: HashMap::new(),
             frames: vec![Frame {
                 items: Vec::new(),
                 cond: None,
@@ -185,11 +189,18 @@ impl<'c> Builder<'c> {
             self.fail(format!("`{path}` needs `#[rand(width = N)]`"));
             return Operand::Scalar(Expr::bool(false));
         };
-        if rand {
+        if let (true, Some(v)) = (rand, self.fixed.get(path)) {
+            Operand::Scalar(Expr::konst_ty(v.clone(), ty))
+        } else if rand {
             Operand::Scalar(self.new_var(path, ty, T::domain()))
         } else {
             Operand::Scalar(Expr::konst_ty(v.to_bigint(), ty))
         }
+    }
+
+    /// Fixes random scalars to values, by path (see `fixed`).
+    pub(crate) fn fix(&mut self, fixed: HashMap<String, BigInt>) {
+        self.fixed = fixed;
     }
 
     pub fn note_rand_off(&mut self, path: &str) {
@@ -857,12 +868,16 @@ pub struct Solution {
     pub(crate) values: Vec<BigInt>,
     pub(crate) by_path: HashMap<String, VarId>,
     pub(crate) sizes: HashMap<String, usize>,
+    /// The scalars the size phase fixed.
+    pub(crate) fixed: HashMap<String, BigInt>,
 }
 
 impl Solution {
     pub fn value<T: RandValue>(&self, path: &str) -> Option<T> {
-        let id = *self.by_path.get(path)?;
-        Some(T::from_bigint(&self.values[id]))
+        match self.by_path.get(path) {
+            Some(id) => Some(T::from_bigint(&self.values[*id])),
+            None => self.fixed.get(path).map(T::from_bigint),
+        }
     }
 
     pub fn size(&self, path: &str) -> Option<usize> {

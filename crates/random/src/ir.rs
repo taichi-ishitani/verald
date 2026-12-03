@@ -333,7 +333,7 @@ pub fn eval(e: &Expr, var: &dyn Fn(VarId) -> BigInt) -> Option<BigInt> {
 }
 
 /// A shift amount: the unsigned bit pattern of the right operand.
-fn shift_amount(y: &BigInt, ty: Ty) -> u64 {
+pub(crate) fn shift_amount(y: &BigInt, ty: Ty) -> u64 {
     let p = BigInt::from(ty.pattern(y));
     if p.bits() > 32 {
         u64::MAX

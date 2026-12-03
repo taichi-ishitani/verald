@@ -630,6 +630,61 @@ fn solve_before_spreads_the_first_variable() {
     );
 }
 
+#[test]
+fn solve_before_fixes_the_first_side_for_arrays() {
+    set_seed(17);
+    let mut x = Arrays::default();
+    let mut fours = 0;
+    for _ in 0..100 {
+        randomize_with!(x, {
+            idx.inside([2..=5]);
+            list.len() == idx;
+            if idx == 4 {
+                for i in 0..list.len() {
+                    list[i] == i * 3;
+                }
+            }
+            solve_before([idx], [list]);
+        })
+        .unwrap();
+        assert_eq!(x.list.len(), x.idx as usize);
+        if x.idx == 4 {
+            assert_eq!(x.list, vec![0, 3, 6, 9]);
+            fours += 1;
+        }
+    }
+    assert!(fours > 10, "idx == 4 drawn: {fours}");
+}
+
+#[test]
+fn constant_shifts_alone() {
+    set_seed(18);
+    let (mut u, mut s) = (0u16, 0i8);
+    for _ in 0..200 {
+        std_randomize!([u, s], {
+            u >> 4 == 3;
+            s >> 2 < -1;
+            s >> 9 == -1;
+        })
+        .unwrap();
+        assert!((48..=63).contains(&u), "{u}");
+        assert!(s <= -5, "{s}");
+    }
+    // A shift past the width leaves 0, or -1 for a negative value.
+    std_randomize!([u], {
+        u >> 16 == 0;
+        u > 65000;
+    })
+    .unwrap();
+    assert!(u > 65000);
+    assert!(
+        std_randomize!([u], {
+            u >> 20 != 0;
+        })
+        .is_err()
+    );
+}
+
 // ---- constraint functions ----
 
 #[constraint_fn]

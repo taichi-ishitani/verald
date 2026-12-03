@@ -136,6 +136,14 @@ Rules:
 - As in SV, a constraint cannot choose the size from the element values
   (e.g. picking the length so that `v.sum() == 100`); the size is
   fixed before the elements are solved.
+- The variables on the first side of a `solve_before` whose second side
+  names a `Vec` (`solve_before([kind, len], [v])`) are solved with the
+  sizes and then fixed, like them: the elements are solved with those
+  variables as constants. The other variables are solved again with the
+  elements. A constraint on the elements that hangs on such a variable
+  (`if kind == Kind::A { v[i] < 4; }`) is then a constraint on the
+  elements alone, which is solved much faster (see "Variables alone" in
+  `random-design.md`).
 - A constant index that falls outside the array is an error:
   `randomize()` fails and names the index. Guard it in the constraint:
   `for i in 0..v.len() { if i + 1 < v.len() { v[i] < v[i + 1]; } }`.

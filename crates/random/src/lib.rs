@@ -41,7 +41,7 @@ mod solve;
 mod value;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -679,23 +679,28 @@ fn run<T: RandStruct>(
     let owner = short_name(T::NAME);
     let timeout = TIMEOUT.with(Cell::get);
 
-    let build = |obj: &T, phase: Phase, sizes: HashMap<String, usize>| {
-        let mut b = Builder::new(phase, sizes, context);
-        let root = obj.__fields(&mut b, "", true);
-        b.with_this(root, |b| {
-            __constraints(obj, b, extra);
-            if let Some(f) = inline {
-                b.inline_block(|b| f(b));
-            }
-        });
-        let lens = b.lens.clone();
-        let by_path = b.by_path.clone();
-        b.finish(owner).map(|p| (p, lens, by_path))
-    };
+    let build =
+        |obj: &T, phase: Phase, sizes: HashMap<String, usize>, fixed: HashMap<String, BigInt>| {
+            let mut b = Builder::new(phase, sizes, context);
+            b.fix(fixed);
+            let root = obj.__fields(&mut b, "", true);
+            b.with_this(root, |b| {
+                __constraints(obj, b, extra);
+                if let Some(f) = inline {
+                    b.inline_block(|b| f(b));
+                }
+            });
+            let lens = b.lens.clone();
+            let by_path = b.by_path.clone();
+            b.finish(owner).map(|p| (p, lens, by_path))
+        };
 
-    // Sizes first, if there are random `Vec`s.
-    let (p, lens, _) = build(obj, Phase::Size, HashMap::new())?;
+    // Sizes first, if there are random `Vec`s; the first side of each
+    // `solve_before` is fixed with them, so that the elements' constraints
+    // read it as a constant.
+    let (p, lens, size_paths) = build(obj, Phase::Size, HashMap::new(), HashMap::new())?;
     let mut sizes = HashMap::new();
+    let mut fixed = HashMap::new();
     if !lens.is_empty() {
         let mut p = p;
         let limit = BigInt::from(MAX_LEN);
@@ -708,15 +713,22 @@ fn run<T: RandStruct>(
             let n = values[*id].clone();
             sizes.insert(path.clone(), usize::try_from(n).unwrap_or(0));
         }
+        let first: HashSet<ir::VarId> = p.before.iter().flatten().copied().collect();
+        for (path, id) in &size_paths {
+            if first.contains(id) {
+                fixed.insert(path.clone(), values[*id].clone());
+            }
+        }
     }
 
-    let (p, _, by_path) = build(obj, Phase::Elements, sizes.clone())?;
+    let (p, _, by_path) = build(obj, Phase::Elements, sizes.clone(), fixed.clone())?;
     let mut sat = new_solver(rng.next_u64());
     let values = solve::solve(&p, &mut rng, sat.as_mut(), timeout)?;
     let sol = Solution {
         values,
         by_path,
         sizes,
+        fixed,
     };
     obj.__write_back(&sol, "");
     obj.__state_mut().rng = Some(rng);
@@ -862,6 +874,7 @@ pub fn __std_randomize(
         values,
         by_path,
         sizes: HashMap::new(),
+        fixed: HashMap::new(),
     })
 }
 
