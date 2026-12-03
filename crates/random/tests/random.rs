@@ -565,6 +565,49 @@ fn dist_weights() {
     assert!(low > zero);
 }
 
+// A variable bound alone by constants is drawn from its domain, without
+// the SAT solver; the results are those of the solver's path.
+#[test]
+fn variables_alone() {
+    set_seed(14);
+    let mut d = Dist::default();
+    let (mut low, n) = (0, 2000);
+    for _ in 0..n {
+        randomize_with!(d, {
+            dist!(x, 0 => each 6, 1..=3 => total 3, 6..=10 => total 1);
+            x != 0;
+            y.inside([1, 5..=7]);
+            y != 6;
+        })
+        .unwrap();
+        assert!((1..=3).contains(&d.x) || (6..=10).contains(&d.x), "{}", d.x);
+        assert!([1, 5, 7].contains(&d.y), "{}", d.y);
+        low += (d.x <= 3) as u32;
+    }
+    // The `dist` among the values left: 3 : 1.
+    assert!((1350..1650).contains(&low), "low {low} of {n}");
+    // Soft constraints, kept where they fit.
+    randomize_with!(d, {
+        x < 10;
+        soft(x == 50);
+        soft(x == 4);
+        y > 200;
+        soft(!y.inside([201..=255]));
+    })
+    .unwrap();
+    assert_eq!(d.x, 4);
+    assert!(d.y > 200);
+    // No value: the report names the constraints.
+    let e = randomize_with!(d, {
+        x < 3;
+        x > 5;
+    })
+    .unwrap_err();
+    assert_eq!(e.kind(), RandErrorKind::Unsatisfiable);
+    let r = e.report();
+    assert!(r.contains("x < 3") && r.contains("x > 5"), "{r}");
+}
+
 #[test]
 fn solve_before_spreads_the_first_variable() {
     set_seed(13);

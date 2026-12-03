@@ -48,6 +48,7 @@ The code lives in `crates/random/src/`:
 | `blast.rs` | bit-blasting to CNF |
 | `sat.rs` | the `SatSolver` trait and the batsat implementation |
 | `solve.rs` | the staged solver |
+| `domain.rs` | the variables solved on their domains, without SAT |
 | `rng.rs` | SplitMix64 |
 | `value.rs` | the values that can be random variables or constants in constraints |
 | `tests.rs` | the differential test |
@@ -205,29 +206,48 @@ each stage adds assumptions to those of the stages before it:
 1. **Unconstrained variables** (used by no constraint) are picked
    directly, without SAT: a random variant for an enum, random bits
    otherwise.
-2. **Hard constraints:** each top-level item gets a selector literal
+2. **Variables alone** (`domain.rs`) are solved without SAT: a variable
+   is alone when every top-level item reading it reads no other
+   variable and is a hard condition, a `soft` or a `dist` on it in a
+   form held as intervals: comparisons with constants, `==`/`!=`,
+   `inside`, `!`, `&&`, `||`, a cast keeping every value; not under an
+   `if`, and not in `solve_before` or a length bound. Its domain (its
+   type's range, an enum's variants, each hard item and each `dist`'s
+   ranges of nonzero weight) is a set of intervals; an empty one is
+   UNSAT, naming the variable's items. The soft items narrow it,
+   highest priority first, each where the domain stays nonempty. The
+   value is drawn from the domain, by the first `dist` if there is one
+   (each value weighing its range's weight over the range's size,
+   summed where ranges overlap: the distribution the solver's path
+   gives by rejection), uniformly otherwise. Its items leave the SAT
+   instance; when nothing is left, no SAT is run. A delay drawn by
+   `std_randomize!` under a `dist` takes 2–4 µs this way (release),
+   against 30–200 µs through the stages below, nearly all of which went
+   to bit-blasting and the SAT calls.
+3. **Hard constraints:** each top-level item gets a selector literal
    (`!sel | !guard | item`), and the instance is solved with all
    selectors assumed. On UNSAT, the selectors in the unsat core name the
    conflicting items for the report. Items under an `if` are guarded by
    its condition.
-3. **`Vec` lengths** (size phase only): a length that may exceed 65536
+4. **`Vec` lengths** (size phase only): a length that may exceed 65536
    under the constraints is an `Invalid` error.
-4. **`soft`:** highest priority first (later blocks), each soft item's
+5. **`soft`:** highest priority first (later blocks), each soft item's
    selector is added if the instance stays satisfiable.
-5. **`solve_before`:** the variables are fixed in order, each to a
+6. **`solve_before`:** the variables are fixed in order, each to a
    random value checked under assumptions (8 tries), else to its value
    in a model.
-6. **`dist`:** a range is picked by its weight and a value in it, and
+7. **`dist`:** a range is picked by its weight and a value in it, and
    assumed if it fits (8 tries); otherwise the value is left to the
    solver.
-7. **The rest:** the final model. Every bit of a random variable gets a
+8. **The rest:** the final model. Every bit of a random variable gets a
    random preferred polarity (batsat's user polarity) from the object's
    generator, which spreads the solutions; uniformity is not guaranteed.
 
-Planned refinements: a domain analysis (intervals and value sets from
-`inside` and comparisons with constants) so that more variables are
-picked without SAT, and splitting `Vec` elements whose constraints refer
-only to themselves into independent sub-problems.
+Planned refinements: propagating domains between variables (a
+relation of two variables, a variable under an `if` on constants of
+others), so that more are solved without SAT, and splitting `Vec`
+elements whose constraints refer only to themselves into independent
+sub-problems.
 
 ### Bit-blasting
 
@@ -300,7 +320,8 @@ the call and committed only on success.
 - signed values wider than 128 bits
 - `randsequence`
 - caching the IR per type, and reusing the CNF across calls
-- the domain analysis stage, and splitting independent `Vec` elements
+- domains propagated between variables, and splitting independent `Vec`
+  elements
 - generic `#[randomize]` structs; a random index into an array of structs
 - a `sequential` mode for very large arrays (see the decisions below)
 

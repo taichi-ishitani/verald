@@ -8,6 +8,7 @@ use num_traits::Zero;
 
 use super::RandError;
 use super::blast::Blaster;
+use super::domain::{self, item_vars};
 use super::ir::{BinOp, DistRange, Expr, Item, Origin, VarId, eval};
 use super::rng::SplitMix64;
 use super::sat::{Lit, SatSolver, SolveResult};
@@ -64,9 +65,41 @@ pub fn solve(
     used.extend(p.bounded.iter().map(|b| b.0));
     let used: HashSet<VarId> = used.into_iter().collect();
 
+    // Variables bound only alone by constants: drawn from their domains.
+    let alone = domain::solve_alone(p, &used, rng)?;
+    let items: Vec<&Item> = p
+        .items
+        .iter()
+        .filter(|it| {
+            let mut vs = Vec::new();
+            item_vars(it, &mut vs);
+            !vs.iter().any(|v| alone.contains_key(v))
+        })
+        .collect();
+
     let mut values: Vec<BigInt> = vec![BigInt::zero(); p.vars.len()];
+    for (id, v) in &alone {
+        values[*id] = v.clone();
+    }
+    let used: HashSet<VarId> = used
+        .into_iter()
+        .filter(|v| !alone.contains_key(v))
+        .collect();
+    if items.is_empty() && used.is_empty() {
+        for (id, v) in p.vars.iter().enumerate() {
+            if !alone.contains_key(&id) {
+                values[id] = random_value(v, rng);
+            }
+        }
+        debug_assert!(check(p, &values), "the solution satisfies the constraints");
+        return Ok(values);
+    }
+
     let mut bl = Blaster::new(sat);
     for (id, v) in p.vars.iter().enumerate() {
+        if alone.contains_key(&id) {
+            continue;
+        }
         if used.contains(&id) {
             let pol: Vec<bool> = (0..v.ty.width).map(|_| rng.next_u64() & 1 == 1).collect();
             bl.declare_var(id, v.ty, &pol);
@@ -95,7 +128,7 @@ pub fn solve(
             bl.sat.add_clause(&[l]);
         }
     }
-    for it in &p.items {
+    for it in &items {
         encode_item(&mut bl, it, t, &mut hard, &mut soft, &mut dists);
     }
 
@@ -321,18 +354,6 @@ fn cond_lit(bl: &mut Blaster, e: &Expr) -> Lit {
     } else {
         side.push(l);
         bl.and_n(&side)
-    }
-}
-
-fn item_vars(it: &Item, out: &mut Vec<VarId>) {
-    match it {
-        Item::Hard(e, _) | Item::Soft(e, _) | Item::Dist(e, _, _) => e.vars(out),
-        Item::If(c, a, b) => {
-            c.vars(out);
-            for i in a.iter().chain(b) {
-                item_vars(i, out);
-            }
-        }
     }
 }
 

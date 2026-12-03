@@ -88,7 +88,8 @@ From [random-design.md](random-design.md#deferred-items).
 - Signed values wider than 128 bits.
 - `randsequence`.
 - Caching the IR per type, reusing the CNF across calls.
-- The domain analysis stage, splitting independent `Vec` elements.
+- Domains propagated between variables, splitting independent `Vec`
+  elements.
 - Generic `#[randomize]` structs; a random index into an array of
   structs.
 - A `sequential` mode for very large arrays.

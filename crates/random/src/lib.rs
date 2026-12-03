@@ -31,6 +31,7 @@
 
 mod blast;
 mod builder;
+mod domain;
 mod ir;
 mod rng;
 mod sat;
