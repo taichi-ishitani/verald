@@ -601,10 +601,7 @@ fn bytes(len: u8, size: u8) -> u16 {
 
 #[constraint_fn]
 fn in_window(v: u32) -> bool {
-    if v > 100 {
-        v < 200;
-    }
-    aligned(v, 2)
+    (v <= 100 || v < 200) && aligned(v, 2)
 }
 
 #[randomize]
@@ -645,6 +642,256 @@ fn constraint_functions_expand() {
     })
     .unwrap();
     assert_eq!(r.addr % 32, 16);
+}
+
+// A constraint function returning nothing: its items, `dist!` and `soft`
+// among them, join the caller's.
+#[constraint_fn]
+fn delay(d: u32, min: u32, mid: u32, max: u32, weight_short: u32, weight_long: u32) {
+    if max > min {
+        dist!(d, min..=mid => total weight_short, (mid + 1)..=max => total weight_long);
+    } else {
+        d == min;
+    }
+}
+
+#[constraint_fn]
+fn small_by_default(v: u32) {
+    soft(v < 4);
+}
+
+#[constraint_fn]
+fn delays(d: u32, max: u32) {
+    delay(d, 0, 2, max, 0, 1);
+    small_by_default(d);
+}
+
+#[randomize(context = Delays)]
+#[derive(Default)]
+struct Timed {
+    #[rand]
+    start: u32,
+    #[rand]
+    beats: Vec<u32>,
+    #[rand]
+    soft_one: u32,
+}
+
+struct Delays {
+    max: u32,
+    weight_long: u32,
+}
+
+#[constraints]
+impl Timed {
+    fn delays() {
+        delay(start, 0, 2, { context.max }, 1, { context.weight_long });
+        beats.len() == 4;
+        for i in 0..beats.len() {
+            delay(beats[i], 5, 5, 5, 1, 1);
+        }
+        small_by_default(soft_one);
+    }
+}
+
+#[randomize]
+#[derive(Default)]
+struct Nested {
+    #[rand]
+    d: u32,
+}
+
+#[constraints]
+impl Nested {
+    fn nested() {
+        delays(d, 9);
+    }
+}
+
+#[test]
+fn constraint_functions_returning_nothing() {
+    set_seed(21);
+    let mut t = Timed::default();
+    let long_only = Delays {
+        max: 10,
+        weight_long: 1,
+    };
+    let mut short = 0;
+    for _ in 0..200 {
+        t.randomize(&long_only).unwrap();
+        assert!(t.start <= 10);
+        short += (t.start <= 2) as u32;
+        assert_eq!(t.beats, [5, 5, 5, 5]);
+        assert!(t.soft_one < 4);
+    }
+    // Both parts weigh 1: about half short.
+    assert!((60..140).contains(&short), "{short}");
+    // A part weighing 0 is never drawn.
+    let no_long = Delays {
+        max: 10,
+        weight_long: 0,
+    };
+    for _ in 0..50 {
+        t.randomize(&no_long).unwrap();
+        assert!(t.start <= 2);
+    }
+    // Inline constraints add to them; a `soft` gives way.
+    randomize_with!(t, &long_only, {
+        start == 7;
+        soft_one == 9;
+    })
+    .unwrap();
+    assert_eq!((t.start, t.soft_one), (7, 9));
+    // Nested: the items of the inner functions join the caller's too.
+    let mut n = Nested::default();
+    for _ in 0..50 {
+        n.randomize().unwrap();
+        assert!((3..=9).contains(&n.d) && n.d < 4);
+    }
+}
+
+// `#[constant]` parameters: Rust values, read as constants.
+struct Window {
+    lo: u32,
+    his: [u32; 2],
+    on: bool,
+}
+
+#[constraint_fn]
+fn in_window_of(v: u32, #[constant] w: Window) {
+    if w.on {
+        v >= w.lo;
+        v <= w.his[1];
+        v != { w.his[0] };
+    } else {
+        v == 0;
+    }
+}
+
+#[constraint_fn]
+fn in_window_of_by(v: u32, #[constant] n: u32, #[constant] w: Window) {
+    in_window_of(v, w);
+    for i in 0..n {
+        v != w.lo + i;
+    }
+}
+
+#[constraint_fn]
+fn above(v: u32, #[constant] w: Window) -> bool {
+    v > w.his[1]
+}
+
+#[randomize(context = Window)]
+#[derive(Default)]
+struct Windowed {
+    #[rand]
+    one: u32,
+    #[rand]
+    many: u32,
+    #[rand]
+    over: u32,
+}
+
+#[constraints]
+impl Windowed {
+    fn windows() {
+        in_window_of(one, context);
+        in_window_of_by(many, { 2 }, context);
+        above(over, context);
+        over < { context.his[1] + 3 };
+    }
+}
+
+#[test]
+fn const_parameters() {
+    set_seed(5);
+    let w = Window {
+        lo: 4,
+        his: [6, 8],
+        on: true,
+    };
+    let mut x = Windowed::default();
+    for _ in 0..100 {
+        x.randomize(&w).unwrap();
+        assert!((4..=8).contains(&x.one) && x.one != 6, "{}", x.one);
+        assert!([7, 8].contains(&x.many), "{}", x.many);
+        assert!((9..11).contains(&x.over));
+    }
+    let off = Window { on: false, ..w };
+    x.randomize(&off).unwrap();
+    assert_eq!(x.one, 0);
+    // From `std_randomize!`: a local given as `{ }`, by reference.
+    let mut v = 0u32;
+    std_randomize!([v], {
+        in_window_of(v, { &w });
+    })
+    .unwrap();
+    assert!((4..=8).contains(&v) && v != 6);
+}
+
+// `let` names an expression in constraints.
+#[constraint_fn]
+fn fits(len: u8, size: u8) -> bool {
+    let bytes: u16 = ((len as u16) + 1) << size;
+    bytes <= 64 && bytes % 8 == 0
+}
+
+#[constraint_fn]
+fn within(v: u32, lo: u32, span: u32) {
+    let hi = lo + span;
+    v >= lo;
+    v <= hi;
+}
+
+#[randomize]
+#[derive(Default)]
+struct Lets {
+    #[rand]
+    len: u8,
+    #[rand]
+    size: u8,
+    #[rand]
+    a: u32,
+    #[rand]
+    b: u32,
+}
+
+#[constraints]
+impl Lets {
+    fn c() {
+        fits(len, size);
+        size < 4;
+        within(a, 10, 5);
+        let sum = a + b;
+        if sum > 20 {
+            let half = sum / 2;
+            b <= half;
+        }
+        sum < 40;
+    }
+}
+
+#[test]
+fn lets_name_expressions() {
+    set_seed(22);
+    let mut l = Lets::default();
+    for _ in 0..100 {
+        l.randomize().unwrap();
+        let bytes = (l.len as u32 + 1) << l.size;
+        assert!(bytes <= 64 && bytes.is_multiple_of(8), "{bytes}");
+        assert!((10..=15).contains(&l.a));
+        let sum = l.a + l.b;
+        assert!(sum < 40);
+        if sum > 20 {
+            assert!(l.b <= sum / 2);
+        }
+    }
+    randomize_with!(l, {
+        let total = a + b;
+        total == 30;
+    })
+    .unwrap();
+    assert_eq!(l.a + l.b, 30);
 }
 
 // ---- wide values ----

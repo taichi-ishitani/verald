@@ -695,38 +695,28 @@ impl<'c> Builder<'c> {
         true
     }
 
-    /// Ends a `bool` constraint function: its items, and its tail
-    /// expression if any, as one value.
-    pub fn fn_exit_bool(&mut self, tail: Option<Operand>) -> Operand {
+    /// Ends a constraint function returning `bool`: its expression as a
+    /// condition (not 0).
+    pub fn fn_exit_bool(&mut self, tail: Operand) -> Operand {
         self.depth -= 1;
-        let f = self.frames.pop().expect("fn frame");
-        let mut acc = Expr::bool(true);
-        let mut skip = false;
-        for it in f.items {
-            match item_expr(&it) {
-                Some(e) => acc = Expr::bin(BinOp::LAnd, acc, e),
-                None => {
-                    if it.has_skip() {
-                        skip = true;
-                    } else {
-                        self.fail("`soft` and `dist` are not allowed in a constraint function");
-                    }
-                }
-            }
-        }
-        if let Some(t) = tail {
-            let t = self.scalar_of(t);
-            if t.has_skip() {
-                skip = true;
-            } else {
-                acc = Expr::bin(BinOp::LAnd, acc, Expr::truth(t));
-            }
-        }
-        if skip {
+        self.frames.pop().expect("fn frame");
+        let t = self.scalar_of(tail);
+        if t.has_skip() {
             Operand::skip()
         } else {
-            Operand::Scalar(acc)
+            Operand::Scalar(Expr::truth(t))
         }
+    }
+
+    /// Ends a constraint function returning nothing: its items join the
+    /// caller's, as if written there.
+    pub fn fn_exit_items(&mut self) -> ConstraintItems {
+        self.depth -= 1;
+        let f = self.frames.pop().expect("fn frame");
+        for it in f.items {
+            self.push(it);
+        }
+        ConstraintItems
     }
 
     pub fn fn_exit_value<T: RandValue>(&mut self, tail: Operand) -> Operand {
@@ -739,25 +729,76 @@ impl<'c> Builder<'c> {
     }
 }
 
-/// A constraint item as an expression (inside constraint functions).
-fn item_expr(it: &Item) -> Option<Expr> {
-    match it {
-        Item::Hard(e, _) => Some(e.clone()),
-        Item::If(c, a, b) => {
-            let all = |v: &[Item]| -> Option<Expr> {
-                let mut acc = Expr::bool(true);
-                for i in v {
-                    acc = Expr::bin(BinOp::LAnd, acc, item_expr(i)?);
-                }
-                Some(acc)
-            };
-            let (ta, tb) = (all(a)?, all(b)?);
-            let t = Expr::bin(BinOp::LAnd, c.clone(), ta);
-            let f = Expr::bin(BinOp::LAnd, Expr::un(UnOp::LNot, c.clone()), tb);
-            Some(Expr::bin(BinOp::LOr, t, f))
-        }
-        Item::Soft(..) | Item::Dist(..) => None,
+/// What a constraint function returning nothing gives its caller: its items
+/// have joined the caller's, so there is no value. Being no [`Operand`], it
+/// cannot be used in an expression (a compile error).
+pub struct ConstraintItems;
+
+/// An operand used as a value: a call of a constraint function in an
+/// expression goes through it, so that one returning nothing fails to
+/// compile at the call.
+#[inline]
+pub fn value(o: Operand) -> Operand {
+    o
+}
+
+/// An argument of a constraint function given as a Rust value (`{ expr }`,
+/// `context.x`, or a `#[constant]` parameter of the caller): a constant to a
+/// parameter of the constraints, the value itself to a `#[constant]` one.
+pub struct ConstArg<'a, V: ?Sized>(pub &'a V);
+
+/// What a parameter of a constraint function takes: an expression of the
+/// constraints, or a Rust value made a constant.
+pub trait IntoOperand {
+    fn into_operand(self, b: &mut Builder) -> Operand;
+}
+
+impl IntoOperand for Operand {
+    #[inline]
+    fn into_operand(self, _b: &mut Builder) -> Operand {
+        self
     }
+}
+
+impl<V: RandValue> IntoOperand for ConstArg<'_, V> {
+    #[inline]
+    fn into_operand(self, b: &mut Builder) -> Operand {
+        b.konst(self.0)
+    }
+}
+
+/// What a `#[constant]` parameter of type `T` takes: a Rust value, as a `T`
+/// or a reference to one.
+#[diagnostic::on_unimplemented(
+    message = "a `#[constant]` parameter takes a Rust value: `{{ expr }}`, `context.x` or a `#[constant]` parameter",
+    label = "not a Rust value of type `{T}`"
+)]
+pub trait ConstParam<T: ?Sized> {
+    fn get(&self) -> &T;
+}
+
+impl<T: ?Sized, V: std::borrow::Borrow<T> + ?Sized> ConstParam<T> for ConstArg<'_, V> {
+    #[inline]
+    fn get(&self) -> &T {
+        self.0.borrow()
+    }
+}
+
+/// A constraint statement's value: a condition, added as a hard
+/// constraint, or the items of a constraint function returning nothing,
+/// already added.
+pub trait ConstraintStmt {
+    fn add(self, b: &mut Builder, file: &str, line: u32, text: &str);
+}
+
+impl ConstraintStmt for Operand {
+    fn add(self, b: &mut Builder, file: &str, line: u32, text: &str) {
+        b.hard(self, file, line, text);
+    }
+}
+
+impl ConstraintStmt for ConstraintItems {
+    fn add(self, _b: &mut Builder, _file: &str, _line: u32, _text: &str) {}
 }
 
 /// An element of `inside([..])`.

@@ -198,6 +198,7 @@ are:
 | `~a`, `!a` | `bit_not(a)`, `!a` (`!` is logical, as in SV) |
 | `soft x == 3;` | `soft(x == 3);` |
 | `unique {a, b, c};` | `unique([a, b, c]);` or `unique(arr);` |
+| `let total = a + b;` (SV's `let` declaration) | `let total = a + b;` or `let total: u16 = a + b;` |
 | `foreach (arr[i]) arr[i] < 10;` | `for i in 0..arr.len() { arr[i] < 10; }` |
 | `solve a before b;` | `solve_before([a], [b]);` |
 | `arr.size()` | `arr.len()` |
@@ -205,6 +206,14 @@ are:
 
 Notes:
 
+- **`let`** names an expression, as SV's `let` declaration does: the
+  name stands for the expression wherever it is used after it, to the
+  end of its block; it is no variable of its own and is never assigned.
+  With a type (`let bytes: u16 = ..`), the expression is resized to it,
+  as an argument is to a constraint function's parameter. A name given by
+  `let` is not a Rust value, so it cannot be used inside `{ }`. The
+  solver gets the expression at each use (it is not shared), so a `let`
+  makes the constraints shorter to write, not smaller to solve.
 - **Implication** has no separate form: SV `a -> { ... }` means the same
   as an `if` without `else`.
 - **`dist` weights** use keywords instead of `:=` and `:/`, which do not
@@ -226,29 +235,56 @@ Notes:
   `#[constraint_fn]` has a body written in the same constraint syntax,
   and a call to it is expanded in place. The solver sees through the
   call, so its arguments may be random variables and are solved together
-  with the rest.
+  with the rest. Whether it returns a value says which of two kinds it
+  is:
+
+  | Returns | Body | Used as | Like SV's |
+  |---|---|---|---|
+  | a value (`bool`, `u16`, ..) | one expression, after `let`s if any | an expression: `burst_bytes(len, size) <= 4096;`, `!aligned(addr, 32)`; written alone as a statement, a constraint: `aligned(addr, 4);` | a function returning a value |
+  | nothing | constraint items (`expr;`, `if`, `for`, `soft`, `dist!`, ..) | a statement only: `delay(start_delay, ..);` | a macro of constraints, called as a `function void` is |
 
   ```rust
+  #[constraint_fn]
+  fn burst_bytes(len: u8, size: u8) -> u16 {
+      ((len as u16) + 1) << size
+  }
+
   #[constraint_fn]
   fn aligned(addr: u32, size: u32) -> bool {
       addr % size == 0
   }
 
   #[constraint_fn]
-  fn burst_bytes(len: u8, size: u8) -> u16 {
-      ((len as u16) + 1) << size
+  pub fn delay(d: u32, min: u32, mid: u32, max: u32, short: u32, long: u32) {
+      if max > min {
+          dist!(d, min..=mid => total short, (mid + 1)..=max => total long);
+      } else {
+          d == min;
+      }
   }
 
   #[constraints]
   impl AxiReq {
-      fn align() { aligned(addr, 4); }
       fn limit() { burst_bytes(len, size) <= 4096; }
+      fn align() { aligned(addr, 4); }
+      fn delays() { delay(start_delay, 0, 2, { context.max_delay }, 1, 1); }
   }
   ```
 
-  - A function returning `bool` is used as a constraint; its body is
-    constraint items (`expr;`, `if`, ...). A function returning another
-    type is expanded as an expression; its body is that expression.
+  - **Returning a value.** The body is one expression (after `let`s
+    naming its parts, if any), which the call stands for wherever an
+    expression may be: `burst_bytes(len, size) <= 4096`, `sum(a, b) ==
+    10`, `!aligned(addr, 32)`, an argument of another function. A body
+    that is not one expression (constraint items other than `let`s before
+    it) does not compile: a condition of several parts is written as one
+    expression (`(v <= 100 || v < 200) && aligned(v, 2)`), or as a
+    function returning nothing.
+  - **Returning nothing.** A group of constraint items for reuse, as an SV
+    macro of constraints: a call, written as a statement, adds the body's
+    items to the caller's as if they were written there, so the body may
+    hold `soft` and `dist!` as well. Its items hold together, as the
+    caller's own do (their `&&`). It has no value: used in an expression,
+    it is a compile error at the call.
   - Arguments are resized to the parameter types, as `as` does, so the
     widths of bitwise operators and shifts in the body follow the
     parameter types. The result is resized to the return type only at
@@ -258,8 +294,37 @@ Notes:
     outside `{ }` it can call only `#[constraint_fn]` functions, and other
     functions are called inside `{ }`. Inside `{ }`, the function's
     parameters cannot be used (compile error), since they may be random
-    variables; only expressions independent of the arguments, such as
-    constants, are allowed there.
+    variables; only `#[constant]` parameters and expressions independent
+    of the arguments, such as constants, are allowed there.
+  - **`#[constant]` parameters** take a Rust value, not an expression of
+    the constraints: a configuration, or a count for a `for`. In the body
+    it is a constant, read when `randomize()` is called, as `context`
+    is: its fields and constant indices (`cfg.max`, `cfg.mid[0]`) are
+    constants outside `{ }`, and it is a plain Rust reference inside
+    them. The function receives it by reference; an argument for it is
+    `context`, `context.x`, a `#[constant]` parameter of the caller, or
+    `{ expr }` (a value or a reference). A random variable given to it
+    is a compile error. A parameter without `#[constant]` given a Rust
+    value makes it a constant, as before. (`#[const]` would read better,
+    but Rust does not take a keyword as an attribute's name.)
+
+    ```rust
+    #[constraint_fn]
+    pub fn delay(d: u32, #[constant] cfg: DelayConfig) {
+        if cfg.max > cfg.min {
+            dist!(d, cfg.min..=cfg.mid => total cfg.short,
+                     (cfg.mid + 1)..=cfg.max => total cfg.long);
+        } else {
+            d == cfg.min;
+        }
+    }
+
+    #[constraints]
+    impl AxiReq {
+        fn delays() { delay(start_delay, context.start_delay); }
+    }
+    ```
+
   - Recursion is not supported. A function calling itself is a compile
     error; mutual recursion is caught by a limit on the expansion depth
     when the IR is built, and `randomize()` fails.
@@ -328,8 +393,10 @@ randomize_with!(burst, &cfg, { len == context.max_len - 1; })?;
 
 - `context.x` (and `context.a.b`) is read as a constant when
   `randomize()` is called, as a set's `self.x`; inside `{ }` it is the
-  plain Rust reference. `context` alone is not a value, and a field may
-  not be named `context`.
+  plain Rust reference. `context.a[0]` (a constant index) is read the same
+  way. `context` alone is not a value, but may be given to a
+  [`#[constant]` parameter](#functions-in-constraints); a field may not be
+  named `context`.
 - A type with a context has `randomize(&mut self, context: &C)` and
   `randomize_with(set, context)`; the trait `Randomize` has them as
   `randomize_in` / `randomize_with_in`. A type without one keeps the forms

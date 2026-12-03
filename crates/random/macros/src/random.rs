@@ -65,8 +65,13 @@ enum Mode {
     Type,
     /// `#[constraints(for T)] impl Set`: as `Type`; `self.x` is the set's.
     Set,
-    /// `#[constraint_fn]`: single identifiers are parameters.
-    Fn { name: String, params: Vec<String> },
+    /// `#[constraint_fn]`: single identifiers are parameters; `consts` are
+    /// the `#[constant]` ones, Rust values.
+    Fn {
+        name: String,
+        params: Vec<String>,
+        consts: Vec<String>,
+    },
     /// `randomize_with!`: fields, checked at run time; `local::x`.
     Inline,
     /// `std_randomize!`: the randomized locals.
@@ -78,6 +83,8 @@ struct Cg {
     /// Whether the body reads the randomization's context (`context.x`).
     uses_context: bool,
     loop_vars: Vec<String>,
+    /// Names given by `let`, in scope: each an expression (an `Operand`).
+    lets: Vec<String>,
     /// Field names used, for the compile-time check.
     fields: Vec<(String, Span)>,
     tmp: usize,
@@ -89,6 +96,7 @@ impl Cg {
             mode,
             uses_context: false,
             loop_vars: Vec::new(),
+            lets: Vec::new(),
             fields: Vec::new(),
             tmp: 0,
         }
@@ -102,10 +110,19 @@ impl Cg {
     // ---- statements ----
 
     fn block(&mut self, block: &Block) -> syn::Result<TokenStream2> {
+        // A `let` is seen to the end of its block, as in Rust.
+        let mark = self.lets.len();
         let mut out = TokenStream2::new();
         for s in &block.stmts {
-            out.extend(self.stmt(s, true)?);
+            match self.stmt(s, true) {
+                Ok(ts) => out.extend(ts),
+                Err(e) => {
+                    self.lets.truncate(mark);
+                    return Err(e);
+                }
+            }
         }
+        self.lets.truncate(mark);
         Ok(out)
     }
 
@@ -121,10 +138,7 @@ impl Cg {
                 self.stmt_expr(e)
             }
             Stmt::Macro(m) => self.stmt_macro(&m.mac),
-            Stmt::Local(l) => Err(err(
-                l.span(),
-                "`let` is not allowed in constraints; use `{ expr }` for a Rust value",
-            )),
+            Stmt::Local(l) => self.stmt_let(l),
             Stmt::Item(i) => Err(err(i.span(), "items are not allowed in constraints")),
         }
     }
@@ -159,12 +173,58 @@ impl Cg {
                 } })
             }
             _ => {
-                let v = self.expr(e)?;
+                // A condition, or a call of a constraint function returning
+                // nothing, whose items are already the caller's.
+                let v = match e {
+                    Expr::Call(c) => self.call(c)?,
+                    _ => self.expr(e)?,
+                };
                 let loc = loc(e.span());
                 let text = text_of(&quote!(#e));
-                Ok(quote! { { let __rv_c = #v; #b.hard(__rv_c, #loc, #text); } })
+                let rt = rt();
+                Ok(quote! { {
+                    let __rv_c = #v;
+                    #rt::ConstraintStmt::add(__rv_c, #b, #loc, #text);
+                } })
             }
         }
+    }
+
+    /// `let name = expr;` or `let name: T = expr;`: a name for an
+    /// expression, not a variable of its own. The expression is built once
+    /// and stands wherever the name is used; with a type, it is resized to
+    /// it, as an argument is to a parameter.
+    fn stmt_let(&mut self, l: &syn::Local) -> syn::Result<TokenStream2> {
+        let b = bv();
+        let rt = rt();
+        let (pat, ty) = match &l.pat {
+            Pat::Type(pt) => (&*pt.pat, Some(&*pt.ty)),
+            p => (p, None),
+        };
+        let Pat::Ident(pi) = pat else {
+            return Err(err(pat.span(), "expected a name: `let name = expr;`"));
+        };
+        if pi.by_ref.is_some() || pi.mutability.is_some() || pi.subpat.is_some() {
+            return Err(err(pi.span(), "expected a name: `let name = expr;`"));
+        }
+        let Some(init) = &l.init else {
+            return Err(err(l.span(), "a `let` in constraints needs a value"));
+        };
+        if init.diverge.is_some() {
+            return Err(err(l.span(), "`let .. else` is not allowed in constraints"));
+        }
+        let v = self.expr(&init.expr)?;
+        let id = &pi.ident;
+        // The name is seen from the next statement on, so the value may
+        // still read what it shadows.
+        self.lets.push(id.unraw().to_string());
+        let value = match ty {
+            Some(ty) => quote!(#b.cast::<#ty>(__rv_l)),
+            None => quote!(__rv_l),
+        };
+        Ok(quote! {
+            let #id: #rt::Operand = { let __rv_l = #v; #value };
+        })
     }
 
     fn stmt_if(&mut self, i: &syn::ExprIf) -> syn::Result<TokenStream2> {
@@ -302,10 +362,7 @@ impl Cg {
                 self.check_rust_block(&bl.block)?;
                 Ok(quote!(#b.konst(&(#bl))))
             }
-            Expr::Field(f) if rooted_at_context(&f.base) => {
-                self.context_used(f.span())?;
-                Ok(quote!(#b.konst(&(#f))))
-            }
+            Expr::Field(_) | Expr::Index(_) if self.rust_value(e)? => Ok(quote!(#b.konst(&(#e)))),
             Expr::Field(f) => {
                 let syn::Member::Named(name) = &f.member else {
                     return Err(err(f.member.span(), "expected a field name"));
@@ -356,7 +413,12 @@ impl Cg {
                 Ok(quote!({ let #t = #a; #b.cast::<#ty>(#t) }))
             }
             Expr::MethodCall(m) => self.method(m),
-            Expr::Call(c) => self.call(c),
+            Expr::Call(c) => {
+                // A value: a constraint function returning nothing is no
+                // value, and fails to compile here, pointing at the call.
+                let call = self.call(c)?;
+                Ok(quote!(#rt::value(#call)))
+            }
             other => Err(err(
                 other.span(),
                 "unsupported in constraints (see the constraint items in docs/random.md)",
@@ -371,7 +433,13 @@ impl Cg {
             if self.loop_vars.contains(&name) {
                 return Ok(quote!(#b.index_var(#id)));
             }
-            if let Mode::Fn { params, .. } = &self.mode {
+            if self.lets.contains(&name) {
+                return Ok(quote!(#id.clone()));
+            }
+            if let Mode::Fn { params, consts, .. } = &self.mode {
+                if consts.contains(&name) {
+                    return Ok(quote!(#b.konst(#id)));
+                }
                 if params.contains(&name) {
                     return Ok(quote!(#id.clone()));
                 }
@@ -489,13 +557,34 @@ impl Cg {
         let mut binds = TokenStream2::new();
         let mut names = Vec::new();
         for a in &c.args {
+            // A Rust value goes as it is: a `#[constant]` parameter takes it,
+            // another makes it a constant.
+            // `context` or a `#[constant]` parameter: a reference already.
+            if let Expr::Path(p) = a
+                && let Some(id) = p.path.get_ident()
+                && self.rust_value(a)?
+            {
+                names.push(quote!(#rt::ConstArg(#id)));
+                continue;
+            }
+            if let Expr::Block(bl) = a {
+                self.check_rust_block(&bl.block)?;
+                names.push(quote!(#rt::ConstArg(&(#a))));
+                continue;
+            }
+            if matches!(a, Expr::Field(_) | Expr::Index(_)) && self.rust_value(a)? {
+                names.push(quote!(#rt::ConstArg(&(#a))));
+                continue;
+            }
             let v = self.expr(a)?;
             let t = self.tmp();
             binds.extend(quote!(let #t = #v;));
-            names.push(t);
+            names.push(quote!(#t));
         }
         let f = &fp.path;
-        Ok(quote!({ #binds #f(#b, #(#names),*) }))
+        // Spanned at the call, so that a type error (a function returning
+        // nothing used as a value) points at it.
+        Ok(quote_spanned!(c.span()=> { #binds #f(#b, #(#names),*) }))
     }
 
     /// A `{ expr }` is Rust code; in a constraint function it cannot see
@@ -511,29 +600,43 @@ impl Cg {
         if matches!(self.mode, Mode::Type | Mode::Set) && mentions(quote!(#block)) {
             self.uses_context = true;
         }
-        if let Mode::Fn { params, .. } = &self.mode {
-            fn walk(ts: TokenStream2, params: &[String]) -> Option<Span> {
-                for t in ts {
-                    match t {
-                        TokenTree::Ident(i) if params.contains(&i.to_string()) => {
-                            return Some(i.span());
-                        }
-                        TokenTree::Group(g) => {
-                            if let Some(s) = walk(g.stream(), params) {
-                                return Some(s);
-                            }
-                        }
-                        _ => {}
+        fn walk(ts: TokenStream2, names: &[String]) -> Option<Span> {
+            for t in ts {
+                match t {
+                    TokenTree::Ident(i) if names.contains(&i.to_string()) => {
+                        return Some(i.span());
                     }
+                    TokenTree::Group(g) => {
+                        if let Some(s) = walk(g.stream(), names) {
+                            return Some(s);
+                        }
+                    }
+                    _ => {}
                 }
-                None
             }
-            if let Some(s) = walk(quote!(#block), params) {
-                return Err(err(
-                    s,
-                    "a parameter cannot be used inside `{ }`: it may be a random variable",
-                ));
-            }
+            None
+        }
+        if let Some(s) = walk(quote!(#block), &self.lets) {
+            return Err(err(
+                s,
+                "a name given by `let` cannot be used inside `{ }`: it is an expression of the constraints",
+            ));
+        }
+        if let Mode::Fn { params, consts, .. } = &self.mode
+            && let Some(s) = walk(
+                quote!(#block),
+                &params
+                    .iter()
+                    .filter(|p| !consts.contains(p))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+        {
+            return Err(err(
+                s,
+                "a parameter cannot be used inside `{ }`: it may be a random variable; \
+                 a `#[constant]` one can",
+            ));
         }
         Ok(())
     }
@@ -549,6 +652,34 @@ impl Cg {
                 span,
                 "`context` is for the constraints of a type and for `randomize_with!`",
             )),
+        }
+    }
+
+    /// Whether `e` is a Rust value read through fields and constant
+    /// indices from `context` or a `#[constant]` parameter (`context.x`,
+    /// `config.mid[0]`): a constant, evaluated as Rust code.
+    fn rust_value(&mut self, e: &Expr) -> syn::Result<bool> {
+        match e {
+            Expr::Path(p) => {
+                let Some(id) = p.path.get_ident() else {
+                    return Ok(false);
+                };
+                if self.loop_vars.contains(&id.to_string()) || self.lets.contains(&id.to_string()) {
+                    return Ok(false);
+                }
+                if let Mode::Fn { consts, .. } = &self.mode {
+                    return Ok(consts.contains(&id.unraw().to_string()));
+                }
+                if id == "context" {
+                    self.context_used(id.span())?;
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            Expr::Field(f) => self.rust_value(&f.base),
+            Expr::Paren(p) => self.rust_value(&p.expr),
+            Expr::Index(ix) => Ok(matches!(&*ix.index, Expr::Lit(_)) && self.rust_value(&ix.expr)?),
+            _ => Ok(false),
         }
     }
 
@@ -587,16 +718,6 @@ impl Cg {
             });
         }
         out
-    }
-}
-
-/// Whether a field access starts at `context` (`context.x`, `context.a.b`).
-fn rooted_at_context(e: &Expr) -> bool {
-    match e {
-        Expr::Path(p) => p.path.is_ident("context"),
-        Expr::Field(f) => rooted_at_context(&f.base),
-        Expr::Paren(p) => rooted_at_context(&p.expr),
-        _ => false,
     }
 }
 
@@ -1171,6 +1292,7 @@ pub fn constraint_fn(attr: TokenStream2, item: TokenStream2) -> syn::Result<Toke
     let b = bv();
     let name = f.sig.ident.clone();
     let mut params = Vec::new();
+    let mut consts = Vec::new();
     let mut casts = TokenStream2::new();
     let mut new_inputs = TokenStream2::new();
     for a in &f.sig.inputs {
@@ -1182,61 +1304,87 @@ pub fn constraint_fn(attr: TokenStream2, item: TokenStream2) -> syn::Result<Toke
         };
         let id = &pi.ident;
         let ty = &pt.ty;
+        let mut is_const = false;
+        for at in &pt.attrs {
+            if at.path().is_ident("constant") && matches!(at.meta, syn::Meta::Path(_)) {
+                is_const = true;
+            } else {
+                return Err(err(at.span(), "a parameter takes only `#[constant]`"));
+            }
+        }
         params.push(id.unraw().to_string());
-        new_inputs.extend(quote!(#id: #rt::Operand,));
-        casts.extend(quote!(let #id = #b.cast::<#ty>(#id);));
+        if is_const {
+            consts.push(id.unraw().to_string());
+            new_inputs.extend(quote!(#id: impl #rt::ConstParam<#ty>,));
+            casts.extend(quote!(let #id: &#ty = #rt::ConstParam::get(&#id);));
+        } else {
+            new_inputs.extend(quote!(#id: impl #rt::IntoOperand,));
+            casts.extend(quote! {
+                let #id = #rt::IntoOperand::into_operand(#id, #b);
+                let #id = #b.cast::<#ty>(#id);
+            });
+        }
     }
-    let ReturnType::Type(_, ret) = &f.sig.output else {
-        return Err(err(
-            f.sig.span(),
-            "a constraint function returns `bool` or a value",
-        ));
-    };
-    let is_bool = matches!(&**ret, Type::Path(p) if p.path.is_ident("bool"));
     let mut cg = Cg::new(Mode::Fn {
         name: name.to_string(),
         params,
+        consts,
     });
-    let stmts = &f.block.stmts;
-    let (body, tail) = match stmts.last() {
-        Some(Stmt::Expr(e, None)) if !matches!(e, Expr::If(_) | Expr::ForLoop(_)) => {
-            let mut body = TokenStream2::new();
-            for s in &stmts[..stmts.len() - 1] {
-                body.extend(cg.stmt(s, false)?);
-            }
-            (body, Some(cg.expr(e)?))
-        }
-        _ => {
-            let mut body = TokenStream2::new();
-            for s in stmts {
-                body.extend(cg.stmt(s, true)?);
-            }
-            (body, None)
-        }
-    };
     let fname = name.to_string();
+    let vis = &f.vis;
+    let attrs = &f.attrs;
+    // Returning nothing: constraint items, `soft` and `dist!` among them,
+    // added to the caller's as if written there.
+    let ReturnType::Type(_, ret) = &f.sig.output else {
+        let mut body = TokenStream2::new();
+        for s in &f.block.stmts {
+            body.extend(cg.stmt(s, true)?);
+        }
+        return Ok(quote! {
+            #(#attrs)*
+            #[allow(unused_variables, unused_braces, clippy::all)]
+            #vis fn #name(#b: &mut #rt::Builder, #new_inputs) -> #rt::ConstraintItems {
+                #casts
+                if !#b.fn_enter(#fname) {
+                    return #rt::ConstraintItems;
+                }
+                #body
+                #b.fn_exit_items()
+            }
+        });
+    };
+    // Returning a value: one expression, which the call stands for.
+    let is_bool = matches!(&**ret, Type::Path(p) if p.path.is_ident("bool"));
+    // `let`s may name parts of it first.
+    let stmts = f.block.stmts.as_slice();
+    let (Some(Stmt::Expr(e, None)), true) = (
+        stmts.last(),
+        stmts[..stmts.len().saturating_sub(1)]
+            .iter()
+            .all(|s| matches!(s, Stmt::Local(_))),
+    ) else {
+        return Err(err(
+            f.block.span(),
+            "a constraint function returning a value has one expression as its body, \
+             after `let`s if any; constraint items go in one returning nothing",
+        ));
+    };
+    let mut lets = TokenStream2::new();
+    for s in &stmts[..stmts.len() - 1] {
+        lets.extend(cg.stmt(s, false)?);
+    }
+    let tail = cg.expr(e)?;
     let exit = if is_bool {
-        match tail {
-            Some(t) => quote! {
-                let __rv_tail = #t;
-                #b.fn_exit_bool(::core::option::Option::Some(__rv_tail))
-            },
-            None => quote!(#b.fn_exit_bool(::core::option::Option::None)),
+        quote! {
+            let __rv_tail = #tail;
+            #b.fn_exit_bool(__rv_tail)
         }
     } else {
-        let Some(t) = tail else {
-            return Err(err(
-                f.block.span(),
-                "a constraint function returning a value ends with an expression",
-            ));
-        };
         quote! {
-            let __rv_tail = #t;
+            let __rv_tail = #tail;
             #b.fn_exit_value::<#ret>(__rv_tail)
         }
     };
-    let vis = &f.vis;
-    let attrs = &f.attrs;
     Ok(quote! {
         #(#attrs)*
         #[allow(unused_variables, unused_braces, clippy::all)]
@@ -1245,7 +1393,7 @@ pub fn constraint_fn(attr: TokenStream2, item: TokenStream2) -> syn::Result<Toke
             if !#b.fn_enter(#fname) {
                 return #b.bool_lit(false);
             }
-            #body
+            #lets
             #exit
         }
     })

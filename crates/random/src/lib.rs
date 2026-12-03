@@ -889,8 +889,9 @@ pub fn __randcase_pick(weights: &[u64]) -> Option<usize> {
 #[doc(hidden)]
 pub mod __rt {
     pub use super::builder::{
-        Builder, InsideItem, InsideSource, Operand, Probe, Solution, TcNone, TcProbe, TcReal,
-        ViaField, ViaOther, elem, has_field, join,
+        Builder, ConstArg, ConstParam, ConstraintItems, ConstraintStmt, InsideItem, InsideSource,
+        IntoOperand, Operand, Probe, Solution, TcNone, TcProbe, TcReal, ViaField, ViaOther, elem,
+        has_field, join, value,
     };
     pub use super::ir::{BinOp, UnOp};
     pub use super::value::{RandValue, Ty};

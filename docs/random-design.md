@@ -94,13 +94,58 @@ The macros are in `crates/random/macros/src/random.rs`.
   implements `Constraints<T>` for it. Attached sets are held as
   `ConstraintSet<T>` (`Arc<dyn Constraints<T>>`), so the object's type
   does not change and `clone()` shares them.
+- **`let`** in constraints names an expression: the macro binds the
+  name to the expression's `Operand` in the generated Rust code, at the
+  same place in the same block, so Rust's scoping is the name's, and a
+  use of the name is a clone of that operand. It is built once per
+  build of the IR; the tree it is cloned into is not shared further, so
+  each use is blasted again.
 - **`#[constraint_fn]`** cannot be expanded in the caller's tokens: a
   proc macro cannot read the body of a function defined elsewhere.
   Instead it generates an ordinary function that takes the arguments as
   IR and returns IR, and the expansion happens when the IR is built.
   Because the parameters are IR, not Rust values, a `{ expr }` inside the
-  body cannot use them (compile error). Direct recursion is detected by
+  body cannot use them (compile error), except `#[constant]` ones. Direct recursion is detected by
   the macro; mutual recursion by a depth limit while building the IR.
+  - Its kind follows its signature, not where it is called. A function
+    returning a value has one expression as its body, after `let`s if
+    any (anything else does not compile), which the call stands for: a `bool` as its truth,
+    another type resized to it. A function returning nothing has
+    constraint items as its body, built in a frame of its own and handed
+    to the caller's unchanged, so they may include `soft` and `dist` (a
+    group of constraints for reuse, as an SV macro of constraints); it
+    returns a marker (`ConstraintItems`) that is no operand,
+    so a call used as a value (which goes through `value(Operand)`) fails
+    to compile, at the call, and a call written as a statement goes
+    through `ConstraintStmt`, which adds an operand as a hard constraint
+    and takes the marker as already added.
+  - A function returning `bool` once also took constraint items, folded
+    into one condition (their `&&`, an `if` as `(c && a) || (!c && b)`)
+    so that it could stand in an expression; `soft` and `dist`, which
+    have no value as conditions, were refused there, when the IR was
+    built. With the items in functions returning nothing, a function's
+    behaviour follows from whether it returns a value alone, and both
+    mistakes (items in a value, a group of items used as a value) are
+    compile errors. A separate attribute for the groups
+    (`constraint_macro`, `constraint_include`, ..) was considered; the
+    signature says the same with no new name, as SV's `function void`
+    does.
+  - **`#[constant]` parameters** are Rust values, so that a function can
+    take a configuration (a struct, which is no IR) and use it as
+    constants, as `context` is used. The generated function takes it as
+    `impl ConstParam<T>` and binds it as `&T`; the others take `impl
+    IntoOperand`. At a call, an argument that is a Rust value (`{ expr }`,
+    `context` and paths from it, a `#[constant]` parameter and paths from
+    it) goes as `ConstArg(&value)`, which a `#[constant]` parameter
+    borrows (`Borrow<T>`, so a value or a reference) and another turns
+    into a constant; any other argument goes as an `Operand`, which only
+    the others take, so a random variable given to a `#[constant]`
+    parameter fails to compile at the call. In the body, a path of
+    fields and literal indices from one is a constant, built with
+    `konst` from the Rust expression. The macro sees no type at a call,
+    so the parameter's kind is told by these traits, not by the macro.
+    Telling the kind by the parameter's type (a reference) was
+    considered; an attribute says it openly and serves scalars too.
 
 ## Arrays
 
