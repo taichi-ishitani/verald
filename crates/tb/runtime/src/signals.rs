@@ -215,9 +215,13 @@ impl Future for ResetWait {
 }
 
 /// Runs a driver's or a monitor's work across resets: calls `on_reset`,
-/// waits for the reset to be released, then runs `body` until the reset is
-/// asserted, which drops it, and starts over. Returns only on an error of
-/// `body`.
+/// waits for the reset to be asserted and then released, runs `body` until
+/// the reset is asserted again, which drops it, and starts over. Returns
+/// only on an error of `body`.
+///
+/// Nothing runs before the first reset, as a UVM driver waits for its
+/// reset's first release: work started at the beginning would be cut by
+/// it. A reset never asserted runs nothing.
 ///
 /// `body` is the component's whole work: one loop, or several joined, which
 /// a reset then stops all at once, with what they forked. `state` is what
@@ -234,6 +238,9 @@ pub async fn run_with_reset<S>(
 ) -> Result<std::convert::Infallible, crate::TestError> {
     loop {
         on_reset(state);
+        // At once after a reset cut `body` short; at the start, the first
+        // reset's assertion.
+        reset.asserted().await;
         reset.released().await;
         match crate::first(body(state), reset.asserted()).await {
             crate::Either::First(Err(error)) => return Err(error),

@@ -258,7 +258,7 @@ impl Testbench for Tests {
                     never.map(|_| ())
                 });
                 start.main("test", async move {
-                    clk.wait(4).await;
+                    clk.wait(6).await;
                     Ok(())
                 });
             }
@@ -413,21 +413,26 @@ fn a_member_too_wide_for_its_field_fails_the_start() {
 }
 
 #[test]
-fn run_with_reset_restarts_the_work_at_each_reset() {
+fn run_with_reset_waits_for_the_first_reset_and_restarts_at_each() {
     let (mut sim, mut tb) = setup();
     sim.call(&mut tb, "start", &[str("run_with_reset")])
         .unwrap();
+    // Nothing runs before the first reset.
     clock(&mut sim, &mut tb);
+    assert_eq!(take_log(), ["on_reset"]);
+    // The first reset: the work starts at its release.
+    sim.set_fired_clock("rst");
+    sim.reset(&mut tb).unwrap();
+    clock(&mut sim, &mut tb);
+    clock(&mut sim, &mut tb);
+    // Another cuts it short and starts it again.
     sim.set_fired_clock("rst");
     sim.reset(&mut tb).unwrap();
     // The reset drove the bus idle at once.
     assert_eq!(sim.get("bus.start"), Value::from_u64(0, 1));
     clock(&mut sim, &mut tb);
     clock(&mut sim, &mut tb);
-    assert_eq!(
-        take_log(),
-        ["on_reset", "drove true", "on_reset", "drove true"]
-    );
+    assert_eq!(take_log(), ["drove true", "on_reset", "drove true"]);
 }
 
 #[test]

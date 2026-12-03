@@ -356,8 +356,9 @@ impl Component for BusDriver {
 - The field markers say what the agent connects: `#[context]` gives the
   component `context()`, `#[seq_item_port]` the port to its sequencer.
 - `run` is the component's work during the run phase; every component's
-  `run` runs concurrently. `run_with_reset` runs the body until a reset,
-  calls the reset handler (here `cb.init()`, driving `valid` low), waits
+  `run` runs concurrently. `run_with_reset` runs the body from the first
+  reset's release until the next reset, calls the reset handler (here
+  `cb.init()`, driving `valid` low) at the start and at each reset, waits
   for the release, and starts the body again.
 
 Driving one item is plain sequential code:

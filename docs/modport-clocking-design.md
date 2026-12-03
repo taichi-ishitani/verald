@@ -78,8 +78,11 @@ Decided (implemented in the runtime, the macros in `verald-tb-macros`):
 - The macros' generated code names the runtime through the crate the user
   depends on, `verald` (as `verald::tb::runtime`) or `verald-tb-runtime`.
 - `run_with_reset(reset, state, on_reset, body)` is in the runtime: it runs
-  `on_reset`, waits for the release, runs `body` until the next assertion
-  (dropping it, with what it forked), and starts over.
+  `on_reset`, waits for the reset to be asserted (at once after a reset
+  cut `body` short) and released, runs `body` until the next assertion
+  (dropping it, with what it forked), and starts over. Nothing runs before
+  the first reset, as a UVM driver waits for its reset's first release:
+  work started at the beginning would be cut by it.
 
 ## Clock and reset as fields
 

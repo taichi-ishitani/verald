@@ -1381,8 +1381,9 @@ Decided:
   do not wake: the clock stops in reset, as Veryl models it.
 
   A driver initializes its outputs on a reset from its `run`: it waits for
-  the assertion (`run_with_reset` runs its work until a reset, then an
-  `on_reset` handler, then the work again) and drives the
+  the assertion (`run_with_reset` runs its work from the first reset's
+  release until a reset, then an `on_reset` handler, then the work again;
+  nothing before the first reset) and drives the
   idle values at once with the clocking block's `drive` (not at the next
   edge); they reach the design when the hook ends, after the first edge in
   reset.
