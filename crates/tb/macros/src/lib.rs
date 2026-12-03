@@ -8,6 +8,7 @@
 
 mod clocking;
 mod component;
+mod item_event;
 mod test;
 
 use proc_macro::TokenStream;
@@ -53,6 +54,13 @@ pub fn component(attr: TokenStream, item: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn sequence(attr: TokenStream, item: TokenStream) -> TokenStream {
     expand(component::sequence(attr.into(), item.into()))
+}
+
+/// Makes a fieldless enum the names of an item's events (`ItemEvent`):
+/// `item.trigger(AxiEvent::AddressEnd)`. At most 256 variants.
+#[proc_macro_derive(ItemEvent)]
+pub fn item_event(item: TokenStream) -> TokenStream {
+    expand(item_event::item_event(item.into()))
 }
 
 /// Marks a sequence item (an item, or a monitor's transaction, shared as an

@@ -283,3 +283,27 @@ fn an_item_event_asked_for_after_the_mark_is_already_on() {
     assert_eq!(tx.borrow().addr, 10);
     assert!(tx.ptr_eq(&shared));
 }
+
+#[derive(Clone, Copy, ItemEvent)]
+enum Phase {
+    Address,
+    Data,
+}
+
+#[test]
+fn an_items_own_events_beside_its_transfer() {
+    let tx = ItemHandle::new(Tx { addr: 1 });
+    // Asked for before the trigger: the same event, turned on by it.
+    let data = tx.event(Phase::Data);
+    assert!(!tx.is_on(Phase::Data) && !data.is_on());
+    tx.trigger(Phase::Data);
+    assert!(data.is_on() && tx.is_on(Phase::Data));
+    // Outside a simulator hook the time is 0.
+    assert_eq!(tx.time(Phase::Data), Some(0));
+    // Keys of two enums at the same place are apart.
+    assert!(!tx.is_on(Phase::Address));
+    assert!(!tx.began() && tx.time(Transfer::Begin).is_none());
+    tx.mark_begin();
+    assert!(tx.began() && tx.is_on(Transfer::Begin));
+    assert!(!tx.is_on(Phase::Address));
+}

@@ -735,7 +735,7 @@ between a sequence, its driver and the monitors' subscribers:
   // the sequence
   let item: ItemHandle<ApbItem> = self.finish_item(item).await?;
   let data = item.borrow().rdata;          // filled in by the driver
-  item.end_event().wait().await;           // or wait for the transfer's end
+  item.end_event().wait_on().await;        // or wait for the transfer's end
 
   // the driver
   {
@@ -766,6 +766,29 @@ between a sequence, its driver and the monitors' subscribers:
   context gets its parent's; one whose parent has none fails the
   randomization (`Invalid`). The constraint syntax is the random crate's
   ([random.md](random.md)).
+- An item's events live in its handle, as UVM's event pool on a
+  transaction (`get_event("name")`), keyed by a fieldless enum with
+  `#[derive(ItemEvent)]` rather than by a string, so a misspelt name does
+  not compile: a VIP names its protocol's (`AxiEvent::AddressEnd`), and
+  `Transfer { Begin, End }` names the begin and end of any item.
+
+  ```rust
+  item.trigger(AxiEvent::AddressEnd);             // with the current time
+  item.event(AxiEvent::ResponseEnd).wait_on().await;
+  item.is_on(AxiEvent::AddressEnd);
+  item.time(AxiEvent::AddressEnd);                // Option<u64>
+  ```
+
+  - An event is an `Event<u64>` triggered with the time, so it holds
+    whether it is on and when, as an SV item's event and its time
+    together; nothing else records it.
+  - The handle keeps a list of the events made, each under its enum's
+    `TypeId` and its variant's place (`u8`, so at most 256 variants), so
+    keys of two enums never meet. An event is made when first triggered or
+    asked for: an item whose events no one uses allocates none.
+  - Begin and end are not special: `mark_begin` / `mark_end`, `began` /
+    `ended` and `begin_event` / `end_event` are `trigger`, `is_on` and
+    `event` on `Transfer::Begin` and `Transfer::End`.
 - The contents are reached with `borrow()` / `borrow_mut()` (a `RefCell`
   inside), the names `Instance<T>` uses during the run, not `read` / `write`,
   which would read as bus operations. A borrow must not be held across an
@@ -1758,7 +1781,7 @@ what VIPs keep writing; Verald takes these in:
 | `tue_param_agent` (an agent over its monitor, sequencer and driver types: makes them as the agent is active or passive, connects them, optionally keeps a sequencer when passive) | the component attribute takes the parts and generates the agent into the VIP's own struct: `#[component(agent(monitor = ApbMonitor, sequencer = ApbSequencer, driver = ApbDriver))] pub struct ApbAgent { .. }` (the parts nested under `agent`, so that `monitor` as a part is not read as the `monitor` kind). It generates the parts' fields, the `build` (making the driver when active, the sequencer when active or asked for when passive, and the connections) and the usual accessors (`sequencer_handle()`, `analysis_port()`, `context()`); the VIP may add fields (a coverage collector, made in the agent's `post_build` hook) and methods (`driver_callbacks()`) to the same struct. Active or passive comes from an `AgentConfig` trait on the configuration, which hand-written agents use too. A generic `Agent<M, S, D>` type was set aside: methods cannot be added to another crate's type, and a VIP would have had to rewrite the agent as soon as it left the standard shape |
 | `tue_reactive_agent` / `_monitor` / `_sequencer` / `_sequence` (the monitor sends requests to the sequencer, a reactive sequence takes them with `get_request` and answers) | the same, for slaves and responders: `#[component(agent(reactive, ..))]` connects the monitor's request port to the sequencer's request FIFO when the agent is active (as tue: a passive agent's kept sequencer has no driver to answer through), and a sequence on it waits with `self.get_request().await` (`ReactiveSequence`, for any sequence on a sequencer made with `request = R`). A responding sequence suits being the default sequence |
 | `tue_param_monitor` (`item_port`; `create_item` begins a transaction, `write_item` ends and publishes it) | helpers for monitors: the analysis port and the begin / end marking of an item |
-| item begin / end events (`wait_for_beginning`, `wait_for_ending`) | items have begin and end events, so that a sequence can wait for the transfer to finish, apart from its response. An event is made when first asked for, as UVM's event pool makes one on its first `get("end")`, so only an item someone waits on allocates one; a driver or monitor marks begin and end on any item (`item.mark_end()`), a no-op when no one asked. Since items are shared (see [Items](#items)), a mark reaches every holder: the driver's reaches the sequence, and a monitor's reaches a reactive sequence that took the request |
+| item begin / end events (`wait_for_beginning`, `wait_for_ending`), and UVM's event pool on a transaction | items have events, keyed by an enum of the VIP's (`#[derive(ItemEvent)]`) or `Transfer { Begin, End }`, each holding its time (see [Items](#items)), so that a sequence can wait for the transfer, or a part of it, to finish, apart from its response. An event is made when first triggered or asked for, as UVM's event pool makes one on its first `get("end")`, so an item whose events no one uses allocates none; a driver or monitor marks begin and end on any item (`item.mark_end()`). Since items are shared (see [Items](#items)), a mark reaches every holder: the driver's reaches the sequence, and a monitor's reaches a reactive sequence that took the request |
 | `tue_item_waiter` (waits for the next item, or one matching a key) | `ItemWaiter<T, K>`, a shared object subscribed to an analysis port: `next().await`, `by_key(k).await`, from a test's `run` |
 | `tue_fifo` (a bounded mailbox: `put`, `get`, `peek`, `try_*`) | the runtime's `Fifo`, with a capacity, `peek` and the `try_` forms |
 | `tue_do` / `tue_fork_do` macros | with the `` `uvm_do ``-like macros, later, the fork form included |

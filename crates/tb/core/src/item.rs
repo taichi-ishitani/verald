@@ -3,25 +3,48 @@
 //! A sequence builds and randomizes an item as a plain value; once sent, it
 //! is an `ItemHandle<T>` that the sequence, its driver and the monitors'
 //! subscribers share, as UVM passes one object by handle. What the framework
-//! records about an item (its ids, its begin and end) lives in the handle,
-//! so an item is a plain struct of the user's.
+//! records about an item (its ids, its events) lives in the handle, so an
+//! item is a plain struct of the user's.
 
+use std::any::TypeId;
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::fmt;
 use std::rc::Rc;
 
-use verald_tb_runtime::Event;
+use verald_tb_runtime::{Event, host};
+
+/// The names of an item's events, as UVM's event pool names them by string:
+/// a fieldless enum with `#[derive(ItemEvent)]`. A VIP names the events of
+/// its protocol (`AxiEvent::AddressEnd`); [`Transfer`] names the begin and
+/// end of any item.
+pub trait ItemEvent: Copy + 'static {
+    /// The variant's place in the enum.
+    fn index(self) -> u8;
+}
+
+/// The begin and end of an item's transfer (UVM's `begin_tr` / `end_tr`),
+/// which `mark_begin` and `mark_end` trigger.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Transfer {
+    Begin,
+    End,
+}
+
+impl ItemEvent for Transfer {
+    fn index(self) -> u8 {
+        self as u8
+    }
+}
 
 struct Inner<T> {
     value: RefCell<T>,
     transaction_id: Cell<u64>,
     sequence_id: Cell<u64>,
-    began: Cell<bool>,
-    ended: Cell<bool>,
-    /// Made when first asked for, as UVM's event pool makes an event on its
-    /// first `get`: only an item someone waits on allocates one.
-    begin_event: RefCell<Option<Event>>,
-    end_event: RefCell<Option<Event>>,
+    /// The item's events, each made when first triggered or asked for, as
+    /// UVM's event pool makes an event on its first `get`: an item whose
+    /// events no one uses allocates none. An event holds whether it is on
+    /// and the time it was triggered.
+    events: RefCell<Vec<(TypeId, u8, Event<u64>)>>,
 }
 
 /// An item once sent, shared by handle. Cloning shares the item.
@@ -50,18 +73,6 @@ impl<T: fmt::Debug> fmt::Debug for ItemHandle<T> {
     }
 }
 
-fn event_of(slot: &RefCell<Option<Event>>, already: bool) -> Event {
-    slot.borrow_mut()
-        .get_or_insert_with(|| {
-            let event = Event::new();
-            if already {
-                event.trigger();
-            }
-            event
-        })
-        .clone()
-}
-
 /// `item.into()` where a handle is expected: `port.write(&item.into())`.
 impl<T> From<T> for ItemHandle<T> {
     fn from(value: T) -> Self {
@@ -87,10 +98,7 @@ impl<T> ItemHandle<T> {
                 value: RefCell::new(value),
                 transaction_id: Cell::new(0),
                 sequence_id: Cell::new(0),
-                began: Cell::new(false),
-                ended: Cell::new(false),
-                begin_event: RefCell::new(None),
-                end_event: RefCell::new(None),
+                events: RefCell::new(Vec::new()),
             }),
         }
     }
@@ -126,39 +134,67 @@ impl<T> ItemHandle<T> {
         self.inner.transaction_id.set(transaction_id);
     }
 
-    /// Marks the transfer begun: a driver or monitor, when it begins.
-    pub fn mark_begin(&self) {
-        self.inner.began.set(true);
-        if let Some(event) = &*self.inner.begin_event.borrow() {
-            event.trigger();
+    /// The event `key`, made if it is not yet; clones share it.
+    pub fn event<E: ItemEvent>(&self, key: E) -> Event<u64> {
+        let (ty, index) = (TypeId::of::<E>(), key.index());
+        let mut events = self.inner.events.borrow_mut();
+        if let Some((.., event)) = events.iter().find(|(t, i, _)| *t == ty && *i == index) {
+            return event.clone();
         }
+        let event = Event::new();
+        events.push((ty, index, event.clone()));
+        event
     }
 
-    /// Marks the transfer ended: a driver or monitor, when it ends.
+    /// Triggers the event `key` with the current time, waking its waiters.
+    pub fn trigger<E: ItemEvent>(&self, key: E) {
+        self.event(key).trigger_with(host::time());
+    }
+
+    /// Whether the event `key` has been triggered.
+    pub fn is_on<E: ItemEvent>(&self, key: E) -> bool {
+        self.time(key).is_some()
+    }
+
+    /// The time the event `key` was triggered, if it has been.
+    pub fn time<E: ItemEvent>(&self, key: E) -> Option<u64> {
+        let (ty, index) = (TypeId::of::<E>(), key.index());
+        let events = self.inner.events.borrow();
+        events
+            .iter()
+            .find(|(t, i, _)| *t == ty && *i == index)
+            .and_then(|(.., event)| event.data())
+    }
+
+    /// Marks the transfer begun: a driver or monitor, when it begins
+    /// (`trigger(Transfer::Begin)`).
+    pub fn mark_begin(&self) {
+        self.trigger(Transfer::Begin);
+    }
+
+    /// Marks the transfer ended: a driver or monitor, when it ends
+    /// (`trigger(Transfer::End)`).
     pub fn mark_end(&self) {
-        self.inner.ended.set(true);
-        if let Some(event) = &*self.inner.end_event.borrow() {
-            event.trigger();
-        }
+        self.trigger(Transfer::End);
     }
 
     pub fn began(&self) -> bool {
-        self.inner.began.get()
+        self.is_on(Transfer::Begin)
     }
 
     pub fn ended(&self) -> bool {
-        self.inner.ended.get()
+        self.is_on(Transfer::End)
     }
 
-    /// The event triggered when the transfer begins (already on if it has):
+    /// The event triggered when the transfer begins, with its time:
     /// `item.begin_event().wait_on().await`.
-    pub fn begin_event(&self) -> Event {
-        event_of(&self.inner.begin_event, self.began())
+    pub fn begin_event(&self) -> Event<u64> {
+        self.event(Transfer::Begin)
     }
 
-    /// The event triggered when the transfer ends (already on if it has):
+    /// The event triggered when the transfer ends, with its time:
     /// `item.end_event().wait_on().await`.
-    pub fn end_event(&self) -> Event {
-        event_of(&self.inner.end_event, self.ended())
+    pub fn end_event(&self) -> Event<u64> {
+        self.event(Transfer::End)
     }
 }
