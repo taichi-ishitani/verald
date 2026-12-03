@@ -33,6 +33,8 @@ mod blast;
 mod builder;
 mod domain;
 mod ir;
+#[cfg(feature = "veryl")]
+mod rand_enum;
 mod rng;
 mod sat;
 mod solve;
@@ -887,6 +889,10 @@ pub fn __randcase_pick(weights: &[u64]) -> Option<usize> {
 }
 
 /// Items used by the generated code.
+#[cfg(feature = "veryl")]
+#[doc(hidden)]
+pub use rand_enum::__rand;
+
 #[doc(hidden)]
 pub mod __rt {
     pub use super::builder::{

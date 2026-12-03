@@ -16,7 +16,8 @@ The name is Verification + Emerald, after Veryl's Verilog + Beryl: the
 emerald is a variety of beryl.
 
 > **Status:** in development and not released. It needs Veryl 0.23 or
-> later (`veryl +latest`), with the component SDK `veryl-component` 0.2.
+> later with veryl-lang/veryl#3809 (not merged yet: `veryl +local`, with
+> `veryl-component` from that pull request's branch).
 
 ## Testbench
 

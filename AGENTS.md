@@ -51,6 +51,6 @@ For design reference only; code is not copied from them unless the user asks.
 | [rggen/rggen-sv-ral](https://github.com/rggen/rggen-sv-ral) | a register model | |
 | [rggen/rggen-sample-testbench](https://github.com/rggen/rggen-sample-testbench) | a testbench using the register model | |
 | [accellera-official/uvm-core](https://github.com/accellera-official/uvm-core) | UVM's behaviour | |
-| [veryl-lang/veryl](https://github.com/veryl-lang/veryl) | veryl-component (`crates/component`) and the simulator (`crates/simulator`) | Verald and its examples depend on the released `veryl-component` (0.2, with Veryl 0.23). The documentation of #3701 is pushed to the veryl-doc fork (branch `component_method_ref_args`), no PR yet. |
+| [veryl-lang/veryl](https://github.com/veryl-lang/veryl) | veryl-component (`crates/component`) and the simulator (`crates/simulator`) | PR #3809 (branch `feat/import-enum-variants` of the fork): `Enum`, the variants of a generated enum, from issue #3808. Verald and its examples depend on that branch until it is merged, and are run with `veryl +local` built from the same commit. The documentation of #3701 is pushed to the veryl-doc fork (branch `component_method_ref_args`), no PR yet. |
 
 tue and tvip may be named in this repository's documents.

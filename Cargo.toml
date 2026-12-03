@@ -32,6 +32,7 @@ verald-random-macros = { path = "crates/random/macros" }
 verald-tb-core = { path = "crates/tb/core" }
 verald-tb-macros = { path = "crates/tb/macros" }
 verald-tb-runtime = { path = "crates/tb/runtime" }
-# The SDK released with Veryl 0.23 (`veryl +latest`): the component's ABI
-# follows Veryl's.
-veryl-component = "0.2"
+# Unreleased Veryl: veryl-lang/veryl#3809 (`Enum`, the variants of a
+# generated enum), its branch until merged; the `veryl +local` build is of
+# the same commit (the component's ABI follows Veryl's).
+veryl-component = { git = "https://github.com/taichi-ishitani/veryl", branch = "feat/import-enum-variants" }

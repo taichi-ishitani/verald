@@ -147,6 +147,22 @@ The macros are in `crates/random/macros/src/random.rs`.
     so the parameter's kind is told by these traits, not by the macro.
     Telling the kind by the parameter's type (a reference) was
     considered; an attribute says it openly and serves scalars too.
+- **`impl_rand_enum!`** is in verald-random behind the feature `veryl`,
+  the only part depending on Veryl's component SDK: the rest of the crate
+  (the derive `RandEnum` among it) stays apart from Veryl. It is given
+  only a type's name, so it reads what the SDK gives the type: its width
+  as a constant (`FixedWidth::WIDTH`) and its variants with their values
+  (`Enum::VARIANTS`, veryl-lang/veryl#3809), which are the domain, and
+  through which a value and its variant convert by lookup. Before the
+  SDK listed them, the values were found by trying every pattern with
+  `Packed::unpack`, which held it to 16 bits. Listing the variants by
+  name (`rand_enum!(T { A, B })`) was considered, to be independent of
+  Veryl, and reading them from `veryl.types.json`, the SDK's own format,
+  which a type's name does not lead to; an enum defined in Rust takes the
+  derive. It takes enums only: a packed struct `import!` generates has
+  no `Enum`, and made one random variable it could take no constraints on
+  its fields and could fall on a pattern no value of an enum field; such a
+  struct is randomized as a `#[randomize]` struct of Rust and copied over.
 
 ## Arrays
 

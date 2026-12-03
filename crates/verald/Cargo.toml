@@ -21,4 +21,4 @@ assertion = ["dep:verald-assertion"]
 # The UVM-style testbench: the runtime and the methodology.
 tb = ["dep:verald-tb-core", "dep:verald-tb-runtime", "random"]
 # Constrained random.
-random = ["dep:verald-random"]
+random = ["dep:verald-random", "verald-random/veryl"]
