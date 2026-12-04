@@ -25,7 +25,8 @@ pub use item::{IntoHandle, ItemEvent, ItemHandle, Transfer};
 pub use report::Severity;
 pub use sequence::{HasBase, Sequence, SequenceCore};
 pub use sequencer::{
-    ArbRequest, Arbiter, DefaultSequence, FifoArbiter, SeqItemPort, Sequencer, SequencerHandle,
+    ArbRequest, Arbiter, DefaultSequence, FifoArbiter, ResponseDropped, SeqItemPort, Sequencer,
+    SequencerHandle,
 };
 pub use test::{BundledSpecs, FromSetting, Methodology, Scenario, SetupContext, Spec, Test};
 pub use tlm::{AnalysisExport, AnalysisFifo, AnalysisPort, ItemWaiter, Subscriber};
@@ -50,9 +51,9 @@ pub mod prelude {
         Component, DefaultSequence, DriverPort, HasBase, HasContext, Instance, InstanceContext,
         IntoContext, IntoHandle, ItemEvent, ItemHandle, ItemWaiter, Kind, Knob, Methodology,
         MonitorPort, OptInstance, ReactiveSequence, ReactiveSequencer, ReportContext, RequestPort,
-        RunContext, Scenario, Scope, SeqItemPort, Sequence, SequenceCore, Sequencer,
-        SequencerHandle, SetupContext, Spec, Subscriber, Test, Transfer, bundled_specs, component,
-        register_test, sequence, sequence_item, testcase,
+        ResponseDropped, RunContext, Scenario, Scope, SeqItemPort, Sequence, SequenceCore,
+        Sequencer, SequencerHandle, SetupContext, Spec, Subscriber, Test, Transfer, bundled_specs,
+        component, register_test, sequence, sequence_item, testcase,
     };
 }
 

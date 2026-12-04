@@ -2,6 +2,7 @@
 //! sequence item port, responses and default sequences.
 
 use std::cell::{Ref, RefCell};
+use std::fmt;
 use std::future::poll_fn;
 use std::rc::Rc;
 use std::task::{Poll, Waker};
@@ -12,6 +13,34 @@ use verald_tb_runtime::TestError;
 use crate::component::TaskFuture;
 use crate::item::ItemHandle;
 use crate::sequence::{Sequence, SequenceCore};
+
+/// The error of `get_response` when the driver will return no response to
+/// the request (`SeqItemPort::drop_response`), as at a reset that cut the
+/// request short. UVM's `get_response` waits on in that case; here the
+/// sequence is told, and with `?` ends with the error.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ResponseDropped {
+    /// The request's transaction id.
+    pub transaction_id: u64,
+}
+
+impl fmt::Display for ResponseDropped {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the driver dropped the response to transaction {}",
+            self.transaction_id
+        )
+    }
+}
+
+impl std::error::Error for ResponseDropped {}
+
+impl From<ResponseDropped> for TestError {
+    fn from(e: ResponseDropped) -> Self {
+        TestError::new(e.to_string())
+    }
+}
 
 /// A sequence waiting for the driver, as an arbiter sees it.
 #[derive(Clone, Debug)]
@@ -64,7 +93,7 @@ struct State<Req, Rsp> {
     ended: Vec<u64>,
     finisher: Option<Waker>,
     driver: Option<Waker>,
-    responses: Vec<(u64, Rsp)>,
+    responses: Vec<(u64, Result<Rsp, ResponseDropped>)>,
     response_waiters: Vec<Waker>,
     next_token: u64,
     next_sequence_id: u64,
@@ -339,7 +368,7 @@ impl<Req, Rsp> SequencerCore<Req, Rsp> {
         Ok(())
     }
 
-    pub(crate) fn put_response(&self, transaction_id: u64, response: Rsp) {
+    pub(crate) fn put_response(&self, transaction_id: u64, response: Result<Rsp, ResponseDropped>) {
         let waiters = {
             let mut s = self.state.borrow_mut();
             s.responses.push((transaction_id, response));
@@ -350,7 +379,7 @@ impl<Req, Rsp> SequencerCore<Req, Rsp> {
         }
     }
 
-    pub(crate) async fn response(&self, transaction_id: u64) -> Rsp {
+    pub(crate) async fn response(&self, transaction_id: u64) -> Result<Rsp, ResponseDropped> {
         poll_fn(|cx| {
             let mut s = self.state.borrow_mut();
             match s.responses.iter().position(|(id, _)| *id == transaction_id) {
@@ -589,7 +618,17 @@ impl<Req: 'static, Rsp: 'static> SeqItemPort<Req, Rsp> {
     /// its transaction id.
     pub fn put_response(&self, request: &ItemHandle<Req>, response: Rsp) -> Result<(), TestError> {
         self.core()?
-            .put_response(request.transaction_id(), response);
+            .put_response(request.transaction_id(), Ok(response));
+        Ok(())
+    }
+
+    /// Tells the sequence that sent `request` that no response will come,
+    /// as when a reset cut the request short: its `get_response` returns
+    /// `Err(ResponseDropped)` instead of waiting on.
+    pub fn drop_response(&self, request: &ItemHandle<Req>) -> Result<(), TestError> {
+        let transaction_id = request.transaction_id();
+        self.core()?
+            .put_response(transaction_id, Err(ResponseDropped { transaction_id }));
         Ok(())
     }
 }

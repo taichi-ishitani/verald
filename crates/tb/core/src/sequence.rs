@@ -13,7 +13,7 @@ use crate::component::RunContext;
 use crate::context::HasContext;
 use crate::item::ItemHandle;
 use crate::seeds;
-use crate::sequencer::{Sequencer, SequencerHandle};
+use crate::sequencer::{ResponseDropped, Sequencer, SequencerHandle};
 
 /// What a sequence does: its body. The rest is `SequenceCore`, whose
 /// `start` runs it, giving it a `RunContext` for its messages, at the
@@ -226,11 +226,12 @@ pub trait SequenceCore: Sized {
         core.send(token, fields.sequence_id, item).await
     }
 
-    /// The response the driver returned for `request`, waiting for it.
+    /// The response the driver returned for `request`, waiting for it; an
+    /// error if the driver dropped it (`SeqItemPort::drop_response`).
     async fn get_response(
         &mut self,
         request: &ItemHandle<<Self::Sequencer as Sequencer>::Item>,
-    ) -> <Self::Sequencer as Sequencer>::Response {
+    ) -> Result<<Self::Sequencer as Sequencer>::Response, ResponseDropped> {
         let core = self.__fields().sequencer.core().clone();
         core.response(request.transaction_id()).await
     }

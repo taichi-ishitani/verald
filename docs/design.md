@@ -1726,7 +1726,13 @@ stops short for now:
   be written with a type alias of an `InstanceContext`.
 - `SeqItemPort::put_response(&request, response)` takes the request's
   handle, whose transaction id matches the response; a sequence waits with
-  `self.get_response(&request)`. A child sequence started with
+  `self.get_response(&request)`, which returns a `Result`. A driver that
+  will return no response to a request, as when a reset cut it short, says
+  so with `SeqItemPort::drop_response(&request)`, and the sequence's
+  `get_response` returns `Err(ResponseDropped)` (into `TestError` with
+  `?`). UVM's `get_response` waits on in that case, and the test hangs
+  until its timeout; a `Result` tells the sequence, as Rust's way, and one
+  not handling it ends with the error. A child sequence started with
   `start_from(&sequencer, parent)` inherits the parent's priority.
 - The test is the root: its path is empty, its children's paths have no
   prefix (`env.driver`), and messages name it by the name it was registered

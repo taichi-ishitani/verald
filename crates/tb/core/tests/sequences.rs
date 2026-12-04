@@ -39,7 +39,7 @@ struct TxSequencer {
 }
 
 /// Takes an item per edge; answers `addr + offset` in the item and as a
-/// response.
+/// response, except an item tagged `drop`, whose response it drops.
 #[component(driver)]
 struct Driver {
     #[context]
@@ -72,7 +72,11 @@ impl Component for Driver {
                 it.clone()
             };
             item.mark_end();
-            self.port.put_response(&item, data)?;
+            if data.tag == "drop" {
+                self.port.drop_response(&item)?;
+            } else {
+                self.port.put_response(&item, data)?;
+            }
             self.port.item_done()?;
         }
     }
@@ -110,7 +114,7 @@ impl Sequence for Reads {
         let offset = self.sequencer().context().config().offset;
         for addr in 0..self.count {
             let item = self.read(addr).await?;
-            let response = self.get_response(&item).await;
+            let response = self.get_response(&item).await?;
             log(format!(
                 "{} read {} = {} (response {}, offset {offset}, ended {})",
                 self.tag,
@@ -256,7 +260,7 @@ impl Test for SeqTest {
                 "Priority" => "priority",
                 "Virtual" => "virtual",
                 "Default" => "default",
-                "Tasks" => "tasks",
+                "Tasks" | "Dropped" => "tasks",
                 _ => "unbound",
             },
         })
@@ -292,6 +296,27 @@ async fn tasks(test: &mut SeqTest, _run_context: &mut RunContext) -> Result<(), 
         p?.borrow().read_data,
         q?.borrow().read_data
     ));
+    Ok(())
+}
+
+/// A response the driver drops: `get_response` returns the error.
+#[testcase(base = SeqTest)]
+async fn dropped(test: &mut SeqTest, _run_context: &mut RunContext) -> Result<(), TestError> {
+    let a = test.a.borrow().sequencer.handle();
+    let mut x = TxBfm::new(&a);
+    x.base_mut().tag = "drop";
+    let item = x.read(1).await?;
+    match x.get_response(&item).await {
+        Ok(_) => log("answered"),
+        Err(e) => {
+            assert_eq!(e.transaction_id, item.transaction_id());
+            log(format!("dropped: {e}"));
+        }
+    }
+    // An error with `?`, as a sequence not handling it would end.
+    let item = x.read(2).await?;
+    x.get_response(&item).await?;
+    log("not reached");
     Ok(())
 }
 
@@ -396,6 +421,27 @@ fn a_test_calls_the_protocol_methods_as_tasks() {
             "drive y3",
             "x read 2 = 102, y read 3 = 103",
         ]
+    );
+}
+
+#[test]
+fn a_dropped_response_is_an_error_of_get_response() {
+    let sim = run("Dropped", 4);
+    assert!(sim.failed());
+    let log = take_log();
+    assert_eq!(log[0], "drive drop1");
+    assert!(
+        log[1].starts_with("dropped: the driver dropped the response to transaction "),
+        "{log:?}"
+    );
+    assert_eq!(log[2], "drive drop2");
+    assert_eq!(log.len(), 3, "{log:?}");
+    assert!(
+        sim.failures()
+            .iter()
+            .any(|f| f.contains("the driver dropped the response")),
+        "{:?}",
+        sim.failures()
     );
 }
 
