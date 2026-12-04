@@ -625,7 +625,7 @@ changing the order of object creation does in SV.
 struct AluSeq { cons: ConstraintSet<AluCmd> }
 
 impl Sequence for AluSeq {
-    async fn body(&mut self) -> Result<(), TestError> {
+    async fn body(&mut self, _run_context: &mut RunContext) -> Result<(), TestError> {
         for _ in 0..10 {
             let mut cmd = AluCmd::default().with_constraints(self.cons.clone());
             self.start_item(&mut cmd).await?;

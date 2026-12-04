@@ -292,7 +292,7 @@ Decided:
   | | Gives |
   |---|---|
   | `Scope` (construction) | the path, creating children, interfaces, random, logging |
-  | `RunContext` (`run`) | the path, logging, `error`, random, the current time |
+  | `RunContext` (`run`, and a sequence's `body`) | the path, logging, `error`, random, the current time |
   | `CheckContext` (`check`) | the path, logging, `error` |
   | `ReportContext` (`report`) | the path, logging |
 
@@ -662,7 +662,7 @@ impl<S> ApbSequence for S where S: SequenceCore<Sequencer = ApbSequencer> + HasB
 pub struct RandomWrites { count: usize }
 
 impl Sequence for RandomWrites {
-    async fn body(&mut self) -> Result<(), TestError> {
+    async fn body(&mut self, _run_context: &mut RunContext) -> Result<(), TestError> {
         for i in 0..self.count {
             let mut item = ApbItem::default();
             self.start_item(&mut item).await?;
@@ -697,6 +697,12 @@ impl Sequence for RandomWrites {
   trait above reaches it through it.
 - `start` belongs to the framework, so it sets the sequencer (UVM's
   `m_sequencer`) before `body`; every layer sees the same sequencer.
+- `body` is given a `RunContext`, as a component's `run` and a scenario's
+  `body` are, for its messages (`run_context.error(..)`, UVM's
+  `uvm_error` in a sequence): `start` makes it at the sequencer's path
+  and the sequence's name (`env.agent.sequencer.RandomWrites`, as UVM's
+  `get_full_name` of a sequence). A proxy has no body: what a test calls
+  on it reports through the test's own context.
 - The macro generates `new(..)` over the author's fields, which then need
   not be `Default`; the inserted fields start at their defaults.
 - A protocol's configuration is reached through the sequencer's context
@@ -838,7 +844,7 @@ that type:
 struct InitThenTraffic { count: usize }
 
 impl Sequence for InitThenTraffic {
-    async fn body(&mut self) -> Result<(), TestError> {
+    async fn body(&mut self, _run_context: &mut RunContext) -> Result<(), TestError> {
         let soc = self.sequencer().clone();          // typed: UVM's p_sequencer, no cast
         ApbInitSeq::new().start(&soc.apb).await?;
         let (a, b) = join(

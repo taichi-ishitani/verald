@@ -74,7 +74,7 @@ struct Send {
 }
 
 impl Sequence for Send {
-    async fn body(&mut self) -> Result<(), TestError> {
+    async fn body(&mut self, _run_context: &mut RunContext) -> Result<(), TestError> {
         let mut item = self.value;
         self.start_item(&mut item).await?;
         self.finish_item(item).await?;

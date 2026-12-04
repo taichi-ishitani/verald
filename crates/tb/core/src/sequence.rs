@@ -9,15 +9,18 @@ use std::rc::Rc;
 use verald_random::{Constraints, RandError, Randomize, seeded};
 use verald_tb_runtime::TestError;
 
+use crate::component::RunContext;
 use crate::context::HasContext;
 use crate::item::ItemHandle;
 use crate::seeds;
 use crate::sequencer::{Sequencer, SequencerHandle};
 
 /// What a sequence does: its body. The rest is `SequenceCore`, whose
-/// `start` runs it.
+/// `start` runs it, giving it a `RunContext` for its messages, at the
+/// sequencer's path and the sequence's name (`env.agent.sequencer.WriteRead`,
+/// as UVM's `get_full_name` of a sequence).
 pub trait Sequence {
-    async fn body(&mut self) -> Result<(), TestError>;
+    async fn body(&mut self, run_context: &mut RunContext) -> Result<(), TestError>;
 }
 
 /// The fields `#[sequence]` inserts for the core.
@@ -134,8 +137,15 @@ pub trait SequenceCore: Sized {
         fields.sequence_id = sequencer.core().new_sequence_id();
         fields.effective_priority = fields.priority.or(parent_priority).unwrap_or(100);
         // Its own seed source, as UVM reseeds a sequence when it starts.
-        let source = seeds::sequence(Self::NAME, &sequencer.core().name());
-        seeded(source, self.body()).await
+        let sequencer_path = sequencer.core().name();
+        let source = seeds::sequence(Self::NAME, &sequencer_path);
+        let path = if sequencer_path.is_empty() {
+            Rc::from(Self::NAME)
+        } else {
+            Rc::from(format!("{sequencer_path}.{}", Self::NAME))
+        };
+        let mut run_context = RunContext::new(path);
+        seeded(source, self.body(&mut run_context)).await
     }
 
     /// The sequencer it runs on, typed (UVM's `p_sequencer`, with no cast).

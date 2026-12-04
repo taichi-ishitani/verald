@@ -115,7 +115,7 @@ struct TxSequencer {
 struct Responder {}
 
 impl Sequence for Responder {
-    async fn body(&mut self) -> Result<(), TestError> {
+    async fn body(&mut self, _run_context: &mut RunContext) -> Result<(), TestError> {
         loop {
             let request = self.get_request().await;
             let mut item = Tx { addr: request * 10 };

@@ -548,7 +548,7 @@ pub struct WriteReadAll {
 }
 
 impl Sequence for WriteReadAll {
-    async fn body(&mut self) -> Result<(), TestError> {
+    async fn body(&mut self, _run_context: &mut RunContext) -> Result<(), TestError> {
         for round in 0..self.rounds {
             for addr in 0..8u8 {
                 let data = (0x1111 * u16::from(addr)) ^ (round << 8) ^ 0x00a5;
@@ -862,7 +862,7 @@ pub struct RandomAccess {
 }
 
 impl Sequence for RandomAccess {
-    async fn body(&mut self) -> Result<(), TestError> {
+    async fn body(&mut self, _run_context: &mut RunContext) -> Result<(), TestError> {
         for _ in 0..self.count {
             let mut item = BusItem::default();
             self.start_item(&mut item).await?;

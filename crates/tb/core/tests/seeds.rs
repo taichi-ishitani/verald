@@ -72,7 +72,7 @@ struct Draws {
 }
 
 impl Sequence for Draws {
-    async fn body(&mut self) -> Result<(), TestError> {
+    async fn body(&mut self, _run_context: &mut RunContext) -> Result<(), TestError> {
         log(format!("{} {}", self.label, urandom()));
         Ok(())
     }

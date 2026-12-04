@@ -105,7 +105,7 @@ struct Reads {
 }
 
 impl Sequence for Reads {
-    async fn body(&mut self) -> Result<(), TestError> {
+    async fn body(&mut self, _run_context: &mut RunContext) -> Result<(), TestError> {
         self.base_mut().tag = self.tag;
         let offset = self.sequencer().context().config().offset;
         for addr in 0..self.count {
@@ -136,7 +136,8 @@ struct Both {
 }
 
 impl Sequence for Both {
-    async fn body(&mut self) -> Result<(), TestError> {
+    async fn body(&mut self, run_context: &mut RunContext) -> Result<(), TestError> {
+        log(format!("Both at {}", run_context.path()));
         let (a, b) = {
             let v = self.sequencer();
             (v.a.clone(), v.b.clone())
@@ -358,6 +359,8 @@ fn a_virtual_sequence_runs_sequences_on_its_sub_sequencers() {
     assert_eq!(
         log,
         [
+            // Its body's run context: the sequencer's path and its name.
+            "Both at vseqr.Both",
             "a read 0 = 100 (response 100, offset 100, ended true)",
             "a read 1 = 101 (response 101, offset 100, ended true)",
             "b read 0 = 200 (response 200, offset 200, ended true)",

@@ -105,7 +105,7 @@ impl Bursts {
 }
 
 impl Sequence for Bursts {
-    async fn body(&mut self) -> Result<(), TestError> {
+    async fn body(&mut self, _run_context: &mut RunContext) -> Result<(), TestError> {
         for _ in 0..self.count {
             let mut item = Burst::default();
             self.start_item(&mut item).await?;
