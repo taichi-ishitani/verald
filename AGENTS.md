@@ -3,7 +3,7 @@
 Verald is a UVM-style verification framework in Rust for Veryl. The design
 is recorded in [docs/design.md](docs/design.md); read it before working on the
 framework. Implementation proceeds step by step (the runtime's core first);
-`examples/` holds Veryl projects run with `veryl +latest test`.
+`examples/` holds Veryl projects run with `veryl +nightly test`.
 
 ## How to work
 
@@ -33,11 +33,13 @@ framework. Implementation proceeds step by step (the runtime's core first);
 - Test with `cargo test`. Run test, fmt and clippy together when verifying.
 - Fetching git dependencies needs `CARGO_NET_GIT_FETCH_WITH_CLI=true`
   (git URLs are rewritten to ssh).
-- Veryl is run as `veryl +latest`, with `veryl-component` of the version
-  released with it (the component's ABI follows Veryl's). Unreleased
-  Veryl, when needed, is run as `veryl +local`, built with
-  `verylup install local` in the veryl repository from the same commit
-  as the lock's `veryl-component`.
+- Veryl is run as `veryl +nightly` (`verylup install nightly` to update
+  it), with `veryl-component` from veryl-lang/veryl at a commit the
+  nightly contains (the component's ABI follows Veryl's), until a release
+  has what Verald needs; then `veryl +latest`, with the released
+  `veryl-component`. Unreleased work of Veryl's, when needed, is run as
+  `veryl +local`, built with `verylup install local` in the veryl
+  repository from the same commit as the lock's `veryl-component`.
 
 ## Related repositories
 
@@ -51,6 +53,6 @@ For design reference only; code is not copied from them unless the user asks.
 | [rggen/rggen-sv-ral](https://github.com/rggen/rggen-sv-ral) | a register model | |
 | [rggen/rggen-sample-testbench](https://github.com/rggen/rggen-sample-testbench) | a testbench using the register model | |
 | [accellera-official/uvm-core](https://github.com/accellera-official/uvm-core) | UVM's behaviour | |
-| [veryl-lang/veryl](https://github.com/veryl-lang/veryl) | veryl-component (`crates/component`) and the simulator (`crates/simulator`) | PR #3809 (branch `feat/import-enum-variants` of the fork): `Enum`, the variants of a generated enum, from issue #3808. Verald and its examples depend on that branch until it is merged, and are run with `veryl +local` built from the same commit. The documentation of #3701 is pushed to the veryl-doc fork (branch `component_method_ref_args`), no PR yet. |
+| [veryl-lang/veryl](https://github.com/veryl-lang/veryl) | veryl-component (`crates/component`) and the simulator (`crates/simulator`) | PR #3809: `Enum`, the variants of a generated enum, from issue #3808, merged (b2f5a05) but not released. Verald and its examples depend on `veryl-component` at that commit, and are run with `veryl +nightly`. The documentation of #3701 is pushed to the veryl-doc fork (branch `component_method_ref_args`), no PR yet. |
 
 tue and tvip may be named in this repository's documents.

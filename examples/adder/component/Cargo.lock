@@ -358,7 +358,7 @@ dependencies = [
 [[package]]
 name = "veryl-component"
 version = "0.2.0"
-source = "git+https://github.com/taichi-ishitani/veryl?branch=feat%2Fimport-enum-variants#e5d77417e1ce6573d1e9d10bf322f4cab30e3a40"
+source = "git+https://github.com/veryl-lang/veryl?rev=b2f5a05#b2f5a05b59b1152418ced87c52ac4f472e83231e"
 dependencies = [
  "anyhow",
  "num-bigint",
@@ -370,7 +370,7 @@ dependencies = [
 [[package]]
 name = "veryl-component-macros"
 version = "0.2.0"
-source = "git+https://github.com/taichi-ishitani/veryl?branch=feat%2Fimport-enum-variants#e5d77417e1ce6573d1e9d10bf322f4cab30e3a40"
+source = "git+https://github.com/veryl-lang/veryl?rev=b2f5a05#b2f5a05b59b1152418ced87c52ac4f472e83231e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -382,7 +382,7 @@ dependencies = [
 [[package]]
 name = "veryl-component-sys"
 version = "0.2.0"
-source = "git+https://github.com/taichi-ishitani/veryl?branch=feat%2Fimport-enum-variants#e5d77417e1ce6573d1e9d10bf322f4cab30e3a40"
+source = "git+https://github.com/veryl-lang/veryl?rev=b2f5a05#b2f5a05b59b1152418ced87c52ac4f472e83231e"
 
 [[package]]
 name = "winnow"
