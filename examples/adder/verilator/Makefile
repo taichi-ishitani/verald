@@ -26,7 +26,7 @@ lib:
 	cd $(COMPONENT) && cargo build --features dpi
 
 design:
-	cd .. && veryl +nightly build
+	cd .. && veryl +local build
 
 $(SIM): lib design $(DPI_PKG) top.sv
 	verilator --binary --timing -Wno-fatal -Wno-lint -Wno-style \

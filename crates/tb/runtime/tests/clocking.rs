@@ -87,7 +87,7 @@ struct WideCb {
     #[clock]
     clk: Clock,
     #[input]
-    wide: verald_tb_runtime::BigUint,
+    wide: verald_tb_runtime::bnum::types::U256,
 }
 
 #[modport]
@@ -451,7 +451,7 @@ fn signals_outside_interfaces_and_members_bind_by_path() {
 }
 
 #[test]
-fn a_signal_wider_than_128_bits_reads_into_a_big_uint() {
+fn a_signal_wider_than_128_bits_reads_into_a_u256() {
     let (mut sim, mut tb) = setup();
     sim.call(&mut tb, "start", &[str("wide")]).unwrap();
     let words = smallvec_words(&[0x1111_2222_3333_4444, 0x5555_6666_7777_8888, 0xab, 0]);

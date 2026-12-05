@@ -7,7 +7,7 @@ publish = false
 [dependencies]
 verald = { path = "../../../crates/verald" }
 # `#[modport]` (the component SDK's) names it in the code it generates.
-veryl-component = { git = "https://github.com/veryl-lang/veryl", rev = "b2f5a05" }
+veryl-component = { git = "https://github.com/taichi-ishitani/veryl", rev = "1b7004e" }
 
 # Standalone package.
 [workspace]

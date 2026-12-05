@@ -146,9 +146,9 @@ From a register's declaration the macro generates:
   (`model.register_0.bit_field_2.get()`, as a register's `get()`);
 - its value struct, `<Register>Value` (renamed with `#[reg(value =
   ..)]`): a member per field, typed by its width (`bool`, `u8` .. `u128`,
-  `BigUint`), an array for an arrayed field; it derives `Clone`,
-  `Debug`, `PartialEq` and `Eq`, and `Copy` when no field is a
-  `BigUint`. The field types do not appear in it: it
+  `bnum`'s `U256` ..), an array for an arrayed field; it derives
+  `Clone`, `Copy`, `Debug`, `PartialEq` and `Eq`. The field types do not
+  appear in it: it
   holds only the values to write;
 - the register's implementation of the trait `Reg`: `Raw`, the conversions between
   the value struct and `Raw`, and the calls to each field's hooks written
@@ -251,7 +251,7 @@ Decided, as a direction; details may change as RgGen's types are written
 with them:
 
 ```rust
-/// What fields' and registers' values (bool, u8 .. u128, BigUint) share: operators, and
+/// What fields' and registers' values (bool, u8 .. u128, bnum's U256 ..) share: operators, and
 /// converting to and from u64 words; one trait for both
 pub trait RalValue: Copy + Eq + BitAnd<Output = Self> + BitOr<Output = Self>
     + BitXor<Output = Self> + Not<Output = Self> { fn zero() -> Self; }
@@ -510,10 +510,10 @@ HwResetSequence::new(&model).start(&apb_seqr).await?;
   configuration, its endianness, single transfers or a burst) and
   assembles a read. Helpers of the framework split the words into beats
   and put them back (`beats(n_bytes)`), in `u64` words, so a VIP writes
-  no bit slicing: a primitive type is an `as` away, and `BigUint` is
-  converted by `to_biguint` / `to_words`. These are functions of the
+  no bit slicing: a primitive type is an `as` away, and a `bnum`
+  integer is converted by `from_words` / `to_words`. These are functions of the
   crate, with wrappers as default methods of `RalFrontdoor` and
-  `RalSubscriber` (`Self::to_biguint(..)`), so a VIP calls them from
+  `RalSubscriber` (`Self::from_words(..)`), so a VIP calls them from
   where it implements either. No trait for the VIP's data types: a
   conversion of a few words does not need one. The model keeps none of the bus's concerns,
   which is what makes UVM's map complex.
@@ -676,21 +676,20 @@ Decided: by use.
 | use predicted values (scoreboards, reference models) | `reg.get().field`, `reg.get_raw()` | the field's type, `Raw`: compared with an item's data as they are |
 | predict from a user's own monitor | `model.predict(&access)` | `RalAccess`, its data in `u64` words |
 | support RAL in a VIP: access | `RalFrontdoor` on the sequencer | `RalAccess`: the register's address, width and `u64` words, split into the VIP's own types by the framework's helpers |
-| support RAL in a VIP: prediction | a subscriber of the VIP's, `#[component(ral_subscriber(..))]` implementing `RalSubscriber::convert` | `RalAccess`, its data in `u64` words (`as`, or `to_words` for `BigUint`) |
+| support RAL in a VIP: prediction | a subscriber of the VIP's, `#[component(ral_subscriber(..))]` implementing `RalSubscriber::convert` | `RalAccess`, its data in `u64` words (`as`, or `to_words` for a `bnum` integer) |
 | define a model | the macros | reset values in the field's type; offsets `u64`; array sizes `usize` |
 | build a model | `Block0::new(base_addr, prediction, read_check)` | base address `u64`, `Prediction`, `ReadCheck` |
 
 - A register's and a field's type is the smallest primitive holding its
   width: `bool` (fields of one bit), `u8`, `u16`, `u32`, `u64`, `u128`,
-  and `BigUint` beyond 128 bits. Sequences and scoreboards use plain
-  integers.
+  and beyond 128 bits `bnum`'s `U256` .. (the next one up, as a signal
+  is held). Sequences and scoreboards use plain integers.
 - Between the model and the bus (a front-door access, through the
   connection; a prediction, through the address table), past the
   type-erased boundaries, values travel as a borrowed slice of `u64`
   words, the least significant first (`&[u64]`). There is no widest
   register or bus: a register's scratch words are a fixed-size array on
-  the stack, sized by its width, and nothing is allocated, except the
-  `BigUint` a VIP using one makes of its own type. The words' unit is not
+  the stack, sized by its width, and nothing is allocated. The words' unit is not
   the bus's: the VIP splits them into its transfers.
 - The conversions are the framework's; users write none:
 
@@ -702,21 +701,17 @@ Decided: by use.
   | Conversion | Given by |
   |---|---|
   | value struct and `Raw` | the macros |
-  | `Raw` and `u64` words (`RalValue`) | the framework, for `bool`, the integers and `BigUint` |
+  | `Raw` and `u64` words (`RalValue`) | the framework, for `bool`, the integers and `bnum`'s integers |
   | splitting a register's words into transfers, and back | the VIP, with the framework's helpers (`beats`) |
   | placing an observed transfer in a register (address, `n_bytes`, byte enables) | the framework |
-  | `u64` words and the VIP's data types | the VIP: `as` for a primitive, the framework's `to_biguint` / `to_words` for `BigUint` |
+  | `u64` words and the VIP's data types | the VIP: `as` for a primitive, the framework's `from_words` / `to_words` for a `bnum` integer |
 
-  Comparing values of different widths (an AXI item's `BigUint` with a
+  Comparing values of different widths (an AXI item's `U1024` with a
   32-bit register's `u32`) is left to the scoreboard: it comes from the
   protocol and the register differing, not from the model.
-- `BigUint` beyond 128 bits, for now: VIPs and veryl-component already
-  use it, and such registers are rare, so its costs (an allocation per
-  value, no `Copy`, no width in the type) fall on few. When Verald takes
-  `bnum`'s `U256` .. `U2048` in place of `BigUint`
-  ([host-layer-design.md](host-layer-design.md#deferred-items)), the
-  model moves to them with the rest of Verald: a field or register wider
-  than 128 bits takes the next type up, which is `Copy`.
+- `bnum`'s integers beyond 128 bits, as the rest of Verald
+  ([host-layer-design.md](host-layer-design.md#wide-integers-from-bnum)):
+  `Copy`, so every value struct is, and no allocation.
 
 ## Errors
 
@@ -834,8 +829,8 @@ To be decided:
   `RefCell` or `Cell` in users' hands; a value struct is assigned
   directly.
 - **The VIP's own data types met through helpers rather than one type
-  in its code** (`u64`, or `BigUint` everywhere): an APB VIP keeps
-  `u32`, an AXI VIP `BigUint`, and neither writes a conversion.
+  in its code** (`u64`, or a wide integer everywhere): an APB VIP keeps
+  `u32`, an AXI VIP a `bnum` integer, and neither writes a conversion.
 - **The bus side splitting a register into transfers rather than the
   model** (UVM's map, by the bus width, endianness and byte addressing):
   the model knows nothing of the bus, and a VIP may use bursts.
@@ -849,7 +844,7 @@ To be decided:
   parameter on the model** (`Block0<u32>`): no limit on widths, no
   allocation, no branch, and no parameter on the model's types. `u64`
   rather than `u32`: a 64-bit register or bus is one word; converting to
-  `BigUint` is written once, in the framework.
+  a `bnum` integer is written once, in the framework.
 - **Checking reads set once for the model rather than per call**
   (`mirror(check)` beside `read`): whether checking is worth it depends
   on the design, not on the call.

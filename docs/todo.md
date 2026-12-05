@@ -84,7 +84,8 @@ From [host-layer-design.md](host-layer-design.md#deferred-items).
   buffer and its X/Z mask through their pointers (a change to the SDK).
 - Four-state signals: a field type keeping X and Z, checks for unknown
   values, driving X or Z.
-- A two-state bit vector with its width, in place of `BigUint`.
+- A bit vector with its width, for fields whose width is known only at
+  run time.
 - Not checked yet: the hooks when the design drives a reset (a derived
   reset), and so the tracked reset's state
   ([The state of a reset](host-layer-design.md#the-state-of-a-reset)).
@@ -95,7 +96,6 @@ From [random-design.md](random-design.md#deferred-items).
 
 - `randc`.
 - Multi-dimensional arrays (fixed-size only, if ever).
-- Signed values wider than 128 bits.
 - `randsequence`.
 - Caching the IR per type, reusing the CNF across calls.
 - Domains propagated between variables, splitting independent `Vec`
@@ -103,6 +103,9 @@ From [random-design.md](random-design.md#deferred-items).
 - Generic `#[randomize]` structs; a random index into an array of
   structs.
 - A `sequential` mode for very large arrays.
+- The solver's values: a value with its width, inline up to 128 bits, in
+  place of `BigInt`, so that values of the usual widths are solved
+  without an allocation.
 
 ## Assertions
 
@@ -114,7 +117,7 @@ From [assertion-design.md](assertion-design.md#deferred-items).
   metadata and probes.
 - Reusing assertion blocks for interfaces of other widths: generic blocks
   and modport structs (the SDK's `#[modport]` rejects generics), or
-  `BigUint` fields.
+  fields of a wider `bnum` integer.
 - Named sequences and properties across impls and crates.
 - A limit on failures (`max_errors`).
 - Structs generated from metadata for module instances (ports and

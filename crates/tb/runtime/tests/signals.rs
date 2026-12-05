@@ -5,8 +5,9 @@
 use std::cell::RefCell;
 
 use smallvec::SmallVec;
+use verald_tb_runtime::Start;
+use verald_tb_runtime::bnum::types::U256;
 use verald_tb_runtime::prelude::*;
-use verald_tb_runtime::{BigUint, Start};
 use veryl_component::Value;
 use veryl_component::testing::{MockSim, RefDir};
 
@@ -22,7 +23,7 @@ struct Values {
     #[input]
     n100: u128,
     #[input]
-    n200: BigUint,
+    n200: U256,
     #[output]
     o1: bool,
     #[output]
@@ -32,7 +33,7 @@ struct Values {
     #[output]
     o100: u128,
     #[output]
-    o200: BigUint,
+    o200: U256,
 }
 
 #[clocking]
@@ -69,7 +70,7 @@ impl Testbench for Tests {
             cb.bus.o8 = cb.bus.n8;
             cb.bus.o64 = cb.bus.n64;
             cb.bus.o100 = cb.bus.n100;
-            cb.bus.o200 = cb.bus.n200.clone();
+            cb.bus.o200 = cb.bus.n200;
             tick!(cb);
             Ok(())
         });
@@ -143,11 +144,11 @@ fn two_state_hex(value: &Value) -> String {
         .enumerate()
         .map(|(i, w)| w & !mask.get(i).copied().unwrap_or(0))
         .collect();
-    let digits: Vec<u32> = words
-        .iter()
-        .flat_map(|w| [*w as u32, (*w >> 32) as u32])
-        .collect();
-    format!("{:#x}", BigUint::from_slice(&digits))
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    format!(
+        "{:#x}",
+        U256::from_le_slice(&bytes).expect("at most 256 bits")
+    )
 }
 
 fn run(four_state: bool, inputs: [Value; 5]) {

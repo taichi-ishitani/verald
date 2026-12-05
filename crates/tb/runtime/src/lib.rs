@@ -51,7 +51,8 @@ pub mod prelude {
     };
 }
 
-pub use num_bigint::BigUint;
+/// The integers wider than 128 bits, as the SDK takes them (`U256`, ..).
+pub use veryl_component::bnum;
 
 #[doc(hidden)]
 pub mod __private {

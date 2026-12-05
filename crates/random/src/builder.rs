@@ -185,9 +185,25 @@ impl<'c> Builder<'c> {
         rand: bool,
         width: Option<u32>,
     ) -> Operand {
-        let Some(ty) = T::TY.or(width.map(Ty::unsigned)) else {
-            self.fail(format!("`{path}` needs `#[rand(width = N)]`"));
-            return Operand::Scalar(Expr::bool(false));
+        let ty = match (T::TY, width) {
+            (Some(ty), None) => ty,
+            // A width narrows the type's: a 200-bit value in a `U256`.
+            (Some(ty), Some(w)) if (1..=ty.width).contains(&w) => Ty {
+                width: w,
+                signed: ty.signed,
+            },
+            (Some(ty), Some(w)) => {
+                self.fail(format!(
+                    "`{path}`: `#[rand(width = {w})]` is not within its type's {} bits",
+                    ty.width
+                ));
+                return Operand::Scalar(Expr::bool(false));
+            }
+            (None, Some(w)) => Ty::unsigned(w),
+            (None, None) => {
+                self.fail(format!("`{path}` needs `#[rand(width = N)]`"));
+                return Operand::Scalar(Expr::bool(false));
+            }
         };
         if let (true, Some(v)) = (rand, self.fixed.get(path)) {
             Operand::Scalar(Expr::konst_ty(v.clone(), ty))

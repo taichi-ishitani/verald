@@ -346,13 +346,19 @@ the call and committed only on success.
 - multi-dimensional arrays: fixed-size ones only (`[[T; M]; N]`), which
   flatten the same way; nested variable sizes (`Vec<Vec<T>>`) would need
   sizes solved per row and are out of scope
-- signed values wider than 128 bits
 - `randsequence`
 - caching the IR per type, and reusing the CNF across calls
 - domains propagated between variables, and splitting independent `Vec`
   elements
 - generic `#[randomize]` structs; a random index into an array of structs
 - a `sequential` mode for very large arrays (see the decisions below)
+- the solver's values: every value, a `u8`'s too, is a `BigInt`, an
+  allocation each; a value carrying its width at run time, inline up to
+  128 bits and on the heap beyond (as `SmallVec`), would solve the usual
+  widths without one. The expressions' widths are decided at run time,
+  results are wider than their operands (`hi - lo + 1`, the weights of
+  `dist`), and values are signed, so `bnum`'s fixed-width integers do
+  not serve here
 
 ## Differences from SV
 

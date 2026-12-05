@@ -2,7 +2,8 @@
 
 use std::collections::HashSet;
 
-use num_bigint::BigUint;
+use bnum::n;
+use bnum::types::{I256, U256};
 use verald_random::{
     ConstraintSet, RandEnum, RandErrorKind, constraint_fn, constraints, randcase, randomize,
     randomize_with, set_seed, std_randomize, urandom_range,
@@ -998,7 +999,9 @@ fn lets_name_expressions() {
 #[derive(Default)]
 struct Wide {
     #[rand(width = 200)]
-    w: BigUint,
+    w: U256,
+    #[rand]
+    s: I256,
 }
 
 #[test]
@@ -1007,13 +1010,28 @@ fn wide_values() {
     let mut w = Wide::default();
     for _ in 0..20 {
         randomize_with!(w, {
-            w > { BigUint::from(1u8) << 199 };
+            w > { n!(1U256) << 199u32 };
             (w & 0xff) == 0x5a;
+            s < { -(n!(1I256) << 200u32) };
         })
         .unwrap();
-        assert!(w.w.bits() == 200);
-        assert_eq!(&w.w & BigUint::from(0xffu8), BigUint::from(0x5au8));
+        // 200 bits wide, the top one set
+        assert_eq!(w.w.leading_zeros(), 56);
+        assert_eq!(w.w & n!(0xffU256), n!(0x5aU256));
+        assert!(w.s < -(n!(1I256) << 200u32));
     }
+}
+
+#[randomize]
+#[derive(Default)]
+struct TooWide {
+    #[rand(width = 300)]
+    w: U256,
+}
+
+#[test]
+fn a_width_beyond_the_type_is_an_error() {
+    assert!(TooWide::default().randomize().is_err());
 }
 
 // ---- other facilities ----

@@ -1,5 +1,6 @@
 //! Values that can be random variables or constants in constraints.
 
+use bnum::Integer;
 use num_bigint::{BigInt, BigUint, Sign};
 use num_traits::{One, Zero};
 
@@ -89,11 +90,12 @@ impl Ty {
 }
 
 /// A value that can be a random variable or a constant in a constraint:
-/// `bool`, the integers up to 128 bits, `BigUint` (with an explicit
-/// width) and enums deriving [`RandEnum`](crate::RandEnum).
+/// `bool`, the integers up to 128 bits, `bnum`'s integers (`U256`, `I256`,
+/// ..) and enums deriving [`RandEnum`](crate::RandEnum).
 pub trait RandValue: Sized {
     /// The type of the value; `None` when the width must be given with
-    /// `#[rand(width = N)]` (`BigUint`).
+    /// `#[rand(width = N)]`. A width given to a type that has one narrows
+    /// it.
     const TY: Option<Ty>;
 
     /// The values the variable may take, when not every bit pattern is
@@ -144,15 +146,31 @@ impl RandValue for bool {
     }
 }
 
-impl RandValue for BigUint {
-    const TY: Option<Ty> = None;
+/// `bnum`'s integers of any width, unsigned (`U256`) and signed (`I256`).
+impl<const S: bool, const N: usize, const B: usize, const OM: u8> RandValue
+    for Integer<S, N, B, OM>
+{
+    const TY: Option<Ty> = Some(Ty {
+        width: Self::BITS,
+        signed: S,
+    });
 
     fn to_bigint(&self) -> BigInt {
-        BigInt::from(self.clone())
+        // Stored little-endian, sign-extended to the last byte.
+        if S {
+            BigInt::from_signed_bytes_le(self.as_bytes())
+        } else {
+            BigInt::from_bytes_le(Sign::Plus, self.as_bytes())
+        }
     }
 
     fn from_bigint(v: &BigInt) -> Self {
-        v.to_biguint().expect("solved value in range")
+        let bytes = if S {
+            v.to_signed_bytes_le()
+        } else {
+            v.to_bytes_le().1
+        };
+        Self::from_le_slice(&bytes).expect("solved value in range")
     }
 }
 

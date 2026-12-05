@@ -1,12 +1,10 @@
 //! The functions on values that properties call: `onehot`, `onehot0`,
 //! `countones`, and the least significant bit `rose` and `fell` look at.
 
-use num_bigint::BigUint;
-
 /// A signal's value as bits: what the functions on values need of it.
 /// Implemented for the types of signal fields: `bool`, the unsigned
-/// integers and `BigUint`, and for references to them: a `BigUint` is
-/// passed by reference (`onehot(&grant)`).
+/// integers and `bnum`'s integers (`U256`, ..), and for references to
+/// them.
 pub trait Bits {
     /// The number of bits set.
     fn count_ones(&self) -> u64;
@@ -47,9 +45,11 @@ impl<T: Bits + ?Sized> Bits for &T {
     }
 }
 
-impl Bits for BigUint {
+impl<const S: bool, const N: usize, const B: usize, const OM: u8> Bits
+    for bnum::Integer<S, N, B, OM>
+{
     fn count_ones(&self) -> u64 {
-        BigUint::count_ones(self)
+        u64::from(Self::count_ones(*self))
     }
     fn lsb(&self) -> bool {
         self.bit(0)
@@ -75,4 +75,19 @@ pub fn countones<T: Bits>(x: T) -> u64 {
 #[doc(hidden)]
 pub fn lsb<T: Bits>(x: T) -> bool {
     x.lsb()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bnum::n;
+    use bnum::types::U256;
+
+    #[test]
+    fn functions_on_a_wide_value() {
+        let x: U256 = n!(1U256) << 200u32;
+        assert!(onehot(x) && onehot0(x));
+        assert_eq!(countones(x | n!(5U256)), 3);
+        assert!(!x.lsb() && n!(1U256).lsb());
+    }
 }

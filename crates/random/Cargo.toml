@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 batsat = { version = "0.6", optional = true }
+bnum.workspace = true
 num-bigint = "0.5"
 num-traits = "0.2"
 verald-random-macros.workspace = true

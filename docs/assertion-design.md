@@ -721,7 +721,7 @@ is rejected in an assertion block.
   what checking a changed flag does; and assertions keep the previous
   samples anyway (for `stable` and `past`), so skipping work when nothing
   relevant changed is done within the component. Flags would pay for many
-  wide signals (`BigUint`, `Value`) or for a transport that cannot share
+  wide signals (`Value`) or for a transport that cannot share
   memory; the simulator already compares outputs before writing them back
   (`apply_outputs`), so flags for inputs could be added cheaply when needed.
 
@@ -925,7 +925,8 @@ for quick checks.
   assertion block is a Rust type, bound several times and shared from a
   crate (a VIP's) already; other widths need generic blocks and modport
   structs, which the SDK's `#[modport]` rejects today (a change to the
-  SDK), or fields of `BigUint` at a cost in speed.
+  SDK), or fields of a wider type (a `bnum` integer, holding any narrower
+  width).
 - Named sequences and properties across impls and crates (a library of
   protocol sequences): a proc macro sees its own tokens only, so either
   definitions expanded into `macro_rules!` that pass their tokens on

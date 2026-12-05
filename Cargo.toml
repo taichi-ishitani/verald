@@ -32,7 +32,11 @@ verald-random-macros = { path = "crates/random/macros" }
 verald-tb-core = { path = "crates/tb/core" }
 verald-tb-macros = { path = "crates/tb/macros" }
 verald-tb-runtime = { path = "crates/tb/runtime" }
-# Unreleased Veryl: veryl-lang/veryl#3809 (`Enum`, the variants of a
-# generated enum), at its merge commit until a release has it; Veryl is
-# run as `veryl +nightly` (the component's ABI follows Veryl's).
-veryl-component = { git = "https://github.com/veryl-lang/veryl", rev = "b2f5a05" }
+# Unreleased Veryl: veryl-lang/veryl#3815 (`Packed` for `bnum`'s
+# integers), at its branch's commit until it is merged and released; Veryl
+# is run as `veryl +local`, built from that commit (the component's ABI
+# follows Veryl's).
+veryl-component = { git = "https://github.com/taichi-ishitani/veryl", rev = "1b7004e" }
+# The wide integers; the same version as veryl-component's, with `alloc`
+# for their formatting (`{:x}`).
+bnum = { version = "0.14.4", default-features = false, features = ["alloc"] }

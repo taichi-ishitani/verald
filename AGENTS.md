@@ -3,7 +3,8 @@
 Verald is a UVM-style verification framework in Rust for Veryl. The design
 is recorded in [docs/design.md](docs/design.md); read it before working on the
 framework. Implementation proceeds step by step (the runtime's core first);
-`examples/` holds Veryl projects run with `veryl +nightly test`.
+`examples/` holds Veryl projects run with `veryl +local test` (see
+"Building and testing").
 
 ## How to work
 
@@ -40,6 +41,7 @@ framework. Implementation proceeds step by step (the runtime's core first);
   `veryl-component`. Unreleased work of Veryl's, when needed, is run as
   `veryl +local`, built with `verylup install local` in the veryl
   repository from the same commit as the lock's `veryl-component`.
+  Now: `veryl +local`, from PR #3815's commit (see the table below).
 
 ## Related repositories
 
@@ -53,6 +55,6 @@ For design reference only; code is not copied from them unless the user asks.
 | [rggen/rggen-sv-ral](https://github.com/rggen/rggen-sv-ral) | a register model | |
 | [rggen/rggen-sample-testbench](https://github.com/rggen/rggen-sample-testbench) | a testbench using the register model | |
 | [accellera-official/uvm-core](https://github.com/accellera-official/uvm-core) | UVM's behaviour | |
-| [veryl-lang/veryl](https://github.com/veryl-lang/veryl) | veryl-component (`crates/component`) and the simulator (`crates/simulator`) | PR #3809: `Enum`, the variants of a generated enum, from issue #3808, merged (b2f5a05) but not released. Verald and its examples depend on `veryl-component` at that commit, and are run with `veryl +nightly`. The documentation of #3701 is pushed to the veryl-doc fork (branch `component_method_ref_args`), no PR yet. |
+| [veryl-lang/veryl](https://github.com/veryl-lang/veryl) | veryl-component (`crates/component`) and the simulator (`crates/simulator`) | PR #3809: `Enum`, the variants of a generated enum, from issue #3808, merged (b2f5a05) but not released. The documentation of #3701 is pushed to the veryl-doc fork (branch `component_method_ref_args`), no PR yet. Issue #3814: `Packed` for `bnum`'s fixed-width integers; PR #3815 (`feat/bnum-packed`, on taichi-ishitani/veryl) implements it, open. Verald and its examples depend on `veryl-component` at its commit (1b7004e), and are run with `veryl +local` built from it. |
 
 tue and tvip may be named in this repository's documents.

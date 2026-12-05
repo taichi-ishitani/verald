@@ -20,6 +20,10 @@
 
 pub use verald_host as host;
 
+/// The integers wider than 128 bits (`U256`, `I256`, ..): the type of a
+/// wide signal, random field or register.
+pub use bnum;
+
 #[cfg(feature = "random")]
 pub use verald_random as random;
 

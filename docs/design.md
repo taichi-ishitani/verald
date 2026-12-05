@@ -1599,7 +1599,7 @@ Decided:
   the testbench's own settings:
 
   ```
-  veryl +nightly test -t regblock_test --runtime-arg=VERALD_TESTNAME=ReverseTest --runtime-arg=VERALD_LOG_LEVEL=debug
+  veryl +local test -t regblock_test --runtime-arg=VERALD_TESTNAME=ReverseTest --runtime-arg=VERALD_LOG_LEVEL=debug
   ```
 
   - The runtime takes a copy of them at `start`; they do not change during

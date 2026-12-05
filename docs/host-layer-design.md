@@ -202,6 +202,14 @@ take a `SimCtx`, which the layer gives from the hook's context
 that does not convert fails the test. The layer had types of its own for
 these; see [One definition, the SDK's](#one-definition-the-sdks).
 
+A value wider than 128 bits is one of `bnum`'s fixed-width integers
+(`U256` .. `U2048`, `I256` ..; `Packed` in the SDK since
+[veryl-lang/veryl#3815](https://github.com/veryl-lang/veryl/pull/3815)),
+re-exported as `verald::bnum`. A signal is held in the next type up, as a
+5-bit one is in a `u8`. The SDK copies a port's words straight into the
+value, without an allocation; see
+[Wide integers from `bnum`](#wide-integers-from-bnum).
+
 ### Where signals come from
 
 ```rust
@@ -357,10 +365,8 @@ again for `Scope`.
 - Four-state signals: a field type keeping X and Z, checks for unknown
   values, driving X or Z: a `Packed` type of the SDK carrying the mask
   too, so that two-state types keep their paths.
-- A two-state bit vector with its width (inline up to 128 bits, one
-  allocation beyond), as the field type for wide signals in place of
-  `BigUint`, and for fields whose width is known only at run time (structs
-  generated from metadata). `BigUint` serves for now.
+- Fields whose width is known only at run time (structs generated from
+  metadata): a bit vector with its width.
 
 ## Decisions and rejected alternatives
 
@@ -425,6 +431,24 @@ The per-edge cost is kept: no host call in a two-state run, and a
 primitive (`bool`, an integer) read or written as one word, as the
 layer's types did. The calls take the `SimCtx`, given from the hook's
 context.
+
+### Wide integers from `bnum`
+
+`BigUint` allocated on each read and each clone, so a wide port cost
+allocations on every edge; a 1024-bit signal read and driven per edge
+took 231 ns, against 13 ns with `bnum`
+([veryl-lang/veryl#3814](https://github.com/veryl-lang/veryl/issues/3814)).
+`bnum`'s integers are `Copy` and hold their words inline. They are
+`Packed` in the SDK, not in Verald: the orphan rule keeps Verald from
+implementing the SDK's trait for another crate's type. Rejected:
+
+- A type generic over the width (`Bits<N>`, its words
+  `[u64; (N + 63) / 64]`): it needs `generic_const_exprs`, which is being
+  removed from Rust, and its successor (generic const arguments) has no
+  date.
+- One fixed size for all (2048 bits): every value would be that large,
+  and wider ones impossible.
+- A type of Verald's own: `bnum` has the operations already.
 
 ### Static dispatch to subscribers
 
