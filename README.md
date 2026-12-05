@@ -263,6 +263,8 @@ feature.
 - Assertions: [docs/assertion-design.md](docs/assertion-design.md), their
   design; [docs/config-design.md](docs/config-design.md), binding them to
   the design (`Verald.toml`).
+- Register model: [docs/ral-design.md](docs/ral-design.md), its design
+  (in progress).
 - [docs/veryl-proposals.md](docs/veryl-proposals.md): what Verald would
   want of Veryl.
 - [docs/todo.md](docs/todo.md): what is left to do, gathered from the
