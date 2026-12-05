@@ -41,7 +41,7 @@ impl Testbench for Adder {
             .ok_or("setting `count` is missing")?
             .as_u64()
             .map_err(|e| TestError::new(e.to_string()))?;
-        let rst = start.reset("rst")?;
+        let rst = start.reset_handle("rst")?;
         let mut cb = start.clocking::<AdderCb>()?;
         start.main("test", async move {
             // Wait out the reset, with the bus idle meanwhile.

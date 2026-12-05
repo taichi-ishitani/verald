@@ -41,19 +41,16 @@ use std::future::{Future, IntoFuture};
 use std::pin::Pin;
 
 use crate::host::Ports;
-use crate::{Clock, Reset, TestError};
+use crate::{Clock, TestError};
 
 /// Where a clocking block binds, over the host layer's `Ports`: the
-/// clocks and resets the test module registered, as the runtime's `Clock`
-/// and `Reset`. `Start` implements it, and so does the methodology's
-/// `Scope`.
+/// clocks the test module registered, as the runtime's `Clock`. `Start`
+/// implements it, and so does the methodology's `Scope`. A reset's handle
+/// is theirs (`reset_handle`): no clocking block takes one.
 pub trait Clocks: Ports {
     /// The clock registered as `name` (an interface's clock member as
     /// `"bus.clk"`).
     fn clock(&self, name: &str) -> Result<Clock, TestError>;
-    /// The reset registered as `name` (an interface's reset member as
-    /// `"bus.rst"`).
-    fn reset(&self, name: &str) -> Result<Reset, TestError>;
 
     /// Makes a clocking block, every field (its clock among them) bound at
     /// its own name: `scope.clocking::<AdderCb>()?`.

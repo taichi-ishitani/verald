@@ -155,7 +155,7 @@ impl Component for RegTest {
         Ok(RegTest {
             env,
             sequencer,
-            rst: scope.reset("rst")?,
+            rst: scope.reset_handle("rst")?,
             rounds: config.rounds,
         })
     }

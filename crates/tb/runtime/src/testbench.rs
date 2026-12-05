@@ -38,7 +38,7 @@ use crate::clocking::Clocks;
 use crate::executor::{self, Polled};
 use crate::host::{self, HookSubscriber, HostError, Ports, registrations};
 use crate::signals::{Clock, ClockState, Reset, ResetState};
-use crate::state::{self, EndHandler, Phase, RunEnd, Setting, with_state};
+use crate::state::{self, EndHandler, Phase, ResetHandler, RunEnd, Setting, with_state};
 
 type HookResult = veryl_component::Result<()>;
 
@@ -95,10 +95,8 @@ impl Start {
     }
 
     /// The reset registered as `name`.
-    pub fn reset(&self, name: &str) -> Result<Reset, TestError> {
-        with_state(|s| s.resets.iter().position(|r| r.name == name))
-            .map(Reset::new)
-            .ok_or_else(|| TestError::new(format!("no reset is registered as `{name}`")))
+    pub fn reset_handle(&self, name: &str) -> Result<Reset, TestError> {
+        registered_reset(name)
     }
 
     /// The modport registered as `name`.
@@ -134,8 +132,8 @@ impl Start {
         &mut self,
         owner: &str,
         task: impl Future<Output = Result<(), TestError>> + 'static,
-    ) {
-        executor::spawn(Rc::from(owner), Box::pin(task));
+    ) -> TaskHandle {
+        spawn(owner, task)
     }
 
     /// Spawns the main task: the run phase ends when it returns.
@@ -147,6 +145,15 @@ impl Start {
         let id = executor::spawn(Rc::from(owner), Box::pin(task));
         with_state(|s| s.main = Some(id));
         self.main = true;
+    }
+
+    /// Sets what is told of each change of a reset's state (the reset, and
+    /// whether it is now asserted), in the hook that sees it, before any
+    /// task runs in that hook: a methodology stops and restarts the tasks
+    /// that follow the reset there.
+    pub fn on_reset_change(&mut self, handler: impl FnMut(Reset, bool) + 'static) {
+        let handler: ResetHandler = Box::new(handler);
+        with_state(|s| s.on_reset_change = Some(handler));
     }
 
     /// Sets what runs when the run phase has ended and every task is
@@ -186,9 +193,6 @@ impl Ports for Registered {
 impl Clocks for Registered {
     fn clock(&self, name: &str) -> Result<Clock, TestError> {
         registered_clock(name)
-    }
-    fn reset(&self, name: &str) -> Result<Reset, TestError> {
-        registered_reset(name)
     }
 }
 
@@ -239,12 +243,6 @@ macro_rules! __registered_ports {
             ) -> ::core::result::Result<$crate::Clock, $crate::TestError> {
                 $crate::Clocks::clock(&$crate::testbench::Registered, name)
             }
-            fn reset(
-                &self,
-                name: &str,
-            ) -> ::core::result::Result<$crate::Reset, $crate::TestError> {
-                $crate::Clocks::reset(&$crate::testbench::Registered, name)
-            }
         }
     };
 }
@@ -272,6 +270,62 @@ fn wake_all(wakers: Vec<std::task::Waker>) {
     for waker in wakers {
         waker.wake();
     }
+}
+
+/// A task spawned for the run phase, which can be dropped before it ends.
+#[derive(Clone, Copy, Debug)]
+pub struct TaskHandle {
+    id: executor::TaskId,
+}
+
+impl TaskHandle {
+    /// Drops the task, and what it forked, if it is still going. Meant for
+    /// a reset handler (`Start::on_reset_change`), between tasks' polls.
+    pub fn kill(self) {
+        executor::kill(self.id);
+    }
+}
+
+/// Spawns a task for the run phase, from `start` on (a reset handler
+/// restarting one); `owner` names it in messages.
+pub fn spawn(
+    owner: &str,
+    task: impl Future<Output = Result<(), TestError>> + 'static,
+) -> TaskHandle {
+    TaskHandle {
+        id: executor::spawn(Rc::from(owner), Box::pin(task)),
+    }
+}
+
+/// Updates the registered resets from the host, those `which` selects;
+/// wakes their waiters and tells the reset handler of each change.
+fn update_resets(which: impl Fn(&ResetState) -> bool) {
+    let changed: Vec<(usize, bool, Vec<std::task::Waker>)> = with_state(|s| {
+        s.resets
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, r)| which(r))
+            .filter_map(|(i, r)| {
+                let asserted = host::reset_asserted(r.port);
+                r.set(asserted).map(|wakers| (i, asserted, wakers))
+            })
+            .collect()
+    });
+    if changed.is_empty() {
+        return;
+    }
+    let mut handler = with_state(|s| s.on_reset_change.take());
+    for (index, asserted, wakers) in changed {
+        wake_all(wakers);
+        if let Some(handler) = handler.as_mut() {
+            handler(Reset::new(index), asserted);
+        }
+    }
+    with_state(|s| {
+        if s.on_reset_change.is_none() {
+            s.on_reset_change = handler;
+        }
+    });
 }
 
 /// Polls the ready tasks, then ends the run phase if the main task has
@@ -460,13 +514,7 @@ impl<T: Testbench> HookSubscriber for Runtime<T> {
         if with_state(|s| s.phase) != Phase::Running {
             return Ok(());
         }
-        let released: Vec<std::task::Waker> = with_state(|s| {
-            s.resets
-                .iter_mut()
-                .flat_map(|r| r.set(host::reset_asserted(r.port)))
-                .collect()
-        });
-        wake_all(released);
+        update_resets(|_| true);
         run();
         Ok(())
     }
@@ -476,14 +524,7 @@ impl<T: Testbench> HookSubscriber for Runtime<T> {
         if !state::exists() || with_state(|s| s.phase) != Phase::Running {
             return Ok(());
         }
-        let asserted: Vec<std::task::Waker> = with_state(|s| {
-            s.resets
-                .iter_mut()
-                .filter(|r| host::fired(r.port))
-                .flat_map(|r| r.set(host::reset_asserted(r.port)))
-                .collect()
-        });
-        wake_all(asserted);
+        update_resets(|r| host::fired(r.port));
         run();
         Ok(())
     }

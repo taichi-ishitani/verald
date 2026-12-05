@@ -28,7 +28,7 @@ Decided (implemented in the runtime, the macros in `verald-tb-macros`):
   (an interrupt, for example).
 - `Cb::new(signals, CbPaths::default())` binds each field by its name
   among what the test module registered: the clock (`set_clock`) for the
-  `#[clock]` field and the reset (`set_reset`) for a `#[reset]` one (see
+  `#[clock]` field (see
   [Clock and reset as fields](#clock-and-reset-as-fields)); an interface
   (`set_modport`) for a modport field, whose members bind by their
   names; a signal registered with `set_input` / `set_output`, or an
@@ -58,7 +58,7 @@ Decided (implemented in the runtime, the macros in `verald-tb-macros`):
   `force_<x>`). The field starts at it, taken as already driven;
   `cb.init()` assigns every such output its value and drives it at once,
   whatever was last driven, so a reset brings the bus to idle in one call
-  (`run_with_reset(rst, &mut cb, |cb| cb.init(), ..)`). An output with no
+  (`cb.init()` in a component's `reset` hook). An output with no
   initial value has none (it is uninitialized, as an undriven signal is
   undefined), so `init` leaves it alone. A modport's initial values are the
   clocking block's, not the modport's, since one modport struct serves
@@ -77,12 +77,11 @@ Decided (implemented in the runtime, the macros in `verald-tb-macros`):
   `?` turns into a fatal error naming the condition.
 - The macros' generated code names the runtime through the crate the user
   depends on, `verald` (as `verald::tb::runtime`) or `verald-tb-runtime`.
-- `run_with_reset(reset, state, on_reset, body)` is in the runtime: it runs
-  `on_reset`, waits for the reset to be asserted (at once after a reset
-  cut `body` short) and released, runs `body` until the next assertion
-  (dropping it, with what it forked), and starts over. Nothing runs before
-  the first reset, as a UVM driver waits for its reset's first release:
-  work started at the beginning would be cut by it.
+- Resets are the methodology's: a component following a reset has its
+  `run` stopped and its `reset` hook called at each assertion, and its
+  `run` started at the release, the first at the first release (see
+  [Resets of components](design.md#resets-of-components)). The runtime's
+  `run_with_reset`, which did this inside a `run`, was removed.
 
 ## Clock and reset as fields
 
@@ -105,6 +104,12 @@ struct FifoAssertions {
 ```
 
 - One clock, and at most one reset, of the prelude's `Clock` and `Reset`.
+  The reset is the assertion blocks' only: they stop evaluating in it. A
+  clocking block has no `#[reset]` field (an error): nothing in it uses
+  one, and a field would read as if the block followed the reset; a
+  component follows a reset with `scope.reset` (see
+  [Resets of components](design.md#resets-of-components)) and keeps a
+  handle, if it needs one, as a field of its own.
 - They bind by name as the other fields do, and are overridden as they are
   (in `<Name>Paths`, or a bind's map). A clocking block is then made
   without a clock argument: `scope.clocking::<Cb>()` and

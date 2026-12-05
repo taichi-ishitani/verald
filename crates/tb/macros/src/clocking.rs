@@ -20,15 +20,23 @@ use crate::runtime;
 pub(crate) fn clocking(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStream2> {
     let mut item: ItemStruct = syn::parse2(item)?;
     check_plain(&attr, &item, "clocking")?;
+    // Nothing in a clocking block uses a reset; a component follows one
+    // with `scope.reset`.
+    if let Some(attr) = item
+        .fields
+        .iter()
+        .flat_map(|f| &f.attrs)
+        .find(|a| a.path().is_ident("reset"))
+    {
+        return Err(syn::Error::new(
+            attr.span(),
+            "a clocking block has no `#[reset]` field: a component follows a reset with \
+             `scope.reset(..)`, and keeps a handle (`reset_handle`) as a field of its own",
+        ));
+    }
     let specs = take_fields(
         &mut item,
-        &[
-            Role::Input,
-            Role::Output,
-            Role::Modport,
-            Role::Clock,
-            Role::Reset,
-        ],
+        &[Role::Input, Role::Output, Role::Modport, Role::Clock],
     )?;
     let name = item.ident.clone();
     let clocks: Vec<&FieldSpec> = specs.iter().filter(|f| f.role == Role::Clock).collect();
@@ -47,17 +55,6 @@ pub(crate) fn clocking(attr: TokenStream2, item: TokenStream2) -> syn::Result<To
             ));
         }
     };
-    if let [_, second, ..] = specs
-        .iter()
-        .filter(|f| f.role == Role::Reset)
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
-        return Err(syn::Error::new(
-            second.ident.span(),
-            "a clocking block has at most one `#[reset]` field",
-        ));
-    }
     let vis = item.vis.clone();
     let state = format_ident!("__VeraldClocking{}", name);
     push_hidden_field(&mut item, &state);
@@ -154,7 +151,7 @@ pub(crate) fn clocking(attr: TokenStream2, item: TokenStream2) -> syn::Result<To
                 }
             }
             Role::Clock => quote!(#ident: #ck::Clocks::clock(signals, #path)?),
-            Role::Reset => quote!(#ident: #ck::Clocks::reset(signals, #path)?),
+            Role::Reset => unreachable!("rejected above"),
             Role::Input | Role::Output => {
                 let local = format_ident!("__verald_v_{}", ident.unraw());
                 quote!(#ident: #local)

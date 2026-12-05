@@ -1,6 +1,7 @@
 //! Tests, their specs, and the runner: registration, selection, the run
 //! phase's tasks, and the end (`check`, `report`, the result).
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use verald_tb_runtime::{RunEnd, Start, TestError, Testbench, yield_now};
@@ -10,6 +11,7 @@ use crate::component::{
     CheckContext, Component, Instance, Node, Phase, ReportContext, RunContext, Scope, set_phase,
 };
 use crate::report;
+use crate::resets::{self, Followers};
 use crate::seeds;
 use verald_random::seeded;
 
@@ -273,25 +275,22 @@ pub fn start_test<T: SpecTarget + Registrable, S: Spec<T::Target>>(
         Test::post_run(&mut *test, &mut run_context).await
     };
     start.main(name, seeded(source, main));
+    // The others' runs, at once; those of components following a reset
+    // wait for its release (see `resets`).
     let mut nodes = Vec::new();
     root.pre_order(&mut nodes);
     for node in nodes {
-        if node.passive || node.path.is_empty() {
+        if node.passive || node.path.is_empty() || !node.resets.is_empty() {
             continue;
         }
-        let component = node.component.clone();
-        let path = node.path.clone();
-        let owner = path.clone();
-        // The borrow is held across the whole run on purpose: it is what
-        // keeps the component from being reached during the run phase.
-        #[allow(clippy::await_holding_refcell_ref)]
-        let task = async move {
-            let mut component = component.borrow_mut();
-            yield_now().await;
-            let mut run_context = RunContext::new(path);
-            component.run(&mut run_context).await
-        };
-        start.spawn(&owner, seeded(node.source.clone(), task));
+        resets::spawn_run(&node.path, &node.source, &node.component);
+    }
+    let followers = Followers::new(&root);
+    if !followers.is_empty() {
+        let followers = RefCell::new(followers);
+        start.on_reset_change(move |reset, asserted| {
+            followers.borrow_mut().changed(reset, asserted)
+        });
     }
 
     // Default sequences, started with the run phase.

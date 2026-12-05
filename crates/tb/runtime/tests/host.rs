@@ -57,7 +57,7 @@ impl Testbench for Tests {
                 });
             }
             "reset" => {
-                let rst = start.reset("rst")?;
+                let rst = start.reset_handle("rst")?;
                 start.main("test", async move {
                     rst.asserted().await;
                     log("asserted");

@@ -9,7 +9,7 @@ struct Hooks;
 impl Testbench for Hooks {
     fn start(start: &mut Start) -> Result<(), TestError> {
         let clk = start.clock("clk")?;
-        let rst = start.reset("rst")?;
+        let rst = start.reset_handle("rst")?;
         start.main("test", async move {
             rst.asserted().await;
             host::log(&format!("asserted at {}", host::time()));

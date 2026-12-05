@@ -66,13 +66,14 @@ impl ResetState {
         }
     }
 
-    /// Sets the state; returns the tasks to wake if it changed.
-    pub(crate) fn set(&mut self, asserted: bool) -> Vec<Waker> {
+    /// Sets the state; returns the tasks to wake if it changed, `None` if
+    /// it did not.
+    pub(crate) fn set(&mut self, asserted: bool) -> Option<Vec<Waker>> {
         if self.asserted == asserted {
-            Vec::new()
+            None
         } else {
             self.asserted = asserted;
-            std::mem::take(&mut self.waiters)
+            Some(std::mem::take(&mut self.waiters))
         }
     }
 }
@@ -211,41 +212,5 @@ impl Future for ResetWait {
                 Poll::Pending
             }
         })
-    }
-}
-
-/// Runs a driver's or a monitor's work across resets: calls `on_reset`,
-/// waits for the reset to be asserted and then released, runs `body` until
-/// the reset is asserted again, which drops it, and starts over. Returns
-/// only on an error of `body`.
-///
-/// Nothing runs before the first reset, as a UVM driver waits for its
-/// reset's first release: work started at the beginning would be cut by
-/// it. A reset never asserted runs nothing.
-///
-/// `body` is the component's whole work: one loop, or several joined, which
-/// a reset then stops all at once, with what they forked. `state` is what
-/// `on_reset` and `body` work on (the clocking blocks, queues and the
-/// component's own state). `on_reset` runs before the first `body` and at
-/// each reset: it drives the bus idle (with the clocking block's `drive`,
-/// reaching the design at the end of the hook) and clears what must not
-/// survive a reset.
-pub async fn run_with_reset<S>(
-    reset: Reset,
-    state: &mut S,
-    mut on_reset: impl FnMut(&mut S),
-    mut body: impl AsyncFnMut(&mut S) -> Result<std::convert::Infallible, crate::TestError>,
-) -> Result<std::convert::Infallible, crate::TestError> {
-    loop {
-        on_reset(state);
-        // At once after a reset cut `body` short; at the start, the first
-        // reset's assertion.
-        reset.asserted().await;
-        reset.released().await;
-        match crate::first(body(state), reset.asserted()).await {
-            crate::Either::First(Err(error)) => return Err(error),
-            crate::Either::First(Ok(never)) => match never {},
-            crate::Either::Second(()) => {}
-        }
     }
 }

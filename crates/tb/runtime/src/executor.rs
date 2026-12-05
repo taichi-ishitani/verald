@@ -90,13 +90,17 @@ fn waker(index: u32) -> Waker {
     unsafe { Waker::from_raw(RawWaker::new(index as usize as *const (), &VTABLE)) }
 }
 
-/// A task's identity, for the run phase's main task.
+/// A task's identity: its slot, and its creation order, which tells it from
+/// a later task in the same slot.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct TaskId(u32);
+pub(crate) struct TaskId {
+    index: u32,
+    order: u64,
+}
 
 /// Adds a task and queues it for its first poll.
 pub(crate) fn spawn(owner: Rc<str>, future: TaskFuture) -> TaskId {
-    let index = TASKS.with(|tasks| {
+    let (index, order) = TASKS.with(|tasks| {
         let mut tasks = tasks.borrow_mut();
         let order = tasks.next_order;
         tasks.next_order += 1;
@@ -105,7 +109,7 @@ pub(crate) fn spawn(owner: Rc<str>, future: TaskFuture) -> TaskId {
             owner,
             order,
         };
-        match tasks.free.pop() {
+        let index = match tasks.free.pop() {
             Some(index) => {
                 tasks.slots[index as usize] = Some(task);
                 index
@@ -114,10 +118,30 @@ pub(crate) fn spawn(owner: Rc<str>, future: TaskFuture) -> TaskId {
                 tasks.slots.push(Some(task));
                 (tasks.slots.len() - 1) as u32
             }
-        }
+        };
+        (index, order)
     });
     schedule(index);
-    TaskId(index)
+    TaskId { index, order }
+}
+
+/// Drops the task `id` if it is still alive, as if it had never been
+/// spawned. Not to be called while a task is polled: it is meant for the
+/// hooks, between polls.
+pub(crate) fn kill(id: TaskId) {
+    let future = TASKS.with(|tasks| {
+        let mut tasks = tasks.borrow_mut();
+        let slot = tasks.slots.get_mut(id.index as usize)?;
+        if slot.as_ref()?.order != id.order {
+            return None;
+        }
+        let task = slot.take()?;
+        tasks.free.push(id.index);
+        task.future
+    });
+    // Dropped with no state borrowed, so a `Drop` may use the runtime; a
+    // wake of the freed slot polls nothing.
+    drop(future);
 }
 
 /// What polling the ready queue ended with.
@@ -161,13 +185,14 @@ pub(crate) fn run_ready(mut on_done: impl FnMut(TaskId), stop: impl Fn() -> bool
                 }
             }),
             Poll::Ready(result) => {
-                let owner = remove(index);
+                let removed = remove(index);
                 drop(future);
-                match result {
-                    Ok(()) => on_done(TaskId(index)),
-                    Err(error) => {
+                match (result, removed) {
+                    (Ok(()), Some((_, order))) => on_done(TaskId { index, order }),
+                    (Ok(()), None) => {}
+                    (Err(error), removed) => {
                         return Polled::Fatal {
-                            owner: owner.unwrap_or_else(|| Rc::from("")),
+                            owner: removed.map_or_else(|| Rc::from(""), |(owner, _)| owner),
                             error,
                         };
                     }
@@ -178,12 +203,12 @@ pub(crate) fn run_ready(mut on_done: impl FnMut(TaskId), stop: impl Fn() -> bool
     Polled::Idle
 }
 
-fn remove(index: u32) -> Option<Rc<str>> {
+fn remove(index: u32) -> Option<(Rc<str>, u64)> {
     TASKS.with(|tasks| {
         let mut tasks = tasks.borrow_mut();
         let task = tasks.slots.get_mut(index as usize)?.take()?;
         tasks.free.push(index);
-        Some(task.owner)
+        Some((task.owner, task.order))
     })
 }
 

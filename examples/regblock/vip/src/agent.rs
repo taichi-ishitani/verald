@@ -2,10 +2,7 @@
 //! the clocking blocks, the driver, the monitor, the sequencer and the
 //! agent, and a base for sequences.
 
-use std::convert::Infallible;
-
 use verald::prelude::*;
-use verald::tb::runtime::run_with_reset;
 
 use crate::bus_if;
 
@@ -85,7 +82,6 @@ pub struct BusDriver {
     #[seq_item_port]
     port: SeqItemPort<BusItem>,
     cb: DriverCb,
-    rst: Reset,
 }
 
 #[component(driver)]
@@ -97,8 +93,10 @@ impl Component for BusDriver {
             bus: Some(context.config().driver_if),
             ..Default::default()
         })?;
+        // Follows the reset: `run` stops at its assertion, and starts at its
+        // release, the first time too.
+        scope.reset("rst")?;
         Ok(BusDriver {
-            rst: scope.reset("rst")?,
             context,
             port: SeqItemPort::new(),
             cb,
@@ -106,19 +104,14 @@ impl Component for BusDriver {
     }
 
     async fn run(&mut self, _run_context: &mut RunContext) -> Result<(), TestError> {
-        let rst = self.rst;
-        let never: Result<Infallible, TestError> = run_with_reset(
-            rst,
-            self,
-            |driver| driver.cb.init(),
-            async |driver| {
-                loop {
-                    driver.drive_one().await?;
-                }
-            },
-        )
-        .await;
-        never.map(|_| ())
+        loop {
+            self.drive_one().await?;
+        }
+    }
+
+    /// Drives the bus idle at each reset.
+    fn reset(&mut self, _reset_context: &mut ResetContext) {
+        self.cb.init();
     }
 }
 

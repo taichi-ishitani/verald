@@ -4,7 +4,7 @@ A UVM-style verification framework in Rust for Veryl. This file records the
 decisions made so far, the reasons behind them, and what is still open.
 
 Status: design in progress. Implemented: the runtime's core (step 1),
-clocking blocks with `run_with_reset` (step 2), the methodology's skeleton
+clocking blocks (step 2), the methodology's skeleton
 (step 3: components, phases, tests, specs and the runner), and TLM,
 sequences, sequencers and agents (step 4), test scenarios, and constrained
 random with seeds per component and sequence (step 5; `examples/regblock`
@@ -327,27 +327,45 @@ Decided:
 
 ### Resets of components
 
-Decided (not implemented; for now a component handles a reset inside its
-`run`, with `run_with_reset`):
+Decided and implemented:
 
-- A component, active or passive, registers the reset signals it is to
-  follow; the testbench watches them. A driver and a monitor know which
-  resets their interface follows, so a registration is not inherited by
-  the children.
-- When a registered reset is asserted: the `run` of every component
-  registered on it is killed (dropping what it forked, and with it the
-  borrow of `self`), then their reset hooks are called, children before
-  parents, so that a parent's hook sees its children already reset. When
-  the reset is released, those `run`s start again; their order does not
+- A component, active or passive, follows a reset by naming it in its
+  `build`: `scope.reset("rst")?`, as it takes its clocking block there; it
+  returns the `Reset` too. A driver and a monitor know which resets their
+  interface follows, so a registration is not inherited by the children.
+  A handle alone, which nothing follows, is `reset_handle("rst")` (the
+  test's, to wait for the release in its `pre_run`); the test follows no
+  reset, since its `run` ends the run phase.
+- At each assertion of a reset: the `run` of every component following it
+  is stopped (dropping what it forked, and with it the borrow of `self`),
+  then their `reset` hooks are called, children before parents, so that a
+  parent's hook sees its children already reset. The hook
+  (`fn reset(&mut self, reset_context: &mut ResetContext)`) drives the
+  outputs idle (`cb.init()`, reaching the design at the end of the
+  simulator's hook) and drops what must not survive the reset;
+  `reset_context.reset()` says which reset. At the release, the `run`s of
+  those whose resets are all released start again; their order does not
   matter, as they run concurrently.
-- A component that registers no reset is not touched: the test's `run`,
-  which may assert a reset itself, goes on.
+- The first `run` waits for the first reset's assertion and release, as a
+  UVM driver waits for its reset: work started at the beginning would be
+  cut by it. Before the first assertion no hook is called; outputs keep
+  their clocking blocks' initial values. A component following a reset
+  that is never asserted never runs. One whose first `run` should not
+  wait follows no reset and handles it itself, with a handle.
+- A component that follows no reset is not touched: the test's `run`,
+  which may assert a reset itself, goes on, and so do default sequences.
 - Passive components (scoreboards, the register model's subscriber) get
-  resets this way, which they could not before, having no `run`.
-- `run_with_reset` is removed: it is awkward, and this does what it did
-  for every component.
-- To be decided: the API (registering, the hook's shape), and whether a
-  component's `run` starts before the first reset or after its release.
+  resets this way: only their hooks are called.
+- The runtime gives what this needs: a reset handler told of each change
+  of a reset's state in the simulator's hook that sees it, before any task
+  runs there (`Start::on_reset_change`), and task handles that can be
+  dropped (`TaskHandle::kill`). Stopping and starting there, rather than
+  in a task per component waiting on the reset, needs no extra task and
+  keeps the order fixed.
+- `run_with_reset` was removed: this does what it did for every component,
+  passive ones too.
+- Not handled yet: a driver stopped while it holds an item leaves the
+  item unfinished in its sequencer (UVM's `stop_sequences` on a reset).
 
 ## Configuration and callbacks
 
@@ -1268,7 +1286,7 @@ Decided (the lighter run wins, as the [principles](#principles) say):
 Decided and implemented: a `#[clocking]` struct is a clocking block, as
 SystemVerilog's `clocking cb @(posedge clk)`, over `#[input]` and
 `#[output]` signals and `#[modport]` fields, bound by name among the test
-module's registrations, with `tick`, the waits and `run_with_reset`. The
+module's registrations, with `tick` and the waits. The
 clock is a field (`#[clock]`), as in assertion blocks. See
 [modport-clocking-design.md](modport-clocking-design.md).
 
@@ -1288,8 +1306,9 @@ Decided:
 - A `fork_scope` owns the tasks forked in it and polls them along with its
   own body (as the `moro` crate does), so they may borrow what outlives the
   scope and need no `'static`, no join handle and no lifetime management.
-  Dropping the scope drops them: a reset that drops a driver's work
-  (`run_with_reset`) also drops what it forked, with no `disable fork`.
+  Dropping the scope drops them: a reset that stops a driver's `run`
+  (see [Resets of components](#resets-of-components)) also drops what it
+  forked, with no `disable fork`.
 - There is no detached spawn: a task is needed apart from its starter only
   when the starter returns first, and the code that starts work (a
   component's `run`, the test's `run`) lasts as long as the work. Added if a
@@ -1363,8 +1382,8 @@ Decided:
       }
   }
 
-  // SlaveDriver::run: run_with_reset(.., on_reset, body) with
-  // body = async |s| join(s.delay.run(&s.ready), s.exec.run(&s.ready)).await
+  // SlaveDriver::run, stopped and started again at each reset:
+  // join(self.delay.run(&self.ready), self.exec.run(&self.ready)).await
   ```
 
   A forked task is an `async fn` called with what it needs (`fork` takes
@@ -1413,14 +1432,11 @@ Decided:
   changes. In reset no `on_clock` comes, so tasks waiting for clock edges
   do not wake: the clock stops in reset, as Veryl models it.
 
-  For now, a driver initializes its outputs on a reset from its `run`
-  (to be replaced by [Resets of components](#resets-of-components)): it waits for
-  the assertion (`run_with_reset` runs its work from the first reset's
-  release until a reset, then an `on_reset` handler, then the work again;
-  nothing before the first reset) and drives the
-  idle values at once with the clocking block's `drive` (not at the next
-  edge); they reach the design when the hook ends, after the first edge in
-  reset.
+  A driver initializes its outputs on a reset in its `reset` hook (see
+  [Resets of components](#resets-of-components)), called in the
+  simulator's hook that sees the assertion: it drives the idle values at
+  once with the clocking block's `init` (not at the next edge); they reach
+  the design when the hook ends, after the first edge in reset.
 - At the end of the run phase, within the same hook: drop the remaining
   tasks, run `check` and `report`, then `finish` or `fail` the Veryl test
   (it stops at the end of the cycle).
@@ -1657,7 +1673,7 @@ hierarchy.
 | `verald-assertion-macros` (`crates/assertion/macros`) | its proc macros (`#[assertions]`) |
 | `verald-random` (`crates/random`) | constrained random; depends on nothing else here, so it can be used on its own |
 | `verald-random-macros` (`crates/random/macros`) | its proc macros (`#[randomize]`, `#[constraints]`, ..) |
-| `verald-tb-runtime` (`crates/tb/runtime`) | the executor, tasks and their concurrency (`fork_scope`, `join`, `first`), waits for clocks and resets (`run_with_reset`), the shared parts (`Fifo`, events, `Semaphore`), clocking blocks, Veryl's adapter as a subscriber of the host layer (`testbench`), the timeout, unexpected finishes |
+| `verald-tb-runtime` (`crates/tb/runtime`) | the executor, tasks and their concurrency (`fork_scope`, `join`, `first`), waits for clocks and resets, task handles and the reset handler, the shared parts (`Fifo`, events, `Semaphore`), clocking blocks, Veryl's adapter as a subscriber of the host layer (`testbench`), the timeout, unexpected finishes |
 | `verald-tb-core` (`crates/tb/core`) | the UVM-like part: `Component`, `Test`, `Instance`, `Scope`, the phases, `Knob`, TLM, items (`ItemHandle`), sequences and sequencers, agents' and monitors' helpers, `ItemWaiter`, `Spec` / `BundledSpecs`, the runner (`register_test!`, test selection, reporting, the error limit) |
 | `verald-tb-macros` (`crates/tb/macros`) | the testbench's proc macros (`#[clocking]`, the wait macros; `#[component(..)]`, `#[sequence]`, `#[testcase]`, `register_test!`; `bundled_specs!` is a `macro_rules!` of the core) |
 | `verald-tb-dpi` (`crates/tb/dpi`) | a DPI host (a prototype) running a testbench on a SystemVerilog simulator; its functions call the testbench component's methods (`set_clock`, `start`, ..), so it belongs to the testbench |

@@ -58,6 +58,13 @@ pub trait Component: Sized + 'static {
         Ok(())
     }
 
+    /// Told that a reset the component follows (`Scope::reset`) is
+    /// asserted, after its `run` was stopped: drive the outputs idle, drop
+    /// what must not survive the reset. Children are reset before their
+    /// parent. Its `run` starts again when the reset is released; the first
+    /// `run` waits for the first reset's release, after this hook.
+    fn reset(&mut self, _reset_context: &mut ResetContext) {}
+
     /// Checks what the run left, after every task has been dropped; errors
     /// go to `context`. Children are checked before their parent.
     fn check(&mut self, _check_context: &mut CheckContext) {}
@@ -95,6 +102,7 @@ pub(crate) trait ErasedComponent {
         &'a mut self,
         run_context: &'a mut RunContext,
     ) -> Pin<Box<dyn Future<Output = Result<(), TestError>> + 'a>>;
+    fn reset(&mut self, reset_context: &mut ResetContext);
     fn check(&mut self, check_context: &mut CheckContext);
     fn report(&self, report_context: &ReportContext);
     fn default_task(&mut self) -> Option<TaskFuture>;
@@ -107,6 +115,9 @@ impl<T: Component> ErasedComponent for T {
         run_context: &'a mut RunContext,
     ) -> Pin<Box<dyn Future<Output = Result<(), TestError>> + 'a>> {
         Box::pin(Component::run(self, run_context))
+    }
+    fn reset(&mut self, reset_context: &mut ResetContext) {
+        Component::reset(self, reset_context)
     }
     fn check(&mut self, check_context: &mut CheckContext) {
         Component::check(self, check_context)
@@ -155,6 +166,8 @@ pub(crate) struct Node {
 
     pub(crate) component: Rc<RefCell<dyn ErasedComponent>>,
     pub(crate) children: Vec<Node>,
+    /// The resets the component follows (`Scope::reset`).
+    pub(crate) resets: Vec<Reset>,
 }
 
 impl Node {
@@ -281,6 +294,8 @@ pub type OptInstance<T> = Option<Instance<T>>;
 pub struct Scope {
     path: Rc<str>,
     children: RefCell<Vec<Node>>,
+    /// The resets the component being built follows.
+    resets: RefCell<Vec<Reset>>,
 }
 
 impl Scope {
@@ -288,11 +303,16 @@ impl Scope {
         Scope {
             path,
             children: RefCell::new(Vec::new()),
+            resets: RefCell::new(Vec::new()),
         }
     }
 
+    pub(crate) fn into_parts(self) -> (Vec<Node>, Vec<Reset>) {
+        (self.children.into_inner(), self.resets.into_inner())
+    }
+
     pub(crate) fn into_children(self) -> Vec<Node> {
-        self.children.into_inner()
+        self.into_parts().0
     }
 
     /// The path of the component being built.
@@ -371,13 +391,15 @@ impl Scope {
         let component = Rc::new(RefCell::new(built));
         T::__attach(&component, &path);
         let erased: Rc<RefCell<dyn ErasedComponent>> = component.clone();
+        let (children, resets) = scope.into_parts();
         self.children.borrow_mut().push(Node {
             path: path.clone(),
             kind: T::KIND,
             passive: T::PASSIVE,
             source,
             component: erased,
-            children: scope.into_children(),
+            children,
+            resets,
         });
         Ok(Instance { component, path })
     }
@@ -411,8 +433,28 @@ impl Scope {
             .transpose()
     }
 
-    /// The reset registered as `name`.
+    /// The reset registered as `name`, which the component follows: when
+    /// it is asserted, the component's `run` is stopped and its `reset`
+    /// hook called; when it is released, `run` starts again. The first
+    /// `run` waits for the first reset's release. The test follows none:
+    /// it takes a handle (`reset_handle`).
     pub fn reset(&self, name: &str) -> Result<Reset, TestError> {
+        if self.path.is_empty() {
+            return Err(TestError::new(format!(
+                "the test cannot follow the reset `{name}`: take a handle with `reset_handle`"
+            )));
+        }
+        let reset = testbench::registered_reset(name)?;
+        let mut resets = self.resets.borrow_mut();
+        if !resets.contains(&reset) {
+            resets.push(reset);
+        }
+        Ok(reset)
+    }
+
+    /// The reset registered as `name`, a handle only: the component does
+    /// not follow it (the test's, to wait for the release in `pre_run`).
+    pub fn reset_handle(&self, name: &str) -> Result<Reset, TestError> {
         testbench::registered_reset(name)
     }
 
@@ -494,6 +536,25 @@ impl CheckContext {
 }
 
 logging!(CheckContext);
+
+/// What `reset` is given: the path, logging, and the reset asserted.
+pub struct ResetContext {
+    path: Rc<str>,
+    reset: Reset,
+}
+
+impl ResetContext {
+    pub(crate) fn new(path: Rc<str>, reset: Reset) -> Self {
+        ResetContext { path, reset }
+    }
+
+    /// The reset whose assertion called the hook.
+    pub fn reset(&self) -> Reset {
+        self.reset
+    }
+}
+
+logging!(ResetContext);
 
 /// What `report` is given: the path and logging.
 pub struct ReportContext {

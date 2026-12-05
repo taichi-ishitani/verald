@@ -314,7 +314,6 @@ pub struct BusDriver {
     #[seq_item_port]
     port: SeqItemPort<BusItem>,
     cb: DriverCb,
-    rst: Reset,
 }
 
 #[component(driver)]
@@ -326,8 +325,8 @@ impl Component for BusDriver {
             bus: Some(context.config().driver_if),
             ..Default::default()
         })?;
+        scope.reset("rst")?;               // follows the reset
         Ok(BusDriver {
-            rst: scope.reset("rst")?,
             context,
             port: SeqItemPort::new(),
             cb,
@@ -335,15 +334,13 @@ impl Component for BusDriver {
     }
 
     async fn run(&mut self, _run_context: &mut RunContext) -> Result<(), TestError> {
-        let rst = self.rst;
-        let never: Result<Infallible, TestError> = run_with_reset(
-            rst,
-            self,
-            |driver| driver.cb.init(),
-            async |driver| loop { driver.drive_one().await? },
-        )
-        .await;
-        never.map(|_| ())
+        loop {
+            self.drive_one().await?;
+        }
+    }
+
+    fn reset(&mut self, _reset_context: &mut ResetContext) {
+        self.cb.init();                    // the bus idle at each reset
     }
 }
 ```
@@ -356,10 +353,11 @@ impl Component for BusDriver {
 - The field markers say what the agent connects: `#[context]` gives the
   component `context()`, `#[seq_item_port]` the port to its sequencer.
 - `run` is the component's work during the run phase; every component's
-  `run` runs concurrently. `run_with_reset` runs the body from the first
-  reset's release until the next reset, calls the reset handler (here
-  `cb.init()`, driving `valid` low) at the start and at each reset, waits
-  for the release, and starts the body again.
+  `run` runs concurrently. The driver follows the reset
+  (`scope.reset("rst")`): at each assertion its `run` is stopped and its
+  `reset` hook called (here `cb.init()`, driving `valid` low); at the
+  release `run` starts again. The first `run` waits for the first
+  reset's release.
 
 Driving one item is plain sequential code:
 
@@ -695,7 +693,7 @@ impl Component for RegTest {
         .into_context();
         let env = scope.create_instance::<RegEnv>("env", context)?;
         let sequencer = env.bus.sequencer_handle();
-        Ok(RegTest { env, sequencer, rst: scope.reset("rst")?, rounds: config.rounds })
+        Ok(RegTest { env, sequencer, rst: scope.reset_handle("rst")?, rounds: config.rounds })
     }
 
     async fn pre_run(&mut self, _run_context: &mut RunContext) -> Result<(), TestError> {

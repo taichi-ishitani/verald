@@ -19,10 +19,8 @@ them.
 
 From [design.md](design.md#todo) and [Taken from UVM](design.md#taken-from-uvm).
 
-- Resets of components: registering the resets a component follows,
-  killing its `run` and calling its reset hook (children first), and
-  restarting it at the release; removing `run_with_reset`. The API and
-  whether `run` starts before the first reset are to be decided
+- A driver stopped by a reset while it holds an item leaves the item
+  unfinished in its sequencer (UVM's `stop_sequences`)
   ([Resets of components](design.md#resets-of-components)).
 - Drain time: a wait between the test's `run` returning and the end of
   the run phase (UVM's `set_drain_time`).

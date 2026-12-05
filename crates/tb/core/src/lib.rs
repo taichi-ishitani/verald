@@ -8,6 +8,7 @@ mod component;
 mod context;
 mod item;
 mod report;
+mod resets;
 mod seeds;
 mod sequence;
 mod sequencer;
@@ -18,7 +19,8 @@ pub use agent::{
     AgentConfig, DriverPort, MonitorPort, ReactiveSequence, ReactiveSequencer, RequestPort,
 };
 pub use component::{
-    CheckContext, Component, Instance, Kind, OptInstance, ReportContext, RunContext, Scope,
+    CheckContext, Component, Instance, Kind, OptInstance, ReportContext, ResetContext, RunContext,
+    Scope,
 };
 pub use context::{HasContext, InstanceContext, IntoContext, Knob};
 pub use item::{IntoHandle, ItemEvent, ItemHandle, Transfer};
@@ -51,9 +53,9 @@ pub mod prelude {
         Component, DefaultSequence, DriverPort, HasBase, HasContext, Instance, InstanceContext,
         IntoContext, IntoHandle, ItemEvent, ItemHandle, ItemWaiter, Kind, Knob, Methodology,
         MonitorPort, OptInstance, ReactiveSequence, ReactiveSequencer, ReportContext, RequestPort,
-        ResponseDropped, RunContext, Scenario, Scope, SeqItemPort, Sequence, SequenceCore,
-        Sequencer, SequencerHandle, SetupContext, Spec, Subscriber, Test, Transfer, bundled_specs,
-        component, register_test, sequence, sequence_item, testcase,
+        ResetContext, ResponseDropped, RunContext, Scenario, Scope, SeqItemPort, Sequence,
+        SequenceCore, Sequencer, SequencerHandle, SetupContext, Spec, Subscriber, Test, Transfer,
+        bundled_specs, component, register_test, sequence, sequence_item, testcase,
     };
 }
 

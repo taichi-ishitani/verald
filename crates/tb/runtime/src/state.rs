@@ -8,7 +8,7 @@ use veryl_component::Value;
 
 use crate::TestError;
 use crate::executor::TaskId;
-use crate::signals::{ClockState, ResetState};
+use crate::signals::{ClockState, Reset, ResetState};
 
 /// Where the simulation is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -39,6 +39,10 @@ pub enum RunEnd {
 
 pub(crate) type EndHandler = Box<dyn FnOnce(&RunEnd) -> Result<(), TestError>>;
 
+/// Told of each change of a reset's state: the reset, and whether it is now
+/// asserted.
+pub(crate) type ResetHandler = Box<dyn FnMut(Reset, bool)>;
+
 /// The timeout's default, in edges of the master clock: beyond any usual
 /// test, so that a hung one still ends, as UVM's default timeout.
 pub(crate) const DEFAULT_TIMEOUT: u64 = 10_000_000;
@@ -61,6 +65,8 @@ pub(crate) struct State {
     pub(crate) main: Option<TaskId>,
     pub(crate) main_done: bool,
     pub(crate) on_end: Option<EndHandler>,
+    /// Taken out while it is called.
+    pub(crate) on_reset_change: Option<ResetHandler>,
     /// A fatal error raised outside a task's return (`testbench::fatal`), ending
     /// the run phase once the running task yields.
     pub(crate) pending_fatal: Option<(String, TestError)>,
@@ -79,6 +85,7 @@ impl State {
             main: None,
             main_done: false,
             on_end: None,
+            on_reset_change: None,
             pending_fatal: None,
         }
     }

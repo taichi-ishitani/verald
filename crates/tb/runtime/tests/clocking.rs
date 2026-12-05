@@ -2,10 +2,10 @@
 //! `veryl_component::testing::MockSim` standing in for Veryl's simulator.
 
 use std::cell::RefCell;
-use std::convert::Infallible;
 
+use verald_tb_runtime::Start;
 use verald_tb_runtime::prelude::*;
-use verald_tb_runtime::{Start, run_with_reset};
+use verald_tb_runtime::testbench::{self, TaskHandle};
 use veryl_component::Value;
 use veryl_component::testing::{MockSim, RefDir};
 
@@ -104,13 +104,11 @@ struct NarrowCb {
     bus: NarrowBus,
 }
 
-/// A clock and a reset named otherwise than registered, mapped by paths.
+/// A clock named otherwise than registered, mapped by paths.
 #[clocking]
-struct ResetCb {
+struct MappedCb {
     #[clock]
     main_clk: Clock,
-    #[reset]
-    main_rst: Reset,
     #[modport]
     bus: BusMonitor,
 }
@@ -233,50 +231,48 @@ impl Testbench for Tests {
                 let _cb = NarrowCb::new(start, NarrowCbPaths::default())?;
                 start.main("test", async { Ok(()) });
             }
-            "run_with_reset" => {
-                let rst = start.reset("rst")?;
-                let cb = start.clocking::<Cb>()?;
-                start.spawn("driver", async move {
-                    let mut cb = cb;
-                    let never: Result<Infallible, TestError> = run_with_reset(
-                        rst,
-                        &mut cb,
-                        |cb| {
-                            log("on_reset");
-                            cb.bus.start = false;
-                            cb.drive();
-                        },
-                        async |cb| {
-                            loop {
-                                cb.bus.start = !cb.bus.start;
-                                tick!(cb);
-                                log(format!("drove {}", cb.bus.start));
-                            }
-                        },
-                    )
-                    .await;
-                    never.map(|_| ())
+            "reset_change" => {
+                // A task stopped at each assertion and spawned again at the
+                // release, as the methodology does with components' runs.
+                fn ticking(clk: Clock) -> TaskHandle {
+                    testbench::spawn("ticking", async move {
+                        loop {
+                            clk.wait(1).await;
+                            log("tick");
+                        }
+                    })
+                }
+                let mut task = Some(start.spawn("ticking", async move {
+                    loop {
+                        clk.wait(1).await;
+                        log("tick");
+                    }
+                }));
+                start.on_reset_change(move |reset, asserted| {
+                    log(format!("{} {asserted}", reset.name()));
+                    if asserted {
+                        if let Some(task) = task.take() {
+                            task.kill();
+                        }
+                    } else {
+                        task = Some(ticking(clk));
+                    }
                 });
                 start.main("test", async move {
-                    clk.wait(6).await;
+                    clk.wait(5).await;
                     Ok(())
                 });
             }
             "clock_paths" => {
-                let cb = start.clocking_with(ResetCbPaths {
+                let cb = start.clocking_with(MappedCbPaths {
                     main_clk: Some("clk"),
-                    main_rst: Some("rst"),
                     ..Default::default()
                 })?;
-                log(format!(
-                    "clock {} reset {}",
-                    cb.clock().name(),
-                    cb.main_rst.name()
-                ));
+                log(format!("clock {}", cb.clock().name()));
                 start.main("test", async { Ok(()) });
             }
             "unmapped_clock" => {
-                start.clocking::<ResetCb>()?;
+                start.clocking::<MappedCb>()?;
                 start.main("test", async { Ok(()) });
             }
             other => return Err(TestError::new(format!("no test `{other}`"))),
@@ -413,26 +409,21 @@ fn a_member_too_wide_for_its_field_fails_the_start() {
 }
 
 #[test]
-fn run_with_reset_waits_for_the_first_reset_and_restarts_at_each() {
+fn a_reset_handler_stops_and_restarts_tasks() {
     let (mut sim, mut tb) = setup();
-    sim.call(&mut tb, "start", &[str("run_with_reset")])
-        .unwrap();
-    // Nothing runs before the first reset.
+    sim.call(&mut tb, "start", &[str("reset_change")]).unwrap();
     clock(&mut sim, &mut tb);
-    assert_eq!(take_log(), ["on_reset"]);
-    // The first reset: the work starts at its release.
+    assert_eq!(take_log(), ["tick"]);
+    // The assertion stops the task before it runs at that edge.
     sim.set_fired_clock("rst");
     sim.reset(&mut tb).unwrap();
-    clock(&mut sim, &mut tb);
-    clock(&mut sim, &mut tb);
-    // Another cuts it short and starts it again.
     sim.set_fired_clock("rst");
     sim.reset(&mut tb).unwrap();
-    // The reset drove the bus idle at once.
-    assert_eq!(sim.get("bus.start"), Value::from_u64(0, 1));
+    assert_eq!(take_log(), ["rst true"]);
+    // The release spawns it again; it waits for the next edge.
     clock(&mut sim, &mut tb);
     clock(&mut sim, &mut tb);
-    assert_eq!(take_log(), ["drove true", "on_reset", "drove true"]);
+    assert_eq!(take_log(), ["rst false", "tick"]);
 }
 
 #[test]
@@ -485,10 +476,10 @@ fn init_drives_the_declared_initial_values_at_once() {
 }
 
 #[test]
-fn a_clock_and_a_reset_bind_by_name_or_paths() {
+fn a_clock_binds_by_name_or_paths() {
     let (mut sim, mut tb) = setup();
     sim.call(&mut tb, "start", &[str("clock_paths")]).unwrap();
-    assert_eq!(take_log(), ["clock clk reset rst"]);
+    assert_eq!(take_log(), ["clock clk"]);
     let (mut sim, mut tb) = setup();
     let error = sim
         .call(&mut tb, "start", &[str("unmapped_clock")])
