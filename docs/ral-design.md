@@ -119,8 +119,13 @@ pub struct Register1 {
 pub struct Block0 {
     #[addrmap(0x00)]                                      pub register_0: Register0,
     #[addrmap(0x30, step = 0x08, array = [4])]            pub register_10: Register10,
-    #[addrmap(0x50, indirect(..), array = [2, 4])]        pub register_11: Register11,
+    #[addrmap(0x50, array = [2, 4])]                      pub register_11: Register11,
+    #[addrmap(0x60)]                                      pub register_12: Register12,
 }
+
+// an indirect register: its array is its own, all of it at one address
+#[reg(width = 32, kind = indirect, array = [2, 3], block = Block0, ref(..), ref(..))]
+pub struct Register12 { /* its fields */ }
 ```
 
 A member of a block or a register file is placed by `#[addrmap(<offset>,
@@ -128,22 +133,25 @@ A member of a block or a register file is placed by `#[addrmap(<offset>,
 register): the members' list is the block's address map. The macro does
 not know a member's kind, since its type is defined elsewhere; the
 generated code goes through a trait every kind implements (`Mapped`), and a key a
-kind does not take (`indirect` on a register file, `size` on a register)
-fails to compile through that trait's bounds. The keys: `step`, `array`,
-`indirect(..)` (registers), `size` (external registers). SystemRDL's
+kind does not take (`size` on a register, `array` or `step` on an
+indirect register) fails to compile through that trait's bounds. The keys: `step`, `array`, `size` (external registers). SystemRDL's
 `addrmap` names a block itself; here it names a member's place.
 
 From a register's declaration the macro generates:
 
 - the register type: the declared struct with the node's own parts added
   (the shared object, its offset and absolute address, its array indices,
-  its mirror and its fields' states), each field member made a
-  `Field<T>` of its declared field type `T` (said in the generated
-  documentation, as `array` is). A `Field<T>` holds `T` (the hooks), its
-  LSB and width, and a reference to its register; it holds no value: the
-  register keeps the mirror whole, and `field.get()` reads the
-  register's and takes the field's bits from it
-  (`model.register_0.bit_field_2.get()`, as a register's `get()`);
+  its mirror and its fields' states), each field member of its declared
+  field type itself (`bit_field_0: rggen::Rwe`), made by the register's
+  construction, which the macro writes: for each field (each element of
+  an arrayed one) it makes the field's `FieldBase` (its LSB and width,
+  its register, its indices, every level's, given down by the parents'
+  construction) and calls `T::new(base)`. A field type keeps its `FieldBase`
+  itself; it holds no value: the register keeps the mirror whole, and
+  `field.get()`, a provided method of `FieldType` built on the base,
+  reads the register's and takes the field's bits from it
+  (`model.register_0.bit_field_2.get()`, as a register's `get()`;
+  `FieldType` is in the prelude);
 - its value struct, `<Register>Value` (renamed with `#[reg(value =
   ..)]`): a member per field, typed by its width (`bool`, `u8` .. `u128`,
   `bnum`'s `U256` ..), an array for an arrayed field; it derives
@@ -168,10 +176,11 @@ Arrays:
   as RgGen's.
 - An element's position is `offset + i * step` with `i` the index
   flattened in row-major order (the last index fastest), as rggen's; a
-  field's is `lsb + i * step`, `step` defaulting to the width. Elements of
-  an indirect register all sit at its address, and its conditions'
-  `index[0]`, `index[1]` are the indices from the outermost, as rggen's
-  `array_index`.
+  field's is `lsb + i * step`, `step` defaulting to the width. An
+  indirect register's array is not a placement: it is its own
+  (`#[reg(kind = indirect, array = [..])]`), all its elements at its one
+  address (see
+  [Register files and indirect registers](#register-files-and-indirect-registers)).
 - Reset values differing per element are an array flattened over every
   level's indices (enclosing register files', the register's, the
   field's), the last fastest, as rggen-sv-ral's
@@ -182,7 +191,7 @@ Arrays:
   type (`Register20[2][4]`) cannot be written; `array = [..]` gives that
   order instead. A function-like macro with a syntax of its own was set
   aside: it would lose completion, formatting and plain Rust expressions
-  (`init`).
+  (paths in `ref(..)`).
 
 ## Field types
 
@@ -208,7 +217,7 @@ Decided:
   pub struct Register0 {
       #[field(lsb = 0,  width = 4)] bit_field_0: Rw,
       #[field(lsb = 15, width = 2)] bit_field_6: rggen::Rowo,
-      #[field(lsb = 20, width = 1, refs(register_1.bit_field_0))] bit_field_7: rggen::Rwe,
+      #[field(lsb = 20, width = 1, ref(register_1.bit_field_0))] bit_field_7: rggen::Rwe,
   }
   ```
 
@@ -227,11 +236,19 @@ Decided:
 - A field type that refers to other fields (RgGen's RWE / RWL and their
   mode field) holds the references, bound when the model is built (see
   [References to fields](#references-to-fields)).
-- A field type's value is made by `init = <expr>` in the field's
-  attribute, or by `Default`; its references are `refs(<path>, ..)`, given
-  to its `bind` hook in order. Both are generic, so a crate of field types
-  (rggen's) adds nothing to Verald's macros, which cannot be extended from
-  another crate: `init` is pasted as ordinary Rust in the user's crate.
+- A field type is made by `FieldType::new(base)`, the base the
+  framework's (its position, its register). It takes no settings of its
+  own: behaviour is in the type, each type implementing its own, with
+  no type parameters. rggen's custom, a combination of read and write
+  actions and write-once, is the one exception; how it takes them (type
+  parameters, `rggen::Custom<ReadClear, Write1Set, false>`, or
+  otherwise) is open, but not as arguments of `new`, which stays the
+  same for every type. Its
+  references are `ref(..)` keys, one per reference, given to its
+  `set_refs` in order, each a path and its related values, if any (see
+  [References to fields](#references-to-fields)). The key is generic,
+  so a crate of field types (rggen's) adds nothing to Verald's macros,
+  which cannot be extended from another crate.
 - RgGen's types map as rggen-sv-ral maps them: most are UVM's access
   types (W1CRS, WSRC, ..), and rwc, rwhw, rws, counter, rof, rohw,
   rotrg, rwtrg and wotrg are RW, RO or WO, so rggen's generator writes
@@ -241,9 +258,13 @@ Decided:
   written by `update` and `write`, the prediction from an observed
   write), its default an ordinary register (`DefaultReg`, after rggen's `default` register type), chosen in the register's
   attribute (`#[reg(width = 32, kind = rggen::Maskable)]`). RgGen's
-  maskable register is a user-defined register type. Indirect registers
-  are Verald's own (see below), since UVM has them too and they replace
-  UVM's way.
+  maskable register is a user-defined register type. A register's
+  references are `ref(..)` keys in its `#[reg(..)]`, given to its
+  type's `set_refs` as a field's are. Indirect registers are Verald's
+  own (`kind = indirect`), built on them (see below), since UVM has them
+  too and they replace UVM's way. A register has one kind: maskable and
+  indirect are each a register's base, not combined (nor are they in
+  RgGen).
 
 ## Hooks
 
@@ -263,8 +284,14 @@ pub struct FieldContext<'a, S> {
     // ones(): all ones over the field's width
 }
 
-pub trait FieldType {
+pub trait FieldType: Sized {
     type State: Default;
+    /// called by the register's construction, which the macro writes; the type keeps `base`
+    fn new(base: FieldBase) -> Self;
+    /// its LSB and width, its register, its indices (every level's, apart: `index()`,
+    /// `None` for a field not arrayed, `register_indices()`, `regfile_indices()`)
+    fn base(&self) -> &FieldBase;
+    // provided, built on base(): get(), as_ref() (its FieldRef), ..
     fn readable(&self, ctx: &FieldContext<Self::State>) -> bool { ctx.rights.readable() }
     fn writable(&self, ctx: &FieldContext<Self::State>) -> bool { ctx.rights.writable() }
     fn predict_write<V: RalValue>(&self, ctx: &mut FieldContext<Self::State>, cur: V, written: V) -> V { written }
@@ -275,15 +302,30 @@ pub trait FieldType {
     }
     /// the value of no effect (`get` puts it in a value, `update` compares with it); None: there is none
     fn no_effect<V: RalValue>(&self, ctx: &FieldContext<Self::State>, cur: V) -> Option<V> { Some(cur) }
-    fn bind(&mut self, refs: &[FieldRef]) { assert!(refs.is_empty()) }
+    /// overridden by a type taking references: keeps what it needs of `refs` in its own
+    /// `RefSlot`s, picking an element of a referred array from its own indices (`base()`);
+    /// references it cannot take are a `RefError`
+    fn set_refs(&self, refs: &[Ref]) -> Result<(), RefError> { RefError::expect_count(refs, 0) }
 }
 
-pub trait RegType {
+/// where a field or register type keeps a reference, set by its `set_refs` (a `OnceCell`);
+/// `get` panics if it is read before it is set, a fault of the type, not of the test
+pub struct RefSlot(OnceCell<FieldRef>);
+
+/// a reference given by `ref(..)`: the field, and the values after it (related values,
+/// their meaning the field's or register's type's)
+pub struct Ref { pub field: FieldRef, pub values: &'static [u128] }
+
+pub trait RegType: Sized {
+    /// called by the register's construction; the type keeps `base` (its register, its indices)
+    fn new(base: RegBase) -> Self;
+    fn base(&self) -> &RegBase;
     /// the data written; `enable` the bits of the fields to write (all for `write`, those needing it for `update`)
     fn write_data(&self, ctx: &RegContext, data: &[u64], enable: &[u64], out: &mut [u64]) { out.copy_from_slice(data) }
     /// the bits an observed write writes (by default those its byte enables cover)
     fn written_bits(&self, ctx: &RegContext, data: &[u64], byte_enable: &[u64], out: &mut [u64]) { ctx.bits_of(byte_enable, out) }
     // the maskable register needs only the register's width: its lower half is data, its upper half the mask
+    fn set_refs(&self, refs: &[Ref]) -> Result<(), RefError> { RefError::expect_count(refs, 0) }
 }
 ```
 
@@ -291,17 +333,40 @@ pub trait RegType {
   prediction takes the hook's result only for the bits its byte enables
   cover, as tue's `get_active_bits`), readability and writability (a
   field that cannot be written is not given a write to predict), error
-  responses (no hook is called) and borrowing (hooks are called on copies,
-  with the register's shared state not borrowed, so a `FieldRef` to a
-  field of the same register reads it without a panic).
+  responses (no hook is called) and borrowing (hooks are given copies of
+  the mirror and of the fields' states, with the register's shared state
+  not borrowed while they run, so a `FieldRef` to a field of the same
+  register reads it without a panic).
 - A field type referring to another field reads that field's mirror as it
   was before the access (RWE / RWL decide by the mode before the write).
+- Example of a type taking a reference:
+
+  ```rust
+  impl FieldType for Rwe {
+      type State = ();
+      fn new(base: FieldBase) -> Self { Rwe { base, mode: RefSlot::new() } }
+      fn base(&self) -> &FieldBase { &self.base }
+      fn set_refs(&self, refs: &[Ref]) -> Result<(), RefError> {
+          RefError::expect_count(refs, 1)?;
+          let r = &refs[0].field;
+          // rggen's rule: the element of its own index where both are arrayed, else the one field
+          let mode = match self.base.index() {
+              Some(i) if r.is_array() => r.at(&[i])?,
+              _ => r.clone(),
+          };
+          self.mode.set(mode);
+          Ok(())
+      }
+      fn writable(&self, ctx: &FieldContext<()>) -> bool { self.mode.get().get() == 1 }
+  }
+  ```
 - Examples: Verald's `W1c` is `predict_write` giving `cur & !written` and
   `no_effect` giving 0; `Rc` is `writable` false and `predict_read`
   giving 0; `Wc` has `no_effect` None. rggen's ROWO keeps its read side in
   its state (`predict_read` stores the read value and keeps the mirror,
-  `expected_read` gives the stored one); custom is a struct of `sw_read`,
-  `sw_write`, `write_once` with a written flag as its state; the maskable
+  `expected_read` gives the stored one); custom combines its read and write
+  actions and write-once (how it takes them is open), with a written
+  flag as its state; the maskable
   register's `write_data` puts `enable` in the register's upper half
   (its fields sit in the lower half) and `written_bits` takes it from
   there, knowing only the register's width.
@@ -317,27 +382,69 @@ Decided: as rggen-sv-ral has them, not as UVM's `uvm_reg_indirect_data`.
   arrayed as a block is, placed at an offset in its parent. Array indices
   are inherited down the hierarchy (a register in an arrayed register file
   knows the indices of every level).
-- **Indirect register**: several registers share one address. Each holds
-  a set of conditions, an index field and the value it must hold
-  (rggen's `setup_index_field`); a value may be one of the register's own
-  array indices. A front-door access sets the index fields to the
-  register's values and calls `update` once on each distinct register
-  holding them (so an index already matching the mirror is not written),
-  then accesses the shared address; an error from an index's `update`
-  ends the access with that error. Prediction picks, among the registers
-  at an address, the one whose conditions hold on the index fields'
-  mirrored values.
+- **Indirect register**: several registers share one address, told
+  apart by index fields. It is declared as a register with `kind =
+  indirect` and its own `array = [..]` (no `array` or `step` in its
+  `#[addrmap(..)]`: the block's macro does not see that it is indirect,
+  so it fails to compile through `Mapped`'s bounds), and the macro makes two
+  types from it: the register itself, a container at the address
+  holding the references and the elements, and its element,
+  `<Register>Element` (as `<Register>Value`), an ordinary register of
+  the declared fields, not written by users. The container implements
+  `Index` (its first level giving a row of the elements, Rust's arrays
+  the rest) and `IntoIterator` for a reference to it, so
+  `model.register_12[1][2].bit_field_0` and paths in `ref(..)`
+  (`register_12[1][2]`, `register_12[..]`) read as an array's do; a
+  constant index out of range there is a panic at the build, not a
+  compile error.
+- An indirect register without an `array` (told apart by enables alone,
+  as RgGen allows) has no element type: the register holds its fields
+  itself, as an ordinary register does, with its references
+  (`model.register_13.bit_field_0`). A reference alone, an array index,
+  is then a `RefError`, there being no array.
+- Its references are its index fields, each with the value it must hold
+  (rggen's `setup_index_field`): one alone is an array index, set to the
+  element's index (the n-th such reference the n-th index of the
+  container's array, from the outermost, as rggen's `array_index`); one
+  with a value (`ref(<path>, <value>)`) is an enable, set to that value.
+  An index field is in no array at any level (the field, its register,
+  its register files), as rggen requires, even reached by constant
+  indices: which to set must be decided by the declaration alone. One
+  that is in an array is a `RefError` from the container's `set_refs`
+  (a `FieldRef` knows its position).
+  A front-door access sets the index fields to the element's values and
+  calls `update` once on each distinct register holding them (so an
+  index already matching the mirror is not written), then accesses the
+  shared address; an error from an index's `update` ends the access
+  with that error.
+- Indirect registers of different functions (different names, told
+  apart by their enables) are different containers sharing an address.
+  Prediction picks, among the containers at an address, the one whose
+  enables hold on the index fields' mirrored values, then, in it, the
+  element its array indices select. An access matching none (no
+  container's enables hold, or the indices are out of its array)
+  predicts nothing; the model reports nothing of it either, only
+  returning `Predicted::Unmatched` from its prediction (see
+  [Prediction](#prediction)), since answering it with an error is the
+  bus's and reporting it the subscriber's.
 - UVM's map keeps one register per address, so rggen-sv-ral rebuilds much
   of it for indirect registers: they are added unmapped, kept in a table
   of their own at the root map, looked up there by `get_reg_by_offset`,
   and the table is rebuilt whenever the base address or a submap's offset
-  changes. Here the address table holds several indirect registers at an
-  address from the start, and addresses do not change after the build.
+  changes. Here the address table holds several indirect registers (their
+  containers) at an address from the start, and addresses do not change
+  after the build.
 - The build checks the addresses: indirect registers may share an
   address with each other, and a read-only register one with a
   write-only register; any other overlap (registers, an indirect
   register and an ordinary one, an external register's region) is an
   error, not a warning as rggen-sv-ral's.
+- Indirect registers sharing an address whose conditions overlap are an
+  error of the build likewise, as an overlap of addresses: two overlap
+  unless an index field both refer to tells them apart (fixed values
+  that differ, a fixed value outside the other's array index range, or
+  array index ranges apart). The values are constants and the ranges
+  the arrays' sizes, so this is known at the build.
 - Accesses to indirect registers are not made atomic: a task may change
   the index between another's index update and its access. Guarding it
   in the model would not guard against accesses from outside the model,
@@ -353,57 +460,146 @@ Decided: as rggen-sv-ral has them, not as UVM's `uvm_reg_indirect_data`.
 
 ## References to fields
 
-Decided: a field may refer to any field of its block (an indirect
-register's index fields; a field type's other fields, as RgGen's RWE /
-RWL refer to their mode field). As rggen-sv-ral's names, a reference is a
-path from the top of the block, but written as a Rust path, which the
-macros turn into code binding it when the model is built:
+Decided: a field or a register may refer to any field of its block (a
+field type's other fields, as RgGen's RWE / RWL refer to their mode
+field; a register type's fields, an indirect register's index fields).
+A reference is a path from the top of the block, written as a Rust path
+with constant indices, followed by values related to it, if any
+(`ref(<path>, <value>, ..)`), which the macros turn into code binding
+it when the model is built. A path takes all the elements of an array
+by `[..]` at that level. How a reference and its values are used, which
+element of an array included, is the referring field's or register's
+implementation's: it knows its own indices.
 
 ```rust
-#[regfile(block = Block1)]                   // the block it belongs to
-pub struct RegisterFile0 {
-    #[addrmap(0x10, array = [4], indirect(
-        register_file_2[1].register_0.bit_field_0 = index[0],   // a path from Block1's top
-        register_3.bit_field_1 = 2,
-    ))]
-    pub register_5: Register5,
+#[reg(width = 32, block = Block1)]           // the block its paths start from
+pub struct Register2 {
+    // all of register_1's elements: rggen's Rwe picks register_1[i] for its element i
+    #[field(lsb = 0, width = 1, array = [2], ref(register_1[..].bit_field_0))]
+    pub bit_field_0: rggen::Rwe,
+    // a path to one element
+    #[field(lsb = 4, width = 1, ref(register_3.bit_field_1[2]))]
+    pub bit_field_1: rggen::Rwl,
 }
 
-// generated: given the top block, binds the indirect registers inside
-impl RegisterFile0 {
-    fn bind_indirect(&self, top: &Block1) {
-        for i in 0..4 {
-            self.register_5[i].add_index(top.register_file_2[1].register_0.bit_field_0.as_ref(), i as u128);
-            self.register_5[i].add_index(top.register_3.bit_field_1.as_ref(), 2);
-        }
+// an indirect register: its references are its index fields
+#[reg(width = 32, block = Block1, kind = indirect, array = [4],
+      ref(register_4.bit_field_0),                      // alone: an array index
+      ref(register_4.bit_field_1, 2))]                  // with a value: an enable
+pub struct Register5 { /* .. */ }
+
+#[regfile(block = Block1)]
+pub struct RegisterFile0 {
+    #[addrmap(0x10)] pub register_5: Register5,
+}
+
+// generated from Register5 (the container): given the top block, binds its references
+impl Register5 {
+    fn bind_refs(&self, top: &Block1) -> Result<(), BuildError> {
+        self.set_refs(&[
+            Ref { field: top.register_4.bit_field_0.as_ref(), values: &[] },
+            Ref { field: top.register_4.bit_field_1.as_ref(), values: &[2] },
+        ])?;   // an error given the register's name and the paths written
+        // then each element's fields with references: self[i].bit_field_0.set_refs(&[..])
+        Ok(())
     }
 }
 
-// the end of Block1's build: its own, then its register files'
-self.register_file_0.bind_indirect(self);
+// the end of Block1's build, all its members made: each register's, down the hierarchy
+self.register_file_0.bind_refs(self)?;   // calls register_5.bind_refs(top)
 ```
 
-- The generated code is ordinary field access in the top block's
-  context, so a path to no register or field does not compile; rggen-sv-ral
-  finds it only at run time, when the name is looked up.
-- A reference is a `FieldRef`, a `Field<T>` with its type erased: it
-  reads the field's mirror (`get()`), and, inside the framework,
-  sets an index field and updates its register for an indirect access.
+- `ref(..)`, once per reference, in a field's `#[field(..)]` or a
+  register's `#[reg(..)]`: the references, given to the field's or the
+  register's `set_refs` in the order written. A register and every level
+  above it are each their own declaration (rggen generates them per
+  place), so a register's references are written in its declaration, as
+  its fields' are. Its first argument is the path, the rest values
+  related to it (constant integers up to 128 bits, `Ref::values`, `u128`:
+  wider values cannot be written), their meaning the
+  type's (`ref` is a keyword, which attributes take, as
+  `#[serde(crate = ..)]` does). Every element of an arrayed field or
+  register is given the same references, with its own indices (every
+  level's: enclosing register files', the register's, the field's); no
+  list per element is written.
+- The way of writing references is the macros', the same for every
+  field and register; how they are used is each one's own, which element
+  of a referred array included. The macros do not check it (the number
+  of references, of their values, their arrays' shapes).
+- A register's references go to its register type's `set_refs`; an
+  indirect register's to its container, which uses them as its index
+  fields: one alone an array index, one with a value an enable (see
+  [Register files and indirect registers](#register-files-and-indirect-registers)).
+- Paths take constant indices and `[..]` only; there are no index
+  variables. An index out of range is an error from the macro, or from
+  the build. `[..]` takes all the elements at its level
+  (`register_1[..].bit_field_0`, `register_file_2[1][..].register_0`,
+  `bit_field_0[..]`), and the reference is then an array of fields, of
+  the `[..]`s' dimensions. Every level of an array is written, with an
+  index or `[..]`: a missing one, or one where there is no array, does
+  not compile. Index fields of indirect registers are in no array (see
+  [Register files and indirect registers](#register-files-and-indirect-registers)).
+- A path is a Rust expression (`[..]` is indexing by `RangeFull`), parsed
+  by the macro, which writes a loop over each `[..]`'s elements and
+  ordinary field access elsewhere, in the top block's context; a path to
+  no register or field does not compile. rggen-sv-ral finds it only at
+  run time, when the name is looked up.
+- A reference is a `FieldRef`, a field with its type erased, or an
+  array of them (its dimensions, the `[..]`s', and `at(&[i, ..])` for an
+  element): it reads the field's mirror (`get()`),
+  and, inside the framework, sets an index field and updates its
+  register for an indirect access.
   It is made from the member itself (`as_ref()`), which knows its
   position, so no constants or enums of fields' positions are needed.
-  Users meet it only when writing a field type that takes references
-  (`FieldType::bind`).
-- A register file's macro sees only its own struct, so it is told the
-  block it belongs to (`block = ..`); rggen generates register files per
-  block, so it is known. Sharing a hand-written register file between
+  It is a handle to the field's shared object, owning, not a borrow of
+  the model.
+  Users meet it, in a `Ref` with its values, only when writing a field or
+  register type that takes references (`FieldType::set_refs`,
+  `RegType::set_refs`).
+- A register's or a register file's macro sees only its own struct, so
+  one with references (its own or its fields') is told the block it
+  belongs to (`block = ..`); rggen generates registers and register
+  files per block, so it is known. Sharing a hand-written one between
   blocks (`block` as a type parameter) is not in the first version.
-- An array index in a path or a value may be the register's own
-  (`index`) or an enclosing register file's, which the generated binding
-  is given (rggen-sv-ral fills these in from the names,
-  `set_array_index`). A constant index out of range is an error from the
-  macro, or from the build.
+  `block = ..` only names the type the generated `bind_refs` takes (the
+  register holds no block): paths are resolved statically, as field
+  access, so the type must be concrete. A block with type parameters
+  (external registers) is written with `_` for each (`block =
+  Block0<_, _>`); the macro makes each a type parameter of `bind_refs`
+  bounded by `Mapped`, as the block's macro bounds them
+  (`fn bind_refs<P0: Mapped, P1: Mapped>(&self, top: &Block0<P0, P1>)`).
+  This works since paths go only through the block's own members, not
+  into an integrated model; the block passes itself and the parameters
+  are inferred. A wrong number of `_` does not compile.
+- RgGen's own rule for references in arrays (an element refers to the
+  element of the same index where both are arrayed, every element to the
+  one field where only the referring side is) is its types' (rggen's
+  crate), from their own indices and the referred array; Verald has no
+  rule of its own for it.
 - A model integrated as an external register cannot refer to its
   parent's fields (nor can it in rggen: it is another block).
+- References are bound in two steps of the build: every member is made
+  first, then the block the paths start from binds them all at the end
+  of its build, so a reference may point anywhere in the block whatever
+  the order of declarations (a later register, a sibling register file,
+  its own register). A register file binds nothing in its own build. A
+  block placed in a block binds its own references in its own build,
+  before its parent binds the parent's; it cannot refer to its parent,
+  as an external register cannot.
+- References a type cannot take (their number, their values' number, a
+  referred array's shape not matching the type's rule) are an error from
+  its `set_refs`, a `RefError` saying what is wrong (helpers for each,
+  and `FieldRef::at` out of range gives one, so `?` writes them). The
+  generated code adds where: the referring field or register and the
+  path as written. The model's construction returns it and the test's
+  build fails. A path to no field does not get here: it does not
+  compile.
+- Binding takes `&self` only, the top block and the node bound both
+  shared borrows, so it needs no `&mut` into the tree being read: a
+  field or register type stores what it keeps in its own `RefSlot`s,
+  set once. Reading one is a check that it is set (`get`, an `expect`
+  inside); one read unset panics, since the build binds every reference
+  and only a fault of the type or of the framework leaves one unset.
 
 ## External registers
 
@@ -428,9 +624,9 @@ let model = Block0::new(0x1000, Prediction::Explicit, ReadCheck::On);           
   it, so no trait of its own is needed. The parent builds it at the
   region's offset with the shared part.
 - Building checks that the integrated model fits the region.
-- `NullBlock` (rggen's `INTEGRATE_* = 0`) holds nothing and adds no
-  entries to the address table: an access observed in its region matches
-  no register, which is not an error.
+- `NullBlock` (rggen's `INTEGRATE_* = 0`) holds nothing: its region is
+  one entry of the address table that predicts nothing, so an access
+  observed in it is `Predicted::Matched`, not reported as unmatched.
 
 ## Settings and the shared part
 
@@ -588,7 +784,34 @@ Decided:
   - The VIP writes only `convert`.
   The monitor stays the VIP's; nothing samples signals for the model. The
   subscriber predicts synchronously in the monitor's `write`, and reports
-  through its path (an access matching no register, an error response).
+  through its path an error response, and an access matching no
+  register if its configuration says so. Reporting is the subscriber's:
+  the model only says what an access matched.
+- The subscriber's settings come through its configuration, as every
+  setting does ([Configuration and
+  callbacks](design.md#configuration-and-callbacks)): Verald gives a
+  struct of them, which the VIP's configuration holds, and the frame
+  reads it through a trait:
+
+  ```rust
+  // Verald
+  #[derive(Clone)]
+  pub struct RalSubscriberConfig {
+      pub report_unmatched: bool,   // an access matching no register; true by default
+  }
+  pub trait HasRalSubscriberConfig { fn ral(&self) -> &RalSubscriberConfig; }
+
+  // the VIP
+  pub struct AxiConfig { pub ral: RalSubscriberConfig, .. }
+  impl HasRalSubscriberConfig for AxiConfig { fn ral(&self) -> &RalSubscriberConfig { &self.ral } }
+
+  // a spec's pre_build
+  config.env.axi.ral.report_unmatched = false;
+  ```
+
+  The frame reads `self.context.config().ral()`; settings added later
+  go in the struct, changing no VIP. They are plain fields, not `Knob`s:
+  nothing needs them changed during the run.
 - The subscriber's reset hook resets the model's mirrors (`model.reset()`),
   as rggen-sample-testbench's `env_ral_monitor` does from its
   `run_phase`; a passive component gets resets through [Resets of
@@ -614,7 +837,11 @@ Decided:
   generated (by rggen), where checking says little.
 - `model.predict(&access)` does the same for a user's own monitor or
   scoreboard, with a `RalAccess` made by the same helpers, so an
-  item's fields are passed as they are.
+  item's fields are passed as they are. It returns what the access
+  matched, `Predicted::Matched | Unmatched` (no register at the address,
+  or, at an indirect registers' address, none whose enables hold or an
+  index out of its array), and reports nothing of it: whether that is
+  worth a report is the caller's (the subscriber's configuration above).
 - The way of predicting is chosen when the model is made, since whether a
   monitor is there is known statically:
   - `Prediction::Auto`: a read or write predicts from its own result when
@@ -798,6 +1025,12 @@ To be decided:
 - The hooks' details, as RgGen's types are written with them (see
   [Hooks](#hooks)).
 - The hooks' method names, with their details when implementing.
+- How rggen's custom takes its read and write actions and write-once
+  (type parameters or otherwise; not `new`'s arguments), when rggen's
+  crate is written.
+- `RefError`'s details, and whether the build reports the first one or
+  all of them (all helps a generated model, whose errors come
+  together; weighed against the code it takes), when implementing.
 
 ## Decisions and rejected alternatives
 
@@ -857,7 +1090,67 @@ To be decided:
   model's definition.
 - **A type per access type rather than one field type with an access
   name**: Verald's types are written as users' are.
-- **`init` and `refs` rather than keys of each field type's own**: a
-  procedural macro cannot be extended from another crate.
+- **A field member of its field type itself, the type keeping its
+  `FieldBase`, rather than a wrapper `Field<T>` around it**: a type's
+  methods (`set_refs`) are overridden on the field itself, with a plain
+  `&self`; a wrapper could only forward to them. Types are still shared
+  per access type, not generated per field (`Reg0Field0`). The base is
+  one argument of `new`, not its parts, so adding to it changes no type.
+- **`ref` rather than keys of each field type's own**: a procedural
+  macro cannot be extended from another crate.
+- **Behaviour in types, each implementing its own, rather than a
+  setting per field (`init = <expr>`, a `Config` given to `new`)**:
+  hooks stay statically resolved with no branch on a setting, and `new`
+  takes the base alone for every type, as a register type's does;
+  rggen's custom, the one type combining behaviours, does not change
+  `new` either.
+- **References as paths only, each type picking the element from its own
+  indices, rather than lists written per element, a rule of Verald's
+  (rggen's: same index where both are arrayed) or index variables**
+  (`index[0]`, a field's own index): fields and registers know their
+  indices, any mapping can be implemented, the paths are plain Rust with
+  constants, and RgGen's rule stays its types'.
+- **Binding with `&self` (`set_refs`) into the types' own `RefSlot`s
+  (`OnceCell`) rather than `bind(&mut self)` with the references gathered first
+  (`collect` / `apply`), nodes as `Rc` handles with `RefCell`, or a
+  `LazyCell` resolving at first use**: the block's code stays one call,
+  nothing is added to accesses but a check that a slot is set, and
+  errors are found at the build. A node cannot reach its parent from
+  `&mut self` (`self.top()`) without breaking the borrow rules.
+- **Indirect as a kind of register (`kind = indirect`) rather than a
+  flag beside its type**: maskable and indirect are each a register's
+  base, so a register's references go to the one that uses them.
+- **An indirect register as a container holding its elements, its array
+  in `#[reg(..)]`, rather than an array of registers placed by
+  `#[addrmap(.., array)]` at one address**: the array is not a placement;
+  the index fields are bound once, in the container; the address table
+  holds one container per function at an address, and picking the
+  element is the container's. Different functions stay different
+  containers sharing the address, not one container: they are different
+  registers. Neither are all arrays moved into `#[reg(..)]`, nor is an
+  array of its own (an element type and a container) open to every kind:
+  an ordinary register's array is a placement (`offset + i * step`), an
+  indirect register's is not, so they stay written apart.
+- **Whether an unmatched access is reported, in the subscriber's
+  configuration, rather than a setting of the model or a method of the
+  subscriber**: reporting is the subscriber's (the model only returns
+  `Predicted::Unmatched`, answering with an error is the bus's), and
+  settings travel in configurations.
+- **An array in a path marked with `[..]` rather than found by a trait
+  or left unmarked**: the macro sees which levels are arrays without
+  their types, the path is still a Rust expression and checked by the
+  compiler, a reader sees the array, and a range (`[1..3]`) can be added
+  in the same syntax.
+- **Registers' references as a mechanism of every register, with indirect
+  registers built on it, rather than an `indirect(..)` list of index
+  fields**: a user-defined register type may refer to fields too, and
+  how a reference is used is its register's implementation's; an
+  indirect register reads a reference alone as an array index, one with
+  a value as an enable, rather than `= index[0]`. A reference's
+  arguments after its path are related values whose meaning is the
+  type's, rather than a syntax of each use (`== value`). They are
+  written in the register's `#[reg(..)]`, not where it is placed
+  (`#[addrmap(..)]`): a register and each level above it are their own
+  declarations.
 - **Arrays by `array = [..]` rather than a Rust array type or a macro
   syntax of its own**: dimensions in C's and SV's order, in plain Rust.
