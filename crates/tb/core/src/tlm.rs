@@ -12,14 +12,16 @@ use std::task::{Poll, Waker};
 
 use verald_tb_runtime::Fifo;
 
-use crate::component::{Component, Instance};
+use crate::component::{Component, Instance, RunContext};
 
 /// A passive component's receiver for one item type. Ports of the same item
 /// type are told apart by the id given at `connect`: an enum of the user's,
-/// or `()` when there is one.
+/// or `()` when there is one. `write` runs in the run phase, inside the
+/// publisher's `run`, so it is given what `run` is: the receiver's path,
+/// logging, the current time.
 pub trait Subscriber<T> {
     type Id;
-    fn write(&mut self, id: Self::Id, item: &T);
+    fn write(&mut self, id: Self::Id, item: &T, run_context: &mut RunContext);
 }
 
 type Write<T> = Rc<dyn Fn(&T)>;
@@ -82,9 +84,13 @@ impl<T: 'static> AnalysisPort<T> {
             receiver.path()
         );
         let weak: Weak<RefCell<C>> = Rc::downgrade(receiver.rc());
+        let path = receiver.path().clone();
         self.subscribe(move |item| {
             if let Some(receiver) = weak.upgrade() {
-                receiver.borrow_mut().write(id.clone(), item);
+                let mut run_context = RunContext::new(path.clone());
+                receiver
+                    .borrow_mut()
+                    .write(id.clone(), item, &mut run_context);
             }
         });
     }

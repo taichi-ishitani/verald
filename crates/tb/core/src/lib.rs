@@ -64,6 +64,7 @@ pub mod __private {
     pub use crate::agent::AgentContext;
     pub use crate::component::TaskFuture;
     pub use crate::context::{ContextParts, DeclaredKind};
+    pub use crate::report::message as report;
     pub use crate::sequence::SequenceFields;
     pub use crate::sequencer::{SequencerCore, attach_sequencer};
     pub use crate::test::{Registrable, SpecTarget, TestEntry, start_test};

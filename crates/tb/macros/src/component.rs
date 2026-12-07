@@ -251,14 +251,19 @@ fn take_context(item: &mut ItemStruct) -> syn::Result<Option<(Ident, Type)>> {
 
 /// `HasContext` for the `#[context]` field, an `InstanceContext<C, S>` (or an
 /// alias of one).
-fn has_context(name: &Ident, context: &Option<(Ident, Type)>) -> syn::Result<TokenStream2> {
+fn has_context(
+    name: &Ident,
+    generics: &syn::Generics,
+    context: &Option<(Ident, Type)>,
+) -> syn::Result<TokenStream2> {
     let Some((field, ty)) = context else {
         return Ok(quote!());
     };
     let core = core();
     let parts = quote!(<#ty as #core::__private::ContextParts>);
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     Ok(quote! {
-        impl #core::HasContext for #name {
+        impl #impl_generics #core::HasContext for #name #ty_generics #where_clause {
             type Config = #parts::Config;
             type Status = #parts::Status;
             fn context(&self) -> &#core::InstanceContext<Self::Config, Self::Status> {
@@ -288,12 +293,25 @@ fn on_struct(args: Args, mut item: ItemStruct) -> syn::Result<TokenStream2> {
     }
     let core = core();
     let name = item.ident.clone();
+    let generics = item.generics.clone();
+    if !generics.params.is_empty()
+        && (args.agent.is_some()
+            || args.test.is_some()
+            || args.sequencer.is_some()
+            || kind == "test")
+    {
+        return Err(syn::Error::new(
+            generics.span(),
+            format!("a {kind} generated or registered by `#[component]` has no type parameters"),
+        ));
+    }
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let context = take_context(&mut item)?;
-    let has_context = has_context(&name, &context)?;
-    let ports = port_impls(&name, &mut item)?;
+    let has_context = has_context(&name, &generics, &context)?;
+    let ports = port_impls(&name, &generics, &mut item)?;
     let base = args.base;
     let declared = quote! {
-        impl #core::__private::DeclaredKind for #name {
+        impl #impl_generics #core::__private::DeclaredKind for #name #ty_generics #where_clause {
             const KIND: #core::Kind = #core::Kind::#variant;
             const BASE: bool = #base;
         }
@@ -378,15 +396,20 @@ fn take_marked(item: &mut ItemStruct, attr: &str) -> syn::Result<Option<(Ident, 
 
 /// `MonitorPort`, `RequestPort` and `DriverPort` from the fields marked
 /// `#[analysis_port]`, `#[request_port]` and `#[seq_item_port]`.
-fn port_impls(name: &Ident, item: &mut ItemStruct) -> syn::Result<TokenStream2> {
+fn port_impls(
+    name: &Ident,
+    generics: &syn::Generics,
+    item: &mut ItemStruct,
+) -> syn::Result<TokenStream2> {
     let core = core();
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let mut out = TokenStream2::new();
     if let Some((field, ty)) = take_marked(item, "analysis_port")? {
         let t = type_args(&ty).into_iter().next().ok_or_else(|| {
             syn::Error::new(ty.span(), "an `#[analysis_port]` is an `AnalysisPort<T>`")
         })?;
         out.extend(quote! {
-            impl #core::MonitorPort for #name {
+            impl #impl_generics #core::MonitorPort for #name #ty_generics #where_clause {
                 type Item = #t;
                 fn analysis_port(&self) -> #core::AnalysisPort<#t> {
                     self.#field.clone()
@@ -399,7 +422,7 @@ fn port_impls(name: &Ident, item: &mut ItemStruct) -> syn::Result<TokenStream2> 
             syn::Error::new(ty.span(), "a `#[request_port]` is an `AnalysisPort<T>`")
         })?;
         out.extend(quote! {
-            impl #core::RequestPort for #name {
+            impl #impl_generics #core::RequestPort for #name #ty_generics #where_clause {
                 type Request = #t;
                 fn request_port(&self) -> #core::AnalysisPort<#t> {
                     self.#field.clone()
@@ -417,7 +440,7 @@ fn port_impls(name: &Ident, item: &mut ItemStruct) -> syn::Result<TokenStream2> 
         })?;
         let rsp = args.next().unwrap_or_else(|| req.clone());
         out.extend(quote! {
-            impl #core::DriverPort for #name {
+            impl #impl_generics #core::DriverPort for #name #ty_generics #where_clause {
                 type Item = #req;
                 type Response = #rsp;
                 fn seq_item_port(&mut self) -> &mut #core::SeqItemPort<#req, #rsp> {
@@ -940,35 +963,46 @@ fn on_impl(args: Args, mut item: ItemImpl) -> syn::Result<TokenStream2> {
         None
     };
     let passive = args.passive;
+    let message = format!("the kind on the impl (`{kind}`) differs from the one on the struct");
+    let declared = quote!(<#self_ty as #core::__private::DeclaredKind>);
+    let kind_check = quote! {
+        ::core::assert!(#declared::KIND as u8 == #core::Kind::#variant as u8, #message)
+    };
+    let base = args.base;
+    let base_message = "`base` is on one of the struct and the impl only: mark both";
+    let base_check = quote!(::core::assert!(#declared::BASE == #base, #base_message));
+    let generic = !item.generics.params.is_empty();
+    // A generic component's kinds are checked where its `KIND` is evaluated,
+    // since a free constant cannot name its parameters.
+    let kind_value = if generic {
+        quote!({ #kind_check; #base_check; #core::Kind::#variant })
+    } else {
+        quote!(#core::Kind::#variant)
+    };
     item.items.push(syn::parse_quote! {
-        const KIND: #core::Kind = #core::Kind::#variant;
+        const KIND: #core::Kind = #kind_value;
     });
     item.items.push(syn::parse_quote! {
         const PASSIVE: bool = #passive;
     });
-    let message = format!("the kind on the impl (`{kind}`) differs from the one on the struct");
-    let check = format_ident!("__VERALD_KIND_CHECK");
-    let base = args.base;
-    let base_message = "`base` is on one of the struct and the impl only: mark both";
-    let base_check = format_ident!("__VERALD_BASE_CHECK");
+    let checks = (!generic).then(|| {
+        let check = format_ident!("__VERALD_KIND_CHECK");
+        let base_check_name = format_ident!("__VERALD_BASE_CHECK");
+        quote! {
+            const _: () = {
+                #[allow(non_upper_case_globals, dead_code)]
+                const #check: () = #kind_check;
+                #[allow(non_upper_case_globals, dead_code)]
+                const #base_check_name: () = #base_check;
+            };
+        }
+    });
     Ok(quote! {
         #item
 
         #test_impl
 
-        const _: () = {
-            #[allow(non_upper_case_globals, dead_code)]
-            const #check: () = ::core::assert!(
-                <#self_ty as #core::__private::DeclaredKind>::KIND as u8
-                    == #core::Kind::#variant as u8,
-                #message
-            );
-            #[allow(non_upper_case_globals, dead_code)]
-            const #base_check: () = ::core::assert!(
-                <#self_ty as #core::__private::DeclaredKind>::BASE == #base,
-                #base_message
-            );
-        };
+        #checks
     })
 }
 

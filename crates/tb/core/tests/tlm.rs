@@ -89,14 +89,14 @@ impl Component for Board {
 
 impl Subscriber<TxHandle> for Board {
     type Id = Side;
-    fn write(&mut self, id: Side, item: &TxHandle) {
+    fn write(&mut self, id: Side, item: &TxHandle, _run_context: &mut RunContext) {
         self.got.push(format!("{id:?}{}", item.borrow().addr));
     }
 }
 
 impl Subscriber<u32> for Board {
     type Id = Side;
-    fn write(&mut self, id: Side, addr: &u32) {
+    fn write(&mut self, id: Side, addr: &u32, _run_context: &mut RunContext) {
         self.got.push(format!("{id:?}{addr}"));
     }
 }
@@ -207,7 +207,7 @@ impl Component for WrongTest {
 
 impl Subscriber<u32> for Monitor {
     type Id = ();
-    fn write(&mut self, (): (), _addr: &u32) {}
+    fn write(&mut self, (): (), _addr: &u32, _run_context: &mut RunContext) {}
 }
 
 impl Test for WrongTest {

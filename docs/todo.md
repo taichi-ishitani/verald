@@ -31,9 +31,11 @@ From [design.md](design.md#todo) and [Taken from UVM](design.md#taken-from-uvm).
   per-field policies, a fixed printout, recording.
 - `` `uvm_do ``-like macros (`start_item!`, `finish_item!`, `send_item!`).
 - The register model (RAL), a crate of the testbench's own
-  (`verald-tb-ral`): being
-  designed ([ral-design.md](ral-design.md#open-items) lists what is still
-  open), not implemented. Later than its first version: the back door and
+  (`verald-tb-ral`): being implemented, the runtime's types, the macros,
+  references, indirect registers, external registers, the subscriber and
+  the built-in sequences done, with a sample in `examples/regblock`
+  ([ral-design.md](ral-design.md#open-items) lists what is still open).
+  Later than its first version: the back door and
   the access sequence, memories, randomizing values, coverage,
   user-defined front doors
   ([The first version](ral-design.md#the-first-version)).

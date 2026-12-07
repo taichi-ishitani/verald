@@ -4,7 +4,8 @@
 //! - the interface, for Veryl (`bus_if.veryl`, marked `#[export]`),
 //!   its modports generated here ([`bus_if`]);
 //! - the testbench's agent ([`agent`]);
-//! - the bus's assertions ([`assertions`]).
+//! - the bus's assertions ([`assertions`]);
+//! - the register model's front door and subscriber ([`ral`]).
 
 #![allow(async_fn_in_trait)]
 
@@ -15,3 +16,4 @@ veryl_component::import!(bus_if);
 
 pub mod agent;
 pub mod assertions;
+pub mod ral;

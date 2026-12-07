@@ -267,6 +267,7 @@ dependencies = [
  "verald-host",
  "verald-random",
  "verald-tb-core",
+ "verald-tb-ral",
  "verald-tb-runtime",
 ]
 
@@ -341,6 +342,26 @@ dependencies = [
 
 [[package]]
 name = "verald-tb-macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+ "verald-macros-codegen",
+]
+
+[[package]]
+name = "verald-tb-ral"
+version = "0.1.0"
+dependencies = [
+ "bnum",
+ "verald-tb-core",
+ "verald-tb-ral-macros",
+ "verald-tb-runtime",
+]
+
+[[package]]
+name = "verald-tb-ral-macros"
 version = "0.1.0"
 dependencies = [
  "proc-macro2",

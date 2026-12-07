@@ -118,7 +118,7 @@ pub(crate) const OPTIONS: &[&str] = &[
 
 /// Counts a message, prints it if its severity is within the threshold, and
 /// ends the run phase if it is the error that reaches the limit.
-pub(crate) fn message(severity: Severity, path: &str, text: fmt::Arguments<'_>) {
+pub fn message(severity: Severity, path: &str, text: fmt::Arguments<'_>) {
     let (print, limit) = REPORT.with(|r| {
         let mut r = r.borrow_mut();
         r.counts[severity as usize] += 1;

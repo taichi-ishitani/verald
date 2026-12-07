@@ -14,11 +14,12 @@ examples/regblock/
 ├── Makefile                runs every test, one after another
 ├── src/regblock.veryl      the DUT and the #[test] modules
 ├── vip/                    the bus VIP, a Veryl project of its own (regblock_vip): its
-│                            interface (bus_if.veryl), and a library crate with its agent
-│                            and its assertions
-├── component/              the testbench's component: the env, the tests
+│                            interface (bus_if.veryl), and a library crate with its agent,
+│                            its assertions, and a register model's front door and subscriber
+├── component/              the testbench's component: the env, the register model, the tests
 │   ├── Cargo.toml
-│   └── src/lib.rs
+│   └── src/                lib.rs (the component's export), env.rs, ral.rs (the register
+│                            model), test.rs (the base test, the tests and their sequences)
 └── assertions_component/   a component holding the assertions alone
 ```
 
@@ -39,7 +40,8 @@ with a seed, `make ARGS=..` with more arguments).
 7. [The base test](#7-the-base-test)
 8. [Tests made from the base](#8-tests-made-from-the-base)
 9. [Constrained random](#9-constrained-random)
-10. [Running and reading the output](#10-running-and-reading-the-output)
+10. [The register model](#10-the-register-model)
+11. [Running and reading the output](#11-running-and-reading-the-output)
 
 ## 1. The design under test
 
@@ -130,12 +132,12 @@ veryl +local test --runtime-arg=VERALD_TESTNAME=ReverseTest --runtime-arg=VERALD
 ```
 
 - `VERALD_TESTNAME` names the test over the one given to `start`: the
-  testbench has `BasicTest`, `ReverseTest`, `RandomTest` and `DirectTest`;
-  `BasicTest` runs when none is named.
+  testbench has `BasicTest`, `ReverseTest`, `RandomTest`, `DirectTest`,
+  `RalTest`, `HwResetTest` and `BitBashTest`; `BasicTest` runs when none
+  is named.
 - `VERALD_<OPTION>` sets an option of the framework: `VERALD_TIMEOUT` (the
   cycles the test must end within; `0` for no limit), `VERALD_LOG_LEVEL` (`error` .. `trace`, `info` by
-  default), `VERALD_MAX_ERRORS`. A test module may also give options with
-  `tb.option(key, value)`; a runtime argument overrides it.
+  default), `VERALD_MAX_ERRORS`.
 - A misspelt one (`VERALD_LOG_LEVL`) fails the test, listing the options.
 - Arguments without the prefix are the tests' own: `ROUNDS=4` sets how
   many times `BasicTest` writes and reads every register (2 by default;
@@ -165,20 +167,28 @@ verald = { path = "../../../crates/verald" }
 veryl-component = "0.2"
 ```
 
-`src/lib.rs` imports the VIP and the prelude, and at its end registers
-the tests and exports the component once:
+The crate is split into modules: `env` (the scoreboard and the env),
+`ral` (the register model, [section 10](#10-the-register-model)) and
+`test` (the base test, the tests and the sequences they run), each
+importing the VIP and the prelude. The tests are registered where they
+are defined, in `test`:
 
 ```rust
-use regblock_vip::agent::*;
-use regblock_vip::assertions::BusAssertions;
-use verald::prelude::*;
-
-// .. the testbench and the tests ..
-
 register_test!(BasicTest);
 register_test!(ReverseTest);
 register_test!(RandomTest);
 // DirectTest is a function marked `#[testcase]`, which registers itself
+```
+
+`src/lib.rs` declares the modules and exports the component once:
+
+```rust
+pub mod env;
+pub mod ral;
+pub mod test;
+
+use regblock_vip::assertions::BusAssertions;
+use verald::prelude::*;
 
 // $comp::verald_regblock: the testbench, and the bus's assertions
 verald::export!(
@@ -607,7 +617,7 @@ impl Component for RegScoreboard {
 impl Subscriber<BusItemHandle> for RegScoreboard {
     type Id = ();
 
-    fn write(&mut self, (): (), item: &BusItemHandle) {
+    fn write(&mut self, (): (), item: &BusItemHandle, _run_context: &mut RunContext) {
         // update the model, or check a read against it
     }
 }
@@ -651,16 +661,18 @@ connects them in the same place: there is no separate connect phase. An
 `Instance<T>` reads as the component (`bus.analysis_port()`) outside the
 run phase; during it, `borrow()` reaches a passive one.
 
+The example's env also makes the register model and its subscriber
+([section 10](#10-the-register-model)).
+
 ## 7. The base test
 
-The tests are written as in UVM: a base test builds the testbench and does
-what every test does before and after its scenario; each test is made
-from it with a scenario of its own.
+The tests are written as in UVM: a base test builds the testbench; each
+test is made from it with a scenario of its own.
 
 A test is the root of the hierarchy. It is made in two steps, its
-configuration (`setup`, from the settings and the runtime arguments) and
-its hierarchy (`build`, from that configuration), and runs in three,
-`pre_run`, `run` and `post_run`. The base test `RegTest` writes all but `run`:
+configuration (`setup`, from the runtime arguments) and its hierarchy
+(`build`, from that configuration). The base test `RegTest` writes both
+and leaves `run` to the tests:
 
 ```rust
 pub struct RegTestConfig {
@@ -669,9 +681,8 @@ pub struct RegTestConfig {
 
 #[component(test, base)]
 pub struct RegTest {
-    env: Instance<RegEnv>,
     sequencer: SequencerHandle<BusSequencer>,
-    rst: Reset,
+    model: Rc<RegModel>,            // the register model (section 10)
     rounds: u16,
 }
 
@@ -693,21 +704,8 @@ impl Component for RegTest {
         .into_context();
         let env = scope.create_instance::<RegEnv>("env", context)?;
         let sequencer = env.bus.sequencer_handle();
-        Ok(RegTest { env, sequencer, rst: scope.reset_handle("rst")?, rounds: config.rounds })
-    }
-
-    async fn pre_run(&mut self, _run_context: &mut RunContext) -> Result<(), TestError> {
-        self.rst.asserted().await;
-        self.rst.released().await;
-        Ok(())
-    }
-
-    async fn post_run(&mut self, run_context: &mut RunContext) -> Result<(), TestError> {
-        run_context.info(format!(
-            "done; the scoreboard has seen {} reads",
-            self.env.borrow().scoreboard.borrow().reads
-        ));
-        Ok(())
+        let model = env.model.clone();
+        Ok(RegTest { sequencer, model, rounds: config.rounds })
     }
 }
 ```
@@ -715,23 +713,25 @@ impl Component for RegTest {
 - `base` marks a test meant only as a base, as UVM's `base_test`: it
   needs no `run`, and it cannot be registered itself (`register_test!`
   on it does not compile).
-- The whole test is one impl, in the order it runs. `setup`, `pre_run`
-  and `post_run` belong to the `Test` trait; `#[component(test)]` moves
-  them to an `impl Test` it generates.
-- The run phase ends when `post_run` returns: the other components'
-  `run`s, endless loops, are dropped, and `check` and `report` follow.
-  Nothing needs an objection.
+- The whole test is one impl. `setup` belongs to the `Test` trait;
+  `#[component(test)]` moves it to an `impl Test` it generates.
+- The run phase ends when the test's `run` returns: the other
+  components' `run`s, endless loops, are dropped, and `check` and
+  `report` follow. Nothing needs an objection.
+- The results are the scoreboard's to judge, in its `check` (each
+  mismatch, and no read checked, as errors) and `report`: the test does
+  not look at them.
+- The scenarios do not wait for the reset: the driver follows it, its
+  first `run` starting at the first release, so a sequence started during
+  the reset waits in `start_item` until then.
+- The test keeps what its scenarios use, the sequencer and the model,
+  not the env itself: the hierarchy holds every component it makes.
 - The sequencer handle is taken from the agent right after it is made, and
   kept typed. A sequence started on a handle left unconnected stops the
   test with a message naming the sequence.
 - `runtime_arg_value("ROUNDS")` reads the runtime argument as the field's
   type, `None` if it was not given; a value that does not convert (`ROUNDS=x`,
-  or one beyond `u16`) fails the start, naming the argument. A test module
-  could pass the value instead (`tb.set("rounds", 2)`, read with
-  `setup_context.get("rounds")?`); this one leaves all to run time.
-
-A simple test may instead write its `run` too, without `base`, and be
-registered as it is.
+  or one beyond `u16`) fails the start, naming the argument.
 
 ## 8. Tests made from the base
 
@@ -758,11 +758,11 @@ register_test!(BasicTest);
 ```
 
 `BasicTest` is generated: it holds a `RegTest` (its field `base`) and uses
-its `setup`, `build`, `pre_run`, `post_run`, `check` and `report`; `run`
+its `setup` and `build`; `run`
 in the attribute says the test writes that step itself, as a method in a
 plain `impl`. The method reaches `RegTest`'s fields through `Deref`
 (`self.rounds`, `self.sequencer`), and a step of the base through
-`self.base`. `pre_run` and `post_run` may be written the same way.
+`self.base`.
 
 ### A scenario
 
@@ -796,14 +796,10 @@ last, rewriting each. `RandomTest` is made the same way from
 `RandomScenario` (see [section 9](#9-constrained-random)).
 
 A method suits a step one test needs; a scenario is a type of its own, so
-it can serve several tests, or be given for any step (`pre_run = ..`,
-`post_run = ..`) of tests made from different bases of one type.
+it can serve several tests.
 
 - `register_test!(BasicTest)` registers the test under its own name, the
-  one the test module starts. `register_test!(Name, Test, spec)` registers
-  a test with a spec, a variation applied before and after the build (see
-  [design.md](design.md#tests)); a spec written for `RegTest` serves every
-  test made from it.
+  one the test module starts.
 
 ### A test as a function
 
@@ -831,18 +827,14 @@ async fn direct_test(test: &mut RegTest, run_context: &mut RunContext) -> Result
 
 - `#[testcase]` makes the test from the base with the function as its
   `run`, as the scenario above does, and registers it under the
-  function's name in CamelCase, `DirectTest`. `name = ..` gives another
-  name, `spec = ..` a spec. The function takes the base test and the run
+  function's name in CamelCase, `DirectTest`. The function takes the base test and the run
   context, as a scenario's `body` does.
 - `BusBfm::new(&test.sequencer)` makes the VIP's proxy (in
   [section 5](#the-proxy)), started on the sequencer: `write` and `read`
   are `BusSequence`'s, called as a BFM's tasks.
 - Its items go through the sequencer and the driver as any sequence's, so
   the monitor and the scoreboard see them, and the scoreboard checks the
-  reads too. Tasks forked to drive the bus together each make their own
-  proxy, and the sequencer arbitrates between them.
-- What its methods randomize draws from the test's seed source; a
-  sequence with a stream of its own is written as a sequence.
+  reads too.
 
 A function suits a scenario of calls to the VIP's tasks, one test each; a
 sequence suits traffic to reuse, and a scenario type a `run` shared by
@@ -875,10 +867,7 @@ impl Sequence for RandomAccess {
 - `BusItem`'s constraints read the agent's configuration
   (`addr < context.regs`). `self.randomize_item(&mut item)` randomizes the
   item under the sequencer's configuration, the one its `#[context]`
-  holds; outside a sequence it is `item.randomize(&config)`.
-- `randomize_item_with(&mut item, Set)` adds a constraint set for the
-  call, and `randomize_with!(item, &self.config(), { addr == 3; })` inline
-  constraints.
+  holds.
 - A failure to solve is a `RandError`, which `?` turns into the test's
   fatal error, naming the conflicting constraints.
 
@@ -889,17 +878,192 @@ or a sequence elsewhere changes no other numbers. The seed is printed in
 the report summary; `veryl +local test --seed 5` gives the same run every
 time.
 
-## 10. Running and reading the output
+## 10. The register model
+
+The register model (RAL) describes the registers as fields, accesses them
+through the bus by their names, and keeps a mirror of their values, which
+checks what is read. The design's registers are plain 16-bit storage; the
+model gives them fields, as a design's documentation would:
+
+```rust
+use verald::tb::ral::field_types::Rw;
+use verald::tb::ral::{BitBashSequence, HwResetSequence, block, reg};
+
+#[reg(width = 16)]
+pub struct Ctrl {                       // bits 4 to 7 are no field's: neither checked nor bashed
+    #[field(lsb = 0, width = 1)]
+    pub enable: Rw,
+    #[field(lsb = 1, width = 3)]
+    pub mode: Rw,
+    #[field(lsb = 8, width = 8)]
+    pub threshold: Rw,
+}
+
+#[reg(width = 16)]
+pub struct Mask {
+    #[field(lsb = 0, width = 1, array = [16])]
+    pub channel: Rw,
+}
+
+#[reg(width = 16)]
+pub struct Data {
+    #[field(lsb = 0, width = 16)]
+    pub value: Rw,
+}
+
+#[block]
+pub struct RegModel {
+    #[addrmap(0x0)]
+    pub ctrl: Ctrl,
+    #[addrmap(0x2)]
+    pub mask: Mask,
+    #[addrmap(0x4, array = [6])]        // 0x4, 0x6, .., 0xe
+    pub data: Data,
+}
+```
+
+The model's addresses are in bytes, each register 2 bytes; the bus's
+address is a register's number. Each declaration is generated into a
+register type (`model.ctrl`, its fields `model.ctrl.mode`) and a value
+struct (`CtrlValue`), a member per field.
+
+### The VIP's part
+
+The model knows nothing of the bus: the VIP gives it a front door, on its
+sequencer, and a subscriber predicting the model from its monitor
+(`vip/src/ral.rs`). The front door makes each access with the VIP's BFM;
+`beats` splits an access into the bus's transfers, here one of 16 bits:
+
+```rust
+impl RalFrontdoor for BusSequencer {
+    async fn ral_access(
+        sequencer: &SequencerHandle<Self>,
+        access: &mut RalAccess<'_>,
+    ) -> Result<(), TestError> {
+        let mut bus = BusBfm::new(sequencer);
+        for mut beat in access.beats::<u16, u8>(2) {
+            let addr = (beat.addr() / 2) as u8;
+            match beat.direction() {
+                Direction::Write => bus.write(addr, beat.data()).await?,
+                Direction::Read => beat.set_data(bus.read(addr).await?),
+            }
+        }
+        access.status = Status::Ok;     // the bus has no error response
+        Ok(())
+    }
+}
+```
+
+The subscriber is a component; `#[ral_subscriber]` generates its frame
+(the model's prediction from each item, the mirrors' reset at each reset
+of `rst`, the check that a model is connected), and the VIP writes only
+the conversion of an item:
+
+```rust
+#[component(subscriber)]
+#[ral_subscriber]
+pub struct BusRalSubscriber<M: RalModel> {
+    #[context]
+    context: BusContext,
+    #[ral_model]
+    model: RalModelRef<M>,
+}
+
+#[component(subscriber, passive)]
+#[ral_subscriber]
+impl<M: RalModel> Component for BusRalSubscriber<M> {
+    type Context = BusContext;
+
+    fn build(scope: &Scope, context: BusContext) -> Result<Self, TestError> {
+        scope.reset("rst")?;
+        Ok(BusRalSubscriber { context, model: RalModelRef::new() })
+    }
+}
+
+impl<M: RalModel> RalSubscriber for BusRalSubscriber<M> {
+    type Item = BusItemHandle;
+
+    fn convert(&self, item: &BusItemHandle) -> Vec<RalObserved> {
+        let item = item.borrow();
+        let direction = if item.write { Direction::Write } else { Direction::Read };
+        vec![RalObserved::new(u64::from(item.addr) * 2, &item.data, 2, direction, Status::Ok)]
+    }
+}
+```
+
+### The env and the tests
+
+The env makes the model, shared by `Rc`, and the subscriber, and connects
+the subscriber to the model and to the agent's monitor:
+
+```rust
+let model = Rc::new(RegModel::new(0, Prediction::Explicit, ReadCheck::On)?);
+let ral = scope.create_instance::<BusRalSubscriber<RegModel>>("ral", context)?;
+ral.connect_model(&model)?;
+bus.analysis_port().connect(&ral, ());
+```
+
+- `0` is the model's base address.
+- `Prediction::Explicit`: the mirror follows what the monitor sees, every
+  test's accesses, the model's or not; only the subscriber predicts.
+- `ReadCheck::On`: each read is checked against the mirror where it is
+  predicted, a mismatch reported as an error.
+
+The base test keeps the model (`model: Rc<RegModel>`, taken from the env),
+and the tests access it through the sequencer, each access given the
+sequencer it goes through:
+
+```rust
+#[testcase(base = RegTest)]
+async fn ral_test(test: &mut RegTest, run_context: &mut RunContext) -> Result<(), TestError> {
+    let seqr = &test.sequencer;
+    let m = &test.model;
+    m.ctrl.write(seqr, CtrlValue { enable: true, mode: 5, threshold: 0x80 }).await?;
+    // only `mode` changed: the others as mirrored
+    m.ctrl.update(seqr, CtrlValue { mode: 2, ..m.ctrl.get() }).await?;
+    ..
+    let ctrl = m.ctrl.read(seqr).await?;
+    run_context.info(format!("ctrl: {ctrl:?}"));
+    ..
+}
+```
+
+`update` writes only if a field differs from the mirror. The built-in
+sequences run over a block's every register, reading their reset values
+(`HwResetSequence`) or writing each bit of their fields to 0 and 1 and
+reading it back (`BitBashSequence`); `skip` leaves out a register:
+
+```rust
+#[testcase(base = RegTest)]
+async fn hw_reset_test(test: &mut RegTest, _run_context: &mut RunContext) -> Result<(), TestError> {
+    HwResetSequence::new(&*test.model).start(&test.sequencer).await
+}
+
+#[testcase(base = RegTest)]
+async fn bit_bash_test(test: &mut RegTest, _run_context: &mut RunContext) -> Result<(), TestError> {
+    BitBashSequence::new(&*test.model).skip::<Data>().start(&test.sequencer).await
+}
+```
+
+The model checks every read, so a broken register is reported at the
+register by its name in the model. With the register at address 5
+storing `wdata ^ 1`, `RalTest` reports (and the bus's assertions stop the
+test):
+
+```text
+[tb] cycle 32: ERROR @ 64 data[3]: `value` read 0x1002, expected 0x1003
+```
+
+## 11. Running and reading the output
 
 `veryl +local test` builds the crate, then runs the `#[test]` module. For
 `BasicTest`:
 
 ```text
 [INFO ]    Executing test (regblock_test)
-[tb] cycle 71: INFO @ 142 BasicTest: done; the scoreboard has seen 16 reads
 [tb] cycle 71: INFO @ 142 env.scoreboard: 16 writes, 16 reads checked, 0 mismatches
 [tb] cycle 71: --- report summary: test BasicTest, seed 6120866807781676934, ended at 142 ---
-[tb] cycle 71: 0 error, 0 warning, 2 info, 1 debug, 32 trace
+[tb] cycle 71: 0 error, 0 warning, 1 info, 1 debug, 32 trace
 [INFO ]    Succeeded test (regblock_test)
 ```
 
@@ -921,6 +1085,7 @@ time.
         sequencer (sequencer, passive)
         driver (driver)
       scoreboard (scoreboard, passive)
+      ral (subscriber, passive)
   ```
 
   `trace` also prints the monitor's transfers.
@@ -933,7 +1098,7 @@ A broken DUT fails the test. With the register at address 5 storing
 [tb] cycle 71: ERROR @ 142 env.scoreboard: read 5: expected 0x54f0, got 0x54f1
 [tb] cycle 71: INFO @ 142 env.scoreboard: 16 writes, 16 reads checked, 2 mismatches
 [tb] cycle 71: --- report summary: test BasicTest, seed 6120866807781676934, ended at 142 ---
-[tb] cycle 71: 2 error, 0 warning, 2 info, 1 debug, 32 trace
+[tb] cycle 71: 2 error, 0 warning, 1 info, 1 debug, 32 trace
 [ERROR]       Failed test (regblock_test): [tb] cycle 71: 2 errors; the first: env.scoreboard: read 5: expected 0x55f0, got 0x55f1
 ```
 

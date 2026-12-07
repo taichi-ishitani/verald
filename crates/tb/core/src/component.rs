@@ -220,8 +220,8 @@ impl<T> Instance<T> {
         &self.component
     }
 
-    /// The component's path in the hierarchy (`env.agent.driver`).
-    pub fn path(&self) -> &str {
+    /// The component's path in the hierarchy (`env.agent.driver`), shared.
+    pub fn path(&self) -> &Rc<str> {
         &self.path
     }
 

@@ -483,7 +483,7 @@ impl<S: Sequencer> crate::component::Instance<S> {
     /// driver's port to connect to.
     pub fn handle(&self) -> SequencerHandle<S> {
         let handle = SequencerHandle::new(self.rc().clone());
-        handle.core().set_name(Rc::from(self.path()));
+        handle.core().set_name(self.path().clone());
         handle
     }
 }

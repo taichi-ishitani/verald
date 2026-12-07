@@ -11,6 +11,8 @@ members = [
     "crates/tb/runtime",
     "crates/tb/macros",
     "crates/tb/dpi",
+    "crates/tb/ral",
+    "crates/tb/ral/macros",
 ]
 resolver = "3"
 
@@ -31,6 +33,8 @@ verald-random = { path = "crates/random" }
 verald-random-macros = { path = "crates/random/macros" }
 verald-tb-core = { path = "crates/tb/core" }
 verald-tb-macros = { path = "crates/tb/macros" }
+verald-tb-ral = { path = "crates/tb/ral" }
+verald-tb-ral-macros = { path = "crates/tb/ral/macros" }
 verald-tb-runtime = { path = "crates/tb/runtime" }
 # Unreleased Veryl: veryl-lang/veryl#3815 (`Packed` for `bnum`'s
 # integers), at its branch's commit until it is merged and released; Veryl

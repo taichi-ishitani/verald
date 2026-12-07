@@ -1,0 +1,17 @@
+[package]
+name = "verald-tb-ral"
+description = "The register model (RAL) of Verald's testbench."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+bnum.workspace = true
+verald-tb-core.workspace = true
+verald-tb-ral-macros.workspace = true
+verald-tb-runtime.workspace = true
+
+[dev-dependencies]
+veryl-component.workspace = true

@@ -231,6 +231,12 @@ Decided:
   holding only its context is built from it, its `build` generated:
   `scope.create_instance::<ApbSequencer>("sequencer", context.clone())?`;
   one with other fields names its `Context` in the attribute.
+- A component's struct may have type parameters (the register model's
+  subscriber, generic over its model), which `#[component(..)]` carries
+  to what it implements; on a generic impl the kinds are checked where
+  `KIND` is evaluated, as a free constant cannot name the parameters. A
+  test, an agent and a sequencer, which the attribute registers or
+  generates whole, have none.
 - A component's configuration and status travel together as an
   `InstanceContext<C, S>`: the configuration `C`, fixed after construction
   and shared with `Rc`, and the status `S`, written by the components
@@ -295,7 +301,7 @@ Decided:
   | | Gives |
   |---|---|
   | `Scope` (construction) | the path, creating children, interfaces, random, logging |
-  | `RunContext` (`run`, and a sequence's `body`) | the path, logging, `error`, random, the current time |
+  | `RunContext` (`run`, a sequence's `body`, and a subscriber's `write`) | the path, logging, `error`, random, the current time |
   | `CheckContext` (`check`) | the path, logging, `error` |
   | `ReportContext` (`report`) | the path, logging |
 
@@ -1099,20 +1105,20 @@ time; there are no `write_xxx` methods (UVM's `uvm_analysis_imp_decl`).
 ```rust
 pub trait Subscriber<T> {
     type Id;                                   // () when one port of this type
-    fn write(&mut self, id: Self::Id, item: &T);
+    fn write(&mut self, id: Self::Id, item: &T, run_context: &mut RunContext);
 }
 
 // ports carry items as handles (see Items), so subscribers are typed by them
 impl Subscriber<ItemHandle<ItemA>> for Scoreboard {    // input side: queue the prediction
     type Id = ();
-    fn write(&mut self, _id: (), item: &ItemHandle<ItemA>) {
+    fn write(&mut self, _id: (), item: &ItemHandle<ItemA>, _run_context: &mut RunContext) {
         self.expected.push_back(predict(&item.borrow()));
     }
 }
 
 impl Subscriber<ItemHandle<ItemB>> for Scoreboard {    // output side: compare at once
     type Id = ();
-    fn write(&mut self, _id: (), item: &ItemHandle<ItemB>) { .. }
+    fn write(&mut self, _id: (), item: &ItemHandle<ItemB>, run_context: &mut RunContext) { .. }
 }
 
 // the env's build: the impl is chosen by the port's item type
@@ -1125,6 +1131,10 @@ output_monitor.analysis_port().connect(&scoreboard, ());
   `ItemHandle<T>` on every port (analysis ports, `AnalysisFifo`, the
   sequence item port), so a receiver may keep the handle and wait on the
   item's events.
+- `write` runs in the run phase, inside the publisher's `run`, so it is
+  given what `run` is, a `RunContext` the port makes for each write from
+  the receiver's path: a subscriber reports at once (`run_context.warning(..)`),
+  holding nothing of its own for it.
 - The ID is an enum of the user's, so a wrong ID does not compile and a
   `match` on it is checked for completeness. It may carry a value for ports
   made in a loop: `enum Lane { Port(usize) }`.

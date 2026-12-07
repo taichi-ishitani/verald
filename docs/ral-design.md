@@ -1,9 +1,12 @@
 # Register model (RAL): design
 
-> **Status:** a design, not implemented. It records what has been decided
-> about Verald's register model, UVM's RAL, so that the implementation and
-> later changes can refer back to it. The names are decided, except the
-> hooks' methods; what is still open is under [Open items](#open-items).
+> **Status:** a design, being implemented in `crates/tb/ral` (the
+> runtime's types first; the macros, references and indirect registers,
+> external registers, the subscriber and the built-in sequences after).
+> It records what has been decided about Verald's register model, UVM's
+> RAL, so that the implementation and later changes can refer back to it.
+> The names are decided, except the hooks' methods; what is still open is
+> under [Open items](#open-items).
 
 ## Contents
 
@@ -17,7 +20,7 @@
 - [Register files and indirect registers](#register-files-and-indirect-registers)
 - [References to fields](#references-to-fields)
 - [External registers](#external-registers)
-- [Settings and the shared part](#settings-and-the-shared-part)
+- [Settings and the address map](#settings-and-the-address-map)
 - [Access through the bus](#access-through-the-bus)
 - [Prediction](#prediction)
 - [Values](#values)
@@ -49,14 +52,17 @@ of their own because they need neither):
 
 | Crate (directory) | Contents |
 |---|---|
-| `verald-tb-ral` (`crates/tb/ral`) | the model's runtime types, Verald's field types, `RalFrontdoor` / `RalSubscriber`, the `ral_subscriber` component kind, the built-in sequences |
-| `verald-tb-ral-macros` (`crates/tb/ral/macros`) | `#[block]`, `#[regfile]`, `#[reg]`, `#[field]` |
+| `verald-tb-ral` (`crates/tb/ral`) | the model's runtime types, Verald's field types, `RalFrontdoor` / `RalSubscriber`, the subscriber's frame's types, the built-in sequences |
+| `verald-tb-ral-macros` (`crates/tb/ral/macros`) | `#[block]`, `#[regfile]`, `#[reg]`, `#[field]`, `#[ral_subscriber]` |
 
 - `verald` re-exports it as `verald::tb::ral`, beside `runtime` and
   `core`, with the `tb` feature: no feature of its own. A testbench not
   using it pays only in compile time, not at run time.
 - Its macros are a crate of their own, not part of `verald-tb-macros`,
   and use `verald-macros-codegen` where they share code with the others.
+  They are re-exported at the crate's root (`ral::{block, regfile,
+  reg, ral_subscriber}`), not in the prelude, whose names are short and
+  common.
 - rggen's crate of RgGen's types depends on `verald`.
 
 ## How models are made
@@ -81,23 +87,26 @@ Decided:
   differ per array element (rggen's `reset_values`), since RgGen
   generates them. See [Declaring a model](#declaring-a-model).
 - Fields' access types: see [Field types](#field-types).
-- No address map (`uvm_reg_map`): each block, register file and register
-  holds its offset in its parent and its absolute address, and the root
-  block holds what a map held (see [Settings and the shared
-  part](#settings-and-the-shared-part)):
+- One address map per model, not one per block and bus as UVM's
+  `uvm_reg_map`: each block, register file and register holds its offset
+  in its parent and its absolute address, and the model's `AddressMap`,
+  made by the root block and shared by every node, holds the rest of
+  what a map held but the bus's concerns (see [Settings and the address
+  map](#settings-and-the-address-map)); each member `#[addrmap]` places
+  is an entry of it:
 
   | What UVM's map holds | Here |
   |---|---|
   | offsets, submaps' offsets | each node: its offset and its absolute address |
-  | the base address | the root block's settings |
+  | the base address | the address map's settings |
   | bus width, endianness, byte addressing | the bus side (the VIP): the model passes a register's address, width and data, and the VIP splits it into its transfers (see [Access through the bus](#access-through-the-bus)) |
   | the sequencer and the adapter | none: each access is given the sequencer (`reg.write(&seqr, v)`) |
-  | an address to its register (`get_reg_by_offset`) | the root block's address table, by the kind of access (a read-only and a write-only register may share an address, as rggen-sample's `register_2` and `register_3` do) |
+  | an address to its register (`get_reg_by_offset`) | the address map's address table, by the kind of access (a read-only and a write-only register may share an address, as rggen-sample's `register_2` and `register_3` do) |
   | rights per map | the register's own rights (as rggen gives RW / RO / WO per register) |
   | splitting a register wider than the bus | the bus side, as above |
 
   What is given up is a block seen from more than one bus (several maps).
-  If that is needed, what the root holds can be split out into a map.
+  If that is needed, the address map can be made per bus.
   UVM's map is complex largely because the model takes care of the bus's
   concerns; here the bus side does.
 
@@ -134,35 +143,57 @@ register): the members' list is the block's address map. The macro does
 not know a member's kind, since its type is defined elsewhere; the
 generated code goes through a trait every kind implements (`Mapped`), and a key a
 kind does not take (`size` on a register, `array` or `step` on an
-indirect register) fails to compile through that trait's bounds. The keys: `step`, `array`, `size` (external registers). SystemRDL's
+indirect register) fails to compile through that trait (its bounds, a trait over it such as `Block`, or a constant such as `CHECK_ARRAY` the type defines). The keys: `step`, `array`, `size` (external registers). SystemRDL's
 `addrmap` names a block itself; here it names a member's place.
+
+`#[reg]` takes `width` (needed), `rights = rw | ro | wo` (the register's
+rights, RW when left out), `kind` (its register type, `DefaultReg` when
+left out) and `value` (its value struct's name). A field's `lsb`, `width`,
+`step` and `array` are integer literals, so the macro checks the fields
+against the register's width and each other when it compiles; a reset
+value is any constant expression.
 
 From a register's declaration the macro generates:
 
 - the register type: the declared struct with the node's own parts added
-  (the shared object, its offset and absolute address, its array indices,
+  (the address map, its offset and absolute address, its array indices,
   its mirror and its fields' states), each field member of its declared
-  field type itself (`bit_field_0: rggen::Rwe`), made by the register's
+  field type itself, given its value type (see [Field types](#field-types):
+  `bit_field_0: rggen::Rwe` becomes `bit_field_0: rggen::Rwe<u8>`), made by the register's
   construction, which the macro writes: for each field (each element of
   an arrayed one) it makes the field's `FieldBase` (its LSB and width,
   its register, its indices, every level's, given down by the parents'
   construction) and calls `T::new(base)`. A field type keeps its `FieldBase`
   itself; it holds no value: the register keeps the mirror whole, and
   `field.get()`, a provided method of `FieldType` built on the base,
-  reads the register's and takes the field's bits from it
-  (`model.register_0.bit_field_2.get()`, as a register's `get()`;
-  `FieldType` is in the prelude);
+  reads the register's and takes the field's bits from it, typed by the
+  field's width (`let v: u8 = model.register_0.bit_field_2.get();`, as a
+  register's `get()`; `FieldType` is in the prelude);
 - its value struct, `<Register>Value` (renamed with `#[reg(value =
-  ..)]`): a member per field, typed by its width (`bool`, `u8` .. `u128`,
-  `bnum`'s `U256` ..), an array for an arrayed field; it derives
+  ..)]`): a member per field, typed by its width (`bool`, `u8` .. `u128`),
+  an array for an arrayed field; it derives
   `Clone`, `Copy`, `Debug`, `PartialEq` and `Eq`. The field types do not
   appear in it: it
   holds only the values to write;
-- the register's implementation of the trait `Reg`: `Raw`, the conversions between
-  the value struct and `Raw`, and the calls to each field's hooks written
-  out field by field (static, no loop over `dyn`). `get`, `update`,
-  `write`, `read`, `write_raw`, `read_raw` and `get_raw`
-  come with it.
+- the register's implementation of the trait `Reg`: `Raw`, its width and
+  rights, the conversions between the value struct and words, the
+  fields' construction, and the visit of its fields (`__visit_fields`, a
+  generic `RawFieldVisitor`, hidden, called field by field: static, no
+  loop over `dyn`), on which the framework writes each use of the hooks once
+  (`get`, `update`, prediction, reset) rather than the macro generating
+  each.
+
+The member a block holds is `Register<Register0>`, the framework's
+handle to the register: it reaches the fields through `Deref`
+(`model.register_0.bit_field_0`) and has `get`, `update`, `write`,
+`read`, `write_raw`, `read_raw` and `get_raw`; the macro names it
+`Register0` (a type alias of it, carrying the declaration's documentation)
+and the declared struct becomes `Register0`'s fields, `Register0Fields`. A handle, since the address table and the
+fields' references reach the same register (implementation:
+`crates/tb/ral/src/reg.rs`). A register's place and mirror are
+its `RegBase`, as a field's are its `FieldBase`, shared by `Rc`: its
+register type holds it (`RegType::new(base: Rc<RegBase>)`), and so do
+its fields' bases (`field.base().register()`) and the register.
 
 Arrays:
 
@@ -176,7 +207,9 @@ Arrays:
   as RgGen's.
 - An element's position is `offset + i * step` with `i` the index
   flattened in row-major order (the last index fastest), as rggen's; a
-  field's is `lsb + i * step`, `step` defaulting to the width. An
+  field's is `lsb + i * step`, `step` defaulting to the width; a
+member's `step` defaults to its element's span (`Mapped::SIZE`: a
+register's bytes, a register file's or a block's furthest member's end). An
   indirect register's array is not a placement: it is its own
   (`#[reg(kind = indirect, array = [..])]`), all its elements at its one
   address (see
@@ -200,6 +233,10 @@ Decided:
 - UVM's standard access types (RW, RO, WO, W1C, ..) are Verald's own,
   named by Rust's rules from UVM's access names: `Rw`, `Ro`, `W1c`,
   `W1crs`, ..
+  They are in a module of their own, `field_types`, not re-exported at
+  the crate's root nor in the prelude: RC's `Rc` would meet
+  `std::rc::Rc` in a glob import. A model names them through the module
+  (`field_types::Rc`) or imports those it uses.
 - A field type can also be defined by users (as UVM's `define_access`
   with a field class or callbacks). RgGen's own types (ROWO, RWE / RWL,
   W0TRG / W1TRG, ROW0TRG / ROW1TRG, custom, ..) are made this way, as
@@ -236,12 +273,20 @@ Decided:
 - A field type that refers to other fields (RgGen's RWE / RWL and their
   mode field) holds the references, bound when the model is built (see
   [References to fields](#references-to-fields)).
+- A field type has one type parameter, its first: the field's value
+  type (`bool`, `u8` .. `u128`), which the macro
+  gives from the field's width. The declaration names the type without
+  it (`bit_field_0: Rw`), and the macro makes the member `Rw<u8>`;
+  writing it in the declaration is rejected, so there is one way. So
+  `field.get()` and the hooks are typed by the field's width
+  (`FieldType::Value`), with no type annotation at the call.
 - A field type is made by `FieldType::new(base)`, the base the
   framework's (its position, its register). It takes no settings of its
   own: behaviour is in the type, each type implementing its own, with
-  no type parameters. rggen's custom, a combination of read and write
+  no type parameters but its value type. rggen's custom, a combination of read and write
   actions and write-once, is the one exception; how it takes them (type
-  parameters, `rggen::Custom<ReadClear, Write1Set, false>`, or
+  parameters after the value type, `rggen::Custom<ReadClear, Write1Set, false>`
+  becoming `rggen::Custom<u8, ReadClear, Write1Set, false>`, or
   otherwise) is open, but not as arguments of `new`, which stays the
   same for every type. Its
   references are `ref(..)` keys, one per reference, given to its
@@ -284,48 +329,62 @@ pub struct FieldContext<'a, S> {
     // ones(): all ones over the field's width
 }
 
+/// a field type: generic over its value type `V`, which the macro gives
+/// (`pub struct Rw<V> { base: FieldBase, .. }`, `impl<V: RalValue> FieldType for Rw<V>`)
 pub trait FieldType: Sized {
+    /// the field's value type, the type parameter
+    type Value: RalValue;
     type State: Default;
     /// called by the register's construction, which the macro writes; the type keeps `base`
     fn new(base: FieldBase) -> Self;
     /// its LSB and width, its register, its indices (every level's, apart: `index()`,
     /// `None` for a field not arrayed, `register_indices()`, `regfile_indices()`)
     fn base(&self) -> &FieldBase;
-    // provided, built on base(): get(), as_ref() (its FieldRef), ..
-    fn readable(&self, ctx: &FieldContext<Self::State>) -> bool { ctx.rights.readable() }
-    fn writable(&self, ctx: &FieldContext<Self::State>) -> bool { ctx.rights.writable() }
-    fn predict_write<V: RalValue>(&self, ctx: &mut FieldContext<Self::State>, cur: V, written: V) -> V { written }
-    fn predict_read<V: RalValue>(&self, ctx: &mut FieldContext<Self::State>, cur: V, read: V) -> V { read }
+    // provided, built on base(): get() -> Self::Value, as_ref() (its AnyFieldRef), ..
+    fn readable(&self, context: &FieldContext<Self::State>) -> bool { context.rights.readable() }
+    fn writable(&self, context: &FieldContext<Self::State>) -> bool { context.rights.writable() }
+    fn predict_write(&self, context: &mut FieldContext<Self::State>, current: Self::Value, written: Self::Value) -> Self::Value { written }
+    fn predict_read(&self, context: &mut FieldContext<Self::State>, current: Self::Value, read: Self::Value) -> Self::Value { read }
     /// the value a read is checked against (`ReadCheck::On`); None: not checked
-    fn expected_read<V: RalValue>(&self, ctx: &FieldContext<Self::State>, cur: V) -> Option<V> {
-        (self.readable(ctx) && !ctx.volatile).then_some(cur)
+    fn expected_read(&self, context: &FieldContext<Self::State>, current: Self::Value) -> Option<Self::Value> {
+        (self.readable(context) && !context.volatile).then_some(current)
     }
     /// the value of no effect (`get` puts it in a value, `update` compares with it); None: there is none
-    fn no_effect<V: RalValue>(&self, ctx: &FieldContext<Self::State>, cur: V) -> Option<V> { Some(cur) }
+    fn no_effect(&self, context: &FieldContext<Self::State>, current: Self::Value) -> Option<Self::Value> { Some(current) }
     /// overridden by a type taking references: keeps what it needs of `refs` in its own
-    /// `RefSlot`s, picking an element of a referred array from its own indices (`base()`);
+    /// `BoundRef`s, picking an element of a referred array from its own indices (`base()`);
     /// references it cannot take are a `RefError`
-    fn set_refs(&self, refs: &[Ref]) -> Result<(), RefError> { RefError::expect_count(refs, 0) }
+    fn set_refs(&self, refs: &[RefArg]) -> Result<(), RefError> { RefError::expect_count(refs, 0) }
 }
 
-/// where a field or register type keeps a reference, set by its `set_refs` (a `OnceCell`);
-/// `get` panics if it is read before it is set, a fault of the type, not of the test
-pub struct RefSlot(OnceCell<FieldRef>);
+/// a field, its type erased: what a reference gives (`RefArg::field`), or an array of
+/// fields (`is_array()`, `at(&[i, ..])`)
+pub struct AnyFieldRef { .. }
 
-/// a reference given by `ref(..)`: the field, and the values after it (related values,
-/// their meaning the field's or register's type's)
-pub struct Ref { pub field: FieldRef, pub values: &'static [u128] }
+/// a field reference typed by the value it is read as: `get() -> V`
+pub struct FieldRef<V> { .. }
+
+/// where a field or register type keeps a reference, set by its `set_refs` (a `OnceCell`):
+/// `set` takes an `AnyFieldRef` and types it, a `RefError` if the field is wider than `V`,
+/// at the build; `get` panics if it is read before it is set, a fault of the type, not of
+/// the test
+pub struct BoundRef<V>(OnceCell<FieldRef<V>>);
+
+/// a reference given by `ref(..)`, an argument of `set_refs`: the field, and the values
+/// after it (related values, their meaning the field's or register's type's)
+pub struct RefArg { pub field: AnyFieldRef, pub values: &'static [u128] }
 
 pub trait RegType: Sized {
-    /// called by the register's construction; the type keeps `base` (its register, its indices)
-    fn new(base: RegBase) -> Self;
+    /// called by the register's construction; the type keeps `base` (its register's place,
+    /// its indices, its mirror), shared with its fields' bases
+    fn new(base: Rc<RegBase>) -> Self;
     fn base(&self) -> &RegBase;
     /// the data written; `enable` the bits of the fields to write (all for `write`, those needing it for `update`)
-    fn write_data(&self, ctx: &RegContext, data: &[u64], enable: &[u64], out: &mut [u64]) { out.copy_from_slice(data) }
+    fn write_data(&self, context: &RegContext, data: &[u64], enable: &[u64], out: &mut [u64]) { out.copy_from_slice(data) }
     /// the bits an observed write writes (by default those its byte enables cover)
-    fn written_bits(&self, ctx: &RegContext, data: &[u64], byte_enable: &[u64], out: &mut [u64]) { ctx.bits_of(byte_enable, out) }
+    fn written_bits(&self, context: &RegContext, data: &[u64], byte_enable: &[u8], out: &mut [u64]) { context.bits_of(byte_enable, out) }
     // the maskable register needs only the register's width: its lower half is data, its upper half the mask
-    fn set_refs(&self, refs: &[Ref]) -> Result<(), RefError> { RefError::expect_count(refs, 0) }
+    fn set_refs(&self, refs: &[RefArg]) -> Result<(), RefError> { RefError::expect_count(refs, 0) }
 }
 ```
 
@@ -342,11 +401,14 @@ pub trait RegType: Sized {
 - Example of a type taking a reference:
 
   ```rust
-  impl FieldType for Rwe {
+  pub struct Rwe<V> { base: FieldBase, mode: BoundRef<bool>, _value: PhantomData<V> }
+
+  impl<V: RalValue> FieldType for Rwe<V> {
+      type Value = V;
       type State = ();
-      fn new(base: FieldBase) -> Self { Rwe { base, mode: RefSlot::new() } }
+      fn new(base: FieldBase) -> Self { Rwe { base, mode: BoundRef::new(), _value: PhantomData } }
       fn base(&self) -> &FieldBase { &self.base }
-      fn set_refs(&self, refs: &[Ref]) -> Result<(), RefError> {
+      fn set_refs(&self, refs: &[RefArg]) -> Result<(), RefError> {
           RefError::expect_count(refs, 1)?;
           let r = &refs[0].field;
           // rggen's rule: the element of its own index where both are arrayed, else the one field
@@ -354,13 +416,13 @@ pub trait RegType: Sized {
               Some(i) if r.is_array() => r.at(&[i])?,
               _ => r.clone(),
           };
-          self.mode.set(mode);
+          self.mode.set(mode)?;   // typed as bool: a RefError if the field is wider
           Ok(())
       }
-      fn writable(&self, ctx: &FieldContext<()>) -> bool { self.mode.get().get() == 1 }
+      fn writable(&self, _context: &FieldContext<()>) -> bool { self.mode.get().get() }
   }
   ```
-- Examples: Verald's `W1c` is `predict_write` giving `cur & !written` and
+- Examples: Verald's `W1c` is `predict_write` giving `current & !written` and
   `no_effect` giving 0; `Rc` is `writable` false and `predict_read`
   giving 0; `Wc` has `no_effect` None. rggen's ROWO keeps its read side in
   its state (`predict_read` stores the read value and keeps the mirror,
@@ -386,11 +448,24 @@ Decided: as rggen-sv-ral has them, not as UVM's `uvm_reg_indirect_data`.
   apart by index fields. It is declared as a register with `kind =
   indirect` and its own `array = [..]` (no `array` or `step` in its
   `#[addrmap(..)]`: the block's macro does not see that it is indirect,
-  so it fails to compile through `Mapped`'s bounds), and the macro makes two
+  so it fails to compile through `Mapped::CHECK_ARRAY`, a constant the
+  block's code evaluates for an arrayed member, which the container
+  defines to panic with the message), and the macro makes two
   types from it: the register itself, a container at the address
   holding the references and the elements, and its element,
   `<Register>Element` (as `<Register>Value`), an ordinary register of
-  the declared fields, not written by users. The container implements
+  the declared fields, not written by users. The container is the
+  framework's `Indirect<A>`, `A` the elements' nested array
+  (`Indirect<[[IndirectElement<Register12Fields>; 3]; 2]>`); without an
+  array it is `Indirect<IndirectElement<..>>`, reaching the element by
+  `Deref`. An element, `IndirectElement<R>`, is built on an ordinary
+  `Register<R>` and leaves it all but its accesses, which set the index
+  fields first (each register holding them updated once, by that
+  register); it reaches its fields by `Deref`, not the register, so no
+  access skips the index fields. What is the indirect register's stays
+  in it: the address table, the prediction and `Register` see an entry
+  like any other. An enable's value wider
+  than its field is a `RefError`. The container implements
   `Index` (its first level giving a row of the elements, Rust's arrays
   the rest) and `IntoIterator` for a reference to it, so
   `model.register_12[1][2].bit_field_0` and paths in `ref(..)`
@@ -411,7 +486,7 @@ Decided: as rggen-sv-ral has them, not as UVM's `uvm_reg_indirect_data`.
   its register files), as rggen requires, even reached by constant
   indices: which to set must be decided by the declaration alone. One
   that is in an array is a `RefError` from the container's `set_refs`
-  (a `FieldRef` knows its position).
+  (an `AnyFieldRef` knows its position).
   A front-door access sets the index fields to the element's values and
   calls `update` once on each distinct register holding them (so an
   index already matching the mirror is not written), then accesses the
@@ -497,8 +572,8 @@ pub struct RegisterFile0 {
 impl Register5 {
     fn bind_refs(&self, top: &Block1) -> Result<(), BuildError> {
         self.set_refs(&[
-            Ref { field: top.register_4.bit_field_0.as_ref(), values: &[] },
-            Ref { field: top.register_4.bit_field_1.as_ref(), values: &[2] },
+            RefArg { field: top.register_4.bit_field_0.as_ref(), values: &[] },
+            RefArg { field: top.register_4.bit_field_1.as_ref(), values: &[2] },
         ])?;   // an error given the register's name and the paths written
         // then each element's fields with references: self[i].bit_field_0.set_refs(&[..])
         Ok(())
@@ -515,8 +590,8 @@ self.register_file_0.bind_refs(self)?;   // calls register_5.bind_refs(top)
   above it are each their own declaration (rggen generates them per
   place), so a register's references are written in its declaration, as
   its fields' are. Its first argument is the path, the rest values
-  related to it (constant integers up to 128 bits, `Ref::values`, `u128`:
-  wider values cannot be written), their meaning the
+  related to it (constant integers up to 128 bits, `RefArg::values`, `u128`,
+  as wide as a field), their meaning the
   type's (`ref` is a keyword, which attributes take, as
   `#[serde(crate = ..)]` does). Every element of an arrayed field or
   register is given the same references, with its own indices (every
@@ -544,30 +619,43 @@ self.register_file_0.bind_refs(self)?;   // calls register_5.bind_refs(top)
   ordinary field access elsewhere, in the top block's context; a path to
   no register or field does not compile. rggen-sv-ral finds it only at
   run time, when the name is looked up.
-- A reference is a `FieldRef`, a field with its type erased, or an
+- A reference is an `AnyFieldRef`, a field with its type erased, or an
   array of them (its dimensions, the `[..]`s', and `at(&[i, ..])` for an
-  element): it reads the field's mirror (`get()`),
-  and, inside the framework, sets an index field and updates its
-  register for an indirect access.
+  element), and, inside the framework, sets an index field and updates
+  its register for an indirect access. A type keeping it types it, as
+  the value it reads it as, by putting it in a `BoundRef<V>`
+  (`BoundRef<bool>` for RWE's mode): the field's width is checked
+  against `V` there, at the build, and the `FieldRef<V>` it holds reads
+  the field's mirror typed (`get() -> V`), with no cast.
   It is made from the member itself (`as_ref()`), which knows its
   position, so no constants or enums of fields' positions are needed.
   It is a handle to the field's shared object, owning, not a borrow of
   the model.
-  Users meet it, in a `Ref` with its values, only when writing a field or
+  Users meet it, in a `RefArg` with its values, only when writing a field or
   register type that takes references (`FieldType::set_refs`,
   `RegType::set_refs`).
 - A register's or a register file's macro sees only its own struct, so
   one with references (its own or its fields') is told the block it
   belongs to (`block = ..`); rggen generates registers and register
-  files per block, so it is known. Sharing a hand-written one between
+  files per block, so it is known. A register file with `block = ..`
+  binds its members for that block, so a member whose `block` names
+  another does not compile at the register file; one without takes only
+  members with no references (a marker trait, `RefFree`, which a
+  register without references and a register file without `block`
+  implement), so a member with references does not compile there either.
+  The binding is a hidden trait, `Bind<B>`, implemented for its block
+  alone by a node with references and for any block by one without; a
+  block binds its members with itself as `B` at the end of its build.
+  Sharing a hand-written one between
   blocks (`block` as a type parameter) is not in the first version.
   `block = ..` only names the type the generated `bind_refs` takes (the
   register holds no block): paths are resolved statically, as field
   access, so the type must be concrete. A block with type parameters
   (external registers) is written with `_` for each (`block =
-  Block0<_, _>`); the macro makes each a type parameter of `bind_refs`
-  bounded by `Mapped`, as the block's macro bounds them
-  (`fn bind_refs<P0: Mapped, P1: Mapped>(&self, top: &Block0<P0, P1>)`).
+  Block0<_, _>`, in `#[reg]` and `#[regfile]`); the macro makes each a
+  type parameter of its `Bind` impl bounded by `Block`, as a block's
+  parameters are bounded (`impl<VeraldP0: Block, VeraldP1: Block>
+  Bind<Block0<VeraldP0, VeraldP1>> for ..`).
   This works since paths go only through the block's own members, not
   into an integrated model; the block passes itself and the parameters
   are inferred. A wrong number of `_` does not compile.
@@ -589,14 +677,17 @@ self.register_file_0.bind_refs(self)?;   // calls register_5.bind_refs(top)
 - References a type cannot take (their number, their values' number, a
   referred array's shape not matching the type's rule) are an error from
   its `set_refs`, a `RefError` saying what is wrong (helpers for each,
-  and `FieldRef::at` out of range gives one, so `?` writes them). The
+  `AnyFieldRef::at` out of range and `BoundRef::set` of a field too wide
+  give one, so `?` writes them). The
   generated code adds where: the referring field or register and the
-  path as written. The model's construction returns it and the test's
+  references as written (`` `guarded.b[1]`: ref(ctrl.modes[..]): .. ``).
+  The first error is returned at once, as every other error of the
+  build. The model's construction returns it and the test's
   build fails. A path to no field does not get here: it does not
   compile.
 - Binding takes `&self` only, the top block and the node bound both
   shared borrows, so it needs no `&mut` into the tree being read: a
-  field or register type stores what it keeps in its own `RefSlot`s,
+  field or register type stores what it keeps in its own `BoundRef`s,
   set once. Reading one is a check that it is set (`get`, an `expect`
   inside); one read unset panics, since the build binds every reference
   and only a fault of the type or of the framework leaves one unset.
@@ -608,36 +699,65 @@ model) is a type parameter of the generated block, resolved statically:
 
 ```rust
 #[block]
-pub struct Block0<R19: Mapped = NullBlock> {
+pub struct Block0<R19: Block = NullBlock> {
     #[addrmap(0x00)] pub register_0: Register0,
     ..
     #[addrmap(0x80, size = 0x80)] pub register_19: R19,
 }
 
-let model = Block0::<Block1>::new(0x1000, Prediction::Explicit, ReadCheck::On);  // integrated
+let model = Block0::<Block1>::new(0x1000, Prediction::Explicit, ReadCheck::On)?;  // integrated
 model.register_19.register_0.write_raw(&seqr, 0x12).await?; // reached typed
-let model = Block0::new(0x1000, Prediction::Explicit, ReadCheck::On);             // not integrated
+let model = Block0::<NullBlock>::new(0x1000, Prediction::Explicit, ReadCheck::On)?; // not integrated
+let model: Block0 = Block0::new(0x1000, Prediction::Explicit, ReadCheck::On)?;      // likewise
 ```
 
-- What is integrated is bounded by `Mapped`, the trait of what
-  `#[addrmap]` places: any block, hand-written or generated, implements
-  it, so no trait of its own is needed. The parent builds it at the
-  region's offset with the shared part.
-- Building checks that the integrated model fits the region.
+- What is integrated is bounded by `Block`, a trait of its own over
+  `Mapped`, which `#[block]` and `NullBlock` implement (a hand-written
+  block implements it too): `Mapped` alone would let a register, a
+  register file or an indirect register be integrated. The parent
+  builds it at the region's offset with the address map. A member placed
+  with `size` is checked to be a block (a register so placed does not
+  compile: `` `..` is not a block ``).
+- A parameter's default is not inferred from an expression in Rust, so
+  a model not integrated names `NullBlock` or its type
+  (`Block0::new(..)` alone does not compile). The block's impls take its
+  parameters without their defaults, its model (`RalModel`) also
+  `'static`.
+- `size` (bytes, as offsets) is needed: the region is the parent's,
+  what its RTL forwards to the external bus, whatever is integrated in
+  it. The parent's span (`Mapped::SIZE`) counts the region, not the
+  integrated model's, so the parent's layout does not change with it;
+  and a `NullBlock`, spanning nothing, takes its region from it. An
+  external register is not arrayed (`array` and `step` with `size` do
+  not compile).
+- A block declares no size: its span is its members' furthest end. The
+  build checks that span fits the region, when the type is known, at
+  compile time (`<R19 as Mapped>::SIZE <= size`, a constant evaluated in
+  the parent's build, failing as `CHECK_ARRAY` does).
 - `NullBlock` (rggen's `INTEGRATE_* = 0`) holds nothing: its region is
   one entry of the address table that predicts nothing, so an access
-  observed in it is `Predicted::Matched`, not reported as unmatched.
+  observed in it is `Predicted::Matched`, not reported as unmatched. Its
+  placement carries the region's size (`Placement::region`), which an
+  integrated block ignores. The region overlaps nothing else, as any
+  entry of the table.
+- The parent does not bind an external register's references: the
+  integrated model binds its own in its own build and cannot refer to
+  its parent.
 
-## Settings and the shared part
+## Settings and the address map
 
 Decided:
 
 - The settings are given when the model is made and do not change:
 
   ```rust
-  let model = Rc::new(Block0::new(0x1000, Prediction::Explicit, ReadCheck::On));
+  let model = Rc::new(Block0::new(0x1000, Prediction::Explicit, ReadCheck::On)?);
   // the base address; see Prediction; see Checking reads
   ```
+
+  `new` returns a `Result`: a model that cannot be built (overlapping
+  addresses, reset values of the wrong number, references a type cannot
+  take) is a `BuildError`, which `?` makes the test's build error.
 
   Three settings remain once the bus's concerns are the bus side's, so
   they are arguments rather than a struct of settings; the two choices
@@ -646,8 +766,9 @@ Decided:
   Absolute addresses and the address table are computed once, as the
   model is built; nothing changes after, so there is no `lock_model` and
   no `set_base_addr`.
-- The root block makes one shared object that every node holds by `Rc`:
-  the settings and the address table (fixed once built). It holds no
+- The root block makes the model's address map (`AddressMap`), which
+  every node holds by `Rc`: the base address, the settings, the address
+  table (fixed once built) and the subscribers connected. It holds no
   connection to the bus: an access is given the sequencer it goes
   through (see [Access through the bus](#access-through-the-bus)).
 - The model holds nothing of the bus: no bus width, endianness or byte
@@ -663,14 +784,13 @@ already publishes for tests
 ([A protocol's methods from a test](design.md#a-protocols-methods-from-a-test)):
 
 ```rust
-/// One access: the model's request to a front door, or a transfer a subscriber observed
+/// The model's request to a front door: a whole register
 pub struct RalAccess<'a> {
-    pub addr: u64,                       // front door: the register's address; observed: the transfer's
+    pub addr: u64,                       // the register's address
     pub direction: Direction,            // Read | Write
-    pub n_bytes: usize,                  // front door: the register's size; observed: the transfer's
+    pub n_bytes: usize,                  // the register's size
     pub data: &'a mut [u64],             // least significant word first: given for a write, filled in for a read
-    pub byte_enable: Option<&'a [u64]>,  // one bit per byte; None: all (always None for a front door)
-    pub status: Status,                  // written by the VIP: the response, or what the monitor saw
+    pub status: Status,                  // written by the VIP: the response
 }
 
 pub trait RalFrontdoor: Sequencer {
@@ -684,10 +804,10 @@ impl RalFrontdoor for ApbSequencer {
     async fn ral_access(sequencer: &SequencerHandle<Self>, access: &mut RalAccess<'_>) -> Result<(), TestError> {
         let mut bfm = ApbBfm::new(sequencer);
         let mut status = Status::Ok;
-        for mut beat in access.beats(4) {                      // the framework's helper: 4-byte transfers
+        for mut beat in access.beats::<u32, u8>(4) {           // the framework's helper: 4-byte transfers, data u32, strobes u8
             match beat.direction() {
-                Direction::Write => status |= bfm.write(beat.addr() as u32, beat.data()[0] as u32).await?.status(),
-                Direction::Read  => { let r = bfm.read(beat.addr() as u32).await?; beat.set_data(&[r.data as u64]); status |= r.status(); }
+                Direction::Write => status |= bfm.write(beat.addr() as u32, beat.data(), beat.byte_enable()).await?.status(),
+                Direction::Read  => { let r = bfm.read(beat.addr() as u32).await?; beat.set_data(r.data); status |= r.status(); }
             }
         }
         access.status = status;
@@ -704,10 +824,22 @@ HwResetSequence::new(&model).start(&apb_seqr).await?;
 - The model passes a whole register: its address, width and data. The
   VIP splits it into transfers as its bus does (its width from its
   configuration, its endianness, single transfers or a burst) and
-  assembles a read. Helpers of the framework split the words into beats
-  and put them back (`beats(n_bytes)`), in `u64` words, so a VIP writes
-  no bit slicing: a primitive type is an `as` away, and a `bnum`
-  integer is converted by `from_words` / `to_words`. These are functions of the
+  assembles a read. The framework's helper splits the words into beats
+  and puts them back, typed as the VIP's data and byte enables
+  (`beats::<V, E>(n_bytes)`: `beat.data() -> V`, `beat.set_data(V)`,
+  `beat.byte_enable() -> E`, any `RalValue`s: `u32` and `u8` for APB,
+  `U1024` and `u128` for AXI), so a VIP writes no bit slicing and no
+  conversion. The byte enables are the beat's bytes in the register: all
+  but in a last beat the register does not fill (a 6-byte register's
+  second 4-byte beat, `0b0011`), so a VIP with strobes writes none of its
+  own. Returned as beats rather than an array of (address, data, byte
+  enables): a read's data is set back in its beat, and an array would be
+  allocated per access. `n_bytes`, the bus's width, is given apart from `V`, since
+  a VIP may keep one type for every configured width (AXI's `U1024`);
+  any width up to `V`'s, the beats crossing words where they must. For
+  an observed access, `RalObserved::new` converts the VIP's data; words
+  a VIP assembles itself (a burst's beats) are converted by `from_words` /
+  `to_words`. These are functions of the
   crate, with wrappers as default methods of `RalFrontdoor` and
   `RalSubscriber` (`Self::from_words(..)`), so a VIP calls them from
   where it implements either. No trait for the VIP's data types: a
@@ -736,10 +868,10 @@ Decided:
 
 - The VIP writes its own subscriber, as rggen-sample-testbench's
   `env_ral_monitor` holds the model and predicts in `write` with the
-  adapter's `bus2reg`. Verald generates its frame: the component attribute
-  `ral_subscriber` adds the model's reference, the `Subscriber`
-  implementation and the calls to the model's prediction, and the VIP
-  writes only the conversion. It is a passive component, so the
+  adapter's `bus2reg`. Verald generates its frame: the attribute
+  `#[ral_subscriber]`, beside `#[component(subscriber)]`, adds the
+  `Subscriber` implementation and the calls to the model's prediction,
+  and the VIP writes only the conversion. It is a passive component, so the
   conversion is called with `&self` inside the monitor's `write`, and the
   VIP's own monitor, which samples signals in its `run`, is not borrowed.
   The conversion is on the monitoring side rather than on the item: it may
@@ -748,7 +880,8 @@ Decided:
 
   ```rust
   // the VIP
-  #[component(ral_subscriber(item = AxiItem))]
+  #[component(subscriber)]
+  #[ral_subscriber]
   pub struct AxiRalSubscriber<M: RalModel> {     // the model's type is a type parameter
       #[context]
       context: InstanceContext<AxiConfig>,
@@ -756,72 +889,102 @@ Decided:
       model: RalModelRef<M>,                     // the frame's reference to the model, unconnected at first
   }
 
+  #[component(subscriber, passive)]
+  #[ral_subscriber]
+  impl<M: RalModel> Component for AxiRalSubscriber<M> {
+      type Context = InstanceContext<AxiConfig>;
+      fn build(scope: &Scope, context: Self::Context) -> Result<Self, TestError> {
+          scope.reset("rst")?;                     // the reset its mirrors follow
+          Ok(AxiRalSubscriber { context, model: RalModelRef::new() })
+      }
+  }
+
   impl<M: RalModel> RalSubscriber for AxiRalSubscriber<M> {
-      /// gives each transfer of the item that may be a register access
-      fn convert(&self, item: &AxiItem, out: &mut impl FnMut(&RalAccess<'_>)) {
-          for beat in item.beats(self.context.config()) {
-              let words = Self::to_words(&beat.data);
-              out(&RalAccess::observed(beat.addr, &words, beat.n_bytes, Some(&beat.strobe_words), beat.direction, beat.status));
-          }
+      type Item = AxiItem;                       // the monitor's item
+      /// the transfers of the item that may be register accesses
+      fn convert(&self, item: &AxiItem) -> Vec<RalObserved> {
+          // an incrementing burst's bytes are contiguous: one transfer
+          vec![RalObserved {
+              addr: item.addr,
+              direction: item.direction,
+              n_bytes: item.n_bytes(),
+              data: item.words(),                  // the VIP's: its beats' data, by address
+              byte_enable: item.strobe_bytes(),    // the VIP's: a byte per data word
+              status: item.status(),
+          }]
       }
   }
 
   // the env's build
   let sub = scope.create_instance::<AxiRalSubscriber<Block0>>("ral_subscriber", context)?;
-  sub.connect_model(&model);                     // generated by the frame
+  sub.connect_model(&model)?;                    // generated by the frame
   axi.monitor().analysis_port().connect(&sub, ());
   ```
 
+  - `#[ral_subscriber]` is the register model's own attribute (its
+    macros crate's), so `verald-tb-macros` knows nothing of the model:
+    `#[component(subscriber)]` makes the component, `#[ral_subscriber]`
+    adds the frame, on the struct (the `Subscriber` impl and
+    `connect_model`) and on the `impl Component` (the reset and the
+    unbound check below). A struct not `#[component(subscriber)]` does
+    not compile (without `#[component]`, its traits are missing; of
+    another kind, a constant `connect_model` evaluates fails).
+  - The item is `RalSubscriber::Item`, given once: the frame implements
+    `Subscriber<<Self as RalSubscriber>::Item>`.
   - The VIP declares the model's field, marked `#[ral_model]`: an
     attribute cannot add fields, since the user's `build` writes the
     struct literal (as with a driver's `seq_item_port`).
   - The model's type is the subscriber's type parameter, so prediction
     is called with no `dyn`.
   - `connect_model` also tells the model that a subscriber is connected,
-    for the checks of the way of predicting (see below).
+    for the checks of the way of predicting (see below): it returns the
+    error of a model predicting automatically, and of a second model.
   - A model left unconnected is found before the run phase, as an unbound
-    sequencer handle is.
+    sequencer handle is (`unbound handles: `env.sub.model``).
+  - It reports through the `RunContext` `write` is given (see
+    [Receiving from an analysis port](design.md#receiving-from-an-analysis-port)),
+    so the reference holds no path.
   - The VIP writes only `convert`.
   The monitor stays the VIP's; nothing samples signals for the model. The
   subscriber predicts synchronously in the monitor's `write`, and reports
-  through its path an error response, and an access matching no
-  register if its configuration says so. Reporting is the subscriber's:
-  the model only says what an access matched.
-- The subscriber's settings come through its configuration, as every
-  setting does ([Configuration and
-  callbacks](design.md#configuration-and-callbacks)): Verald gives a
-  struct of them, which the VIP's configuration holds, and the frame
-  reads it through a trait:
+  through its path, as warnings, an error response (the bus's answer,
+  which a test may provoke) and an access matching no register if the
+  env says so. A read check's mismatch is reported
+  at the register, as with `model.predict`. Reporting is the
+  subscriber's: the model only says what an access matched.
+- The subscriber's settings are the env's: what is worth reporting
+  depends on what the env connects (two models on one bus each see the
+  other's accesses as matching no register), not on the VIP. The frame
+  generates a method per setting beside `connect_model`, which the env
+  calls on the instance in its `build`:
 
   ```rust
-  // Verald
-  #[derive(Clone)]
-  pub struct RalSubscriberConfig {
-      pub report_unmatched: bool,   // an access matching no register; true by default
-  }
-  pub trait HasRalSubscriberConfig { fn ral(&self) -> &RalSubscriberConfig; }
-
-  // the VIP
-  pub struct AxiConfig { pub ral: RalSubscriberConfig, .. }
-  impl HasRalSubscriberConfig for AxiConfig { fn ral(&self) -> &RalSubscriberConfig { &self.ral } }
-
-  // a spec's pre_build
-  config.env.axi.ral.report_unmatched = false;
+  let sub = scope.create_instance::<AxiRalSubscriber<Block0>>("ral_subscriber", context)?;
+  sub.connect_model(&model)?;
+  sub.report_unmatched(false);   // an access matching no register; on by default
   ```
 
-  The frame reads `self.context.config().ral()`; settings added later
-  go in the struct, changing no VIP. They are plain fields, not `Knob`s:
-  nothing needs them changed during the run.
+  Each subscriber has its own settings, kept in its `RalModelRef` (a
+  `Cell`, set with `&self` as `connect_model` is), so the VIP writes
+  nothing for them and a setting added later changes no VIP. Not in the
+  VIP's configuration: a configuration type would hold one set for every
+  subscriber made with it, and the VIP would write a trait's impl for
+  each.
 - The subscriber's reset hook resets the model's mirrors (`model.reset()`),
   as rggen-sample-testbench's `env_ral_monitor` does from its
   `run_phase`; a passive component gets resets through [Resets of
-  components](design.md#resets-of-components).
+  components](design.md#resets-of-components), following the reset its
+  `build` names. The frame writes the hook; a `reset` the VIP writes in
+  the same impl is called after the model's.
 - The predictor looks the address up in the root's address table; for an
   indirect register, by the index fields' mirrored values at that moment,
   which the same predictor keeps in observed order. A transfer covers
   `n_bytes` bytes from its address, so the predictor finds which bytes of
   which register it writes or reads with no bus width of its own; a
-  register wider than the transfers is predicted part by part.
+  register wider than the transfers is predicted part by part, and a
+  transfer covering several registers predicts each. A register's byte
+  `b` is at its address plus `b`, its least significant byte first
+  (little-endian), as a transfer's data words are.
 - **Checking reads**: whether reads are checked against the mirror is one
   setting of the model, `ReadCheck::On | Off` (UVM's
   `set_check_on_read`), not chosen per call, so there is one `read` and
@@ -841,7 +1004,7 @@ Decided:
   matched, `Predicted::Matched | Unmatched` (no register at the address,
   or, at an indirect registers' address, none whose enables hold or an
   index out of its array), and reports nothing of it: whether that is
-  worth a report is the caller's (the subscriber's configuration above).
+  worth a report is the caller's (the subscriber's setting above).
 - The way of predicting is chosen when the model is made, since whether a
   monitor is there is known statically:
   - `Prediction::Auto`: a read or write predicts from its own result when
@@ -901,37 +1064,41 @@ Decided: by use.
 | write or read a whole register | `reg.write_raw(&seqr, 0x1234)`, `reg.read_raw(&seqr)` | the register's `Raw` |
 | check reads against the mirror | every read, with `ReadCheck::On` | none passed; a mismatch is reported |
 | use predicted values (scoreboards, reference models) | `reg.get().field`, `reg.get_raw()` | the field's type, `Raw`: compared with an item's data as they are |
-| predict from a user's own monitor | `model.predict(&access)` | `RalAccess`, its data in `u64` words |
+| predict from a user's own monitor | `model.predict(&observed)` | `RalObserved`, from the item's data (`RalObserved::new`) |
 | support RAL in a VIP: access | `RalFrontdoor` on the sequencer | `RalAccess`: the register's address, width and `u64` words, split into the VIP's own types by the framework's helpers |
-| support RAL in a VIP: prediction | a subscriber of the VIP's, `#[component(ral_subscriber(..))]` implementing `RalSubscriber::convert` | `RalAccess`, its data in `u64` words (`as`, or `to_words` for a `bnum` integer) |
+| support RAL in a VIP: prediction | a subscriber of the VIP's, `#[component(subscriber)]` and `#[ral_subscriber]`, implementing `RalSubscriber::convert` | `RalObserved`, from the item's data (`RalObserved::new`, or `to_words` for words the VIP assembles) |
 | define a model | the macros | reset values in the field's type; offsets `u64`; array sizes `usize` |
 | build a model | `Block0::new(base_addr, prediction, read_check)` | base address `u64`, `Prediction`, `ReadCheck` |
 
 - A register's and a field's type is the smallest primitive holding its
   width: `bool` (fields of one bit), `u8`, `u16`, `u32`, `u64`, `u128`,
-  and beyond 128 bits `bnum`'s `U256` .. (the next one up, as a signal
-  is held). Sequences and scoreboards use plain integers.
-- Between the model and the bus (a front-door access, through the
-  connection; a prediction, through the address table), past the
-  type-erased boundaries, values travel as a borrowed slice of `u64`
-  words, the least significant first (`&[u64]`). There is no widest
-  register or bus: a register's scratch words are a fixed-size array on
-  the stack, sized by its width, and nothing is allocated. The words' unit is not
-  the bus's: the VIP splits them into its transfers.
+  and for a register beyond 128 bits `bnum`'s `U256` .. (the next one up,
+  as a signal is held). A field is up to 128 bits wide: a wider one is
+  rejected by the macro (and by the build, for a hand-written register),
+  and is declared as several fields. Sequences and scoreboards use plain integers.
+- Between the model and the bus, past the type-erased boundaries, values
+  travel as `u64` words, the least significant first. There is no widest
+  register or bus. A front-door access borrows them (`&mut [u64]`): a
+  register's scratch words are a fixed-size array on the stack, sized by
+  its width, and nothing is allocated. An observed transfer owns them
+  (`RalObserved`'s `Vec<u64>`): its size is the item's, which the model
+  does not know, so there is nothing of the model's to borrow; prediction
+  reads them borrowed. The words' unit is not the bus's: the VIP splits
+  them into its transfers.
 - The conversions are the framework's; users write none:
 
   ```text
   access:   value struct -to_raw-> Raw -RalValue-> [u64; K] -> RalFrontdoor (the VIP splits it with the helpers) -> [u64; K] -RalValue-> Raw -from_raw-> value struct
-  predict:  the VIP's data -as / to_words-> &[u64] -placed by address and n_bytes-> [u64; K] -RalValue-> Raw
+  predict:  the VIP's data -RalObserved::new / to_words-> Vec<u64> -placed by address and n_bytes-> [u64; K] -RalValue-> Raw
   ```
 
   | Conversion | Given by |
   |---|---|
   | value struct and `Raw` | the macros |
   | `Raw` and `u64` words (`RalValue`) | the framework, for `bool`, the integers and `bnum`'s integers |
-  | splitting a register's words into transfers, and back | the VIP, with the framework's helpers (`beats`) |
+  | splitting a register's words into transfers, and back | the VIP, with the framework's helper (`beats::<V, E>`), typed as its data and byte enables |
   | placing an observed transfer in a register (address, `n_bytes`, byte enables) | the framework |
-  | `u64` words and the VIP's data types | the VIP: `as` for a primitive, the framework's `from_words` / `to_words` for a `bnum` integer |
+  | `u64` words and the VIP's data types, for an observed access | the framework's `RalObserved::new`, or `from_words` / `to_words` for words the VIP assembles |
 
   Comparing values of different widths (an AXI item's `U1024` with a
   32-bit register's `u32`) is left to the scoreboard: it comes from the
@@ -998,11 +1165,68 @@ model working on RgGen's models:
 
 - Named `HwResetSequence` and `BitBashSequence`.
 - hw_reset: after a reset, reads every register and checks it against its
-  reset value, checking it itself, whatever the model's `ReadCheck`.
-- bit_bash: writes each writable bit to 0 and 1 and reads it back.
-- They run on a whole model, a block or a register. Registers or fields
-  are left out by type, not by strings in a resource database (UVM's
-  `NO_REG_TESTS`, `NO_REG_HW_RESET_TEST`, ..).
+  reset value: the sequence itself with `ReadCheck::Off`, the model at the
+  read with `ReadCheck::On` (the sequence then reports nothing, so a
+  mismatch is reported once). `ReadCheck` being the model's, the sequence
+  reads it once, from its target's address map. The registers' mirrors
+  are reset first, as UVM's `model.reset()`.
+- bit_bash: writes each bit checked to 0 and 1 and reads it back, each
+  read checked against what the model predicts of the write (UVM's
+  `bash_kth_bit`, twice per bit), by `ReadCheck` as hw_reset's.
+- They run on a block, the whole model or a block in it
+  (`HwResetSequence::new(&model)`, `BitBashSequence::new(&model.block_1)`):
+  what a test runs them on, and what holds the model's settings
+  (`RalModel`, which every block implements). They hold it as a
+  `&dyn BlockView` (`RalModel + HasRegs`, to which `&model` coerces), so
+  they take no type parameter; `Block` is not dyn-compatible (`Mapped`
+  has constants).
+  Registers are left out by type, not by strings in a resource database
+  (UVM's `NO_REG_TESTS`, `NO_REG_HW_RESET_TEST`, ..):
+  `.skip::<Register5>()`, an indirect register's type leaving out its
+  every element. A field is left out by its type (`expected_read`
+  returning `None`) or by `volatile`.
+- tue's corrections (`tue_reg_hw_reset_seq`, `tue_reg_bit_bash_seq`) are
+  taken: a register with no readable field is left out with a warning
+  (UVM reads it); a field is checked as its type says rather than by an
+  access string, so an unreadable or a volatile field is not, nor are the
+  bits outside the fields (UVM bashes them as RO). bit_bash also leaves
+  out a read-only register (`rights = ro`): a write at its address
+  reaches another register (a write-only one sharing it).
+- They are the model's own types, not `Sequence`s of the core: each
+  register access is a sequence of its own on the sequencer, so the
+  built-in sequence needs none, and `start` takes the sequencer as an
+  access does. A mismatch and an error response are reported as errors
+  at the register and the sequence goes on (bit_bash with the next
+  register); a fatal error of an access is its `Err`.
+- They are written over a listing of the registers, their types erased,
+  as UVM's `get_registers` and `get_fields`, which a user's sequences
+  over every register use too: a test general over registers is a plain
+  loop, with values in words, as such a test treats them anyway. Typed
+  values stay with the registers' own API (`model.register_0.read(..)`).
+  - `HasRegs::regs(&self) -> Vec<&dyn RegView>`, in declaration order,
+    which the macros implement for blocks (external registers' models
+    included) and register files, pushing each member's, and the crate
+    for registers, indirect registers (their elements) and arrays.
+  - `RegView`, dyn-compatible, what `Register<R>` and an indirect
+    register's element are listed as: its name, address, width, rights,
+    mirror and reset value (in words), its fields, and its accesses
+    (`write(&dyn AnyFrontdoor, &[u64])`, `read`; an element's setting
+    its index fields first), each a boxed future (`LocalFuture`).
+  - `AnyFrontdoor`, a sequencer its type erased, to which `&seqr`
+    coerces. Inside, the access path is generic over a crate-internal
+    trait both it and `SequencerHandle<S>` implement, so the typed API
+    is unchanged and keeps its static dispatch.
+  - `FieldView`, a field as it was when asked: its name, place, reset
+    value, mirrored value, `volatile`, and its type's hooks already
+    called (`readable`, `writable`, `expected_read`), values as `u128`
+    (a field is at most 128 bits).
+  - `RegFields` names the fields' struct of a register type, by which
+    `skip` tells registers apart.
+  - Considered: a static visit (`visit_regs` with an async visitor and a
+    field visitor, no boxing, typed values); a test over every register
+    then is a visitor's struct holding its state, and converts the typed
+    values to words anyway. A box per access weighs nothing beside a bus
+    transfer.
 
 The access sequence (`uvm_reg_access_seq`) writes through the front door
 and reads through the back door, so it waits for the back door.
@@ -1028,9 +1252,6 @@ To be decided:
 - How rggen's custom takes its read and write actions and write-once
   (type parameters or otherwise; not `new`'s arguments), when rggen's
   crate is written.
-- `RefError`'s details, and whether the build reports the first one or
-  all of them (all helps a generated model, whose errors come
-  together; weighed against the code it takes), when implementing.
 
 ## Decisions and rejected alternatives
 
@@ -1049,7 +1270,7 @@ To be decided:
   connected**: a monitor's presence is static, and a fixed choice makes
   both mistakes (predicting twice, never predicting) errors.
 - **External registers as a type parameter rather than a
-  `Box<dyn Mapped>`**: the integrated model's registers are
+  `Box<dyn Block>`**: the integrated model's registers are
   reached typed, with no downcast.
 - **The connection as a trait on the sequencer rather than on a proxy
   type for RAL**: the access makes the VIP's existing BFM, so the model
@@ -1067,10 +1288,18 @@ To be decided:
 - **The bus side splitting a register into transfers rather than the
   model** (UVM's map, by the bus width, endianness and byte addressing):
   the model knows nothing of the bus, and a VIP may use bursts.
-- **One type, `RalAccess`, for a front door's request and an observed
-  transfer, rather than one each** (with the VIP's address and data types
-  as parameters): one thing to learn; the VIP's types meet it only through
-  the helpers.
+- **A type each for a front door's request (`RalAccess`, borrowing) and
+  an observed transfer (`RalObserved`, owning), rather than one** (decided
+  the other way first): a request's size is the model's, which lends its
+  words, and the VIP fills a read in place; an observed transfer's size is
+  the item's, so its words are its own, and `convert` returns them
+  (`Vec<RalObserved>`) rather than giving each to a callback the VIP
+  calls with words of its own on its stack. One owning type for both
+  would allocate at every front-door access. `RalObserved`'s byte enables
+  are a `Vec`, empty for every byte enabled, rather than an `Option`.
+  Usually one per item: an incrementing burst's bytes are contiguous,
+  and a transfer covering several registers predicts each; several for
+  what is not contiguous (a wrapping or fixed burst).
 - **`u64` words between the model and the bus rather than a word of a
   maximum width chosen by Cargo features** (as UVM's
   `UVM_REG_DATA_WIDTH`), **an enum of a small and a big word, or a type
@@ -1096,6 +1325,22 @@ To be decided:
   `&self`; a wrapper could only forward to them. Types are still shared
   per access type, not generated per field (`Reg0Field0`). The base is
   one argument of `new`, not its parts, so adding to it changes no type.
+- **Field types generic over their value type, given by the macro,
+  rather than one type for every width with `get()` returning a fixed
+  `u128` or generic over the type asked for** (`get::<u8>()`): a field's
+  `get()` and its hooks are typed by its width, with no cast or type
+  annotation; what it costs is one type parameter in every field type.
+  References, whose fields' widths a type does not know, stay type-erased
+  (`AnyFieldRef`) until the type keeps one, typed, in a `BoundRef<V>`,
+  checked at the build, so a mismatch is never found during an access.
+- **A build's first error returned at once, not every error
+  collected**: collecting would help a generated model, whose errors come
+  together, but takes code at each step to go on past an error.
+- **Fields up to 128 bits, registers of any width**: UVM's fields are
+  up to `UVM_REG_DATA_WIDTH` (64 by default) and wider ones are rare; so a
+  field's value type, its reset value and a reference's values are all
+  primitives (`u128` at most), and only a register's `Raw` and the bus's
+  data need `bnum`.
 - **`ref` rather than keys of each field type's own**: a procedural
   macro cannot be extended from another crate.
 - **Behaviour in types, each implementing its own, rather than a
@@ -1110,7 +1355,7 @@ To be decided:
   (`index[0]`, a field's own index): fields and registers know their
   indices, any mapping can be implemented, the paths are plain Rust with
   constants, and RgGen's rule stays its types'.
-- **Binding with `&self` (`set_refs`) into the types' own `RefSlot`s
+- **Binding with `&self` (`set_refs`) into the types' own `BoundRef`s
   (`OnceCell`) rather than `bind(&mut self)` with the references gathered first
   (`collect` / `apply`), nodes as `Rc` handles with `RefCell`, or a
   `LazyCell` resolving at first use**: the block's code stays one call,

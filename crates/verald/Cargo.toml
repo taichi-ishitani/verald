@@ -13,13 +13,15 @@ verald-assertion = { workspace = true, optional = true }
 verald-host.workspace = true
 verald-random = { workspace = true, optional = true }
 verald-tb-core = { workspace = true, optional = true }
+verald-tb-ral = { workspace = true, optional = true }
 verald-tb-runtime = { workspace = true, optional = true }
 
 [features]
 default = ["tb", "random", "assertion"]
 # Assertions: SVA-like properties evaluated by the component.
 assertion = ["dep:verald-assertion"]
-# The UVM-style testbench: the runtime and the methodology.
-tb = ["dep:verald-tb-core", "dep:verald-tb-runtime", "random"]
+# The UVM-style testbench: the runtime, the methodology and the register
+# model.
+tb = ["dep:verald-tb-core", "dep:verald-tb-ral", "dep:verald-tb-runtime", "random"]
 # Constrained random.
 random = ["dep:verald-random", "verald-random/veryl"]

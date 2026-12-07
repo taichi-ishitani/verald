@@ -4,7 +4,8 @@
 //! repository for the design.
 //!
 //! - [`host`], the layer over Veryl's host API, shared by the parts;
-//! - [`tb`], the UVM-style testbench (`tb::runtime`, `tb::core`);
+//! - [`tb`], the UVM-style testbench (`tb::runtime`, `tb::core`, and the
+//!   register model, `tb::ral`);
 //! - [`random`], constrained random;
 //! - [`assertion`], assertions.
 //!
@@ -34,6 +35,7 @@ pub use verald_assertion as assertion;
 #[cfg(feature = "tb")]
 pub mod tb {
     pub use verald_tb_core as core;
+    pub use verald_tb_ral as ral;
     pub use verald_tb_runtime as runtime;
 }
 
@@ -49,6 +51,8 @@ pub mod prelude {
     };
     #[cfg(feature = "tb")]
     pub use verald_tb_core::prelude::*;
+    #[cfg(feature = "tb")]
+    pub use verald_tb_ral::prelude::*;
     #[cfg(feature = "tb")]
     pub use verald_tb_runtime::prelude::*;
 }

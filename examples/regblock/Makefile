@@ -7,7 +7,7 @@
 #   make ARGS="--runtime-arg=ROUNDS=4 --runtime-arg=VERALD_LOG_LEVEL=debug"
 #                         with more runtime arguments
 
-TESTS := BasicTest ReverseTest RandomTest DirectTest
+TESTS := BasicTest ReverseTest RandomTest DirectTest RalTest HwResetTest BitBashTest
 VERYL ?= veryl +local
 
 .PHONY: all clean $(TESTS)
