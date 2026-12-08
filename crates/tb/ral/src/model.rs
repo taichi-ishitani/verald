@@ -310,6 +310,9 @@ pub struct Placement<'a> {
     /// The enclosing register files' indices, each `(index, dimension)`,
     /// every level's, outermost first.
     regfile_indices: Vec<(usize, usize)>,
+    /// The number of `regfile_indices` each enclosing register file has,
+    /// outermost first: 0 for one not arrayed.
+    regfile_levels: Vec<usize>,
     /// The node's own indices, if it is an element of an array.
     indices: Vec<(usize, usize)>,
     /// The bytes of an external register's region, if the node is placed
@@ -342,6 +345,10 @@ impl<'a> Placement<'a> {
         &self.regfile_indices
     }
 
+    pub fn regfile_levels(&self) -> &[usize] {
+        &self.regfile_levels
+    }
+
     pub fn indices(&self) -> &[(usize, usize)] {
         &self.indices
     }
@@ -367,6 +374,7 @@ impl<'a> Placement<'a> {
             offset,
             path: Rc::from(self.child_path(name)),
             regfile_indices: self.regfile_indices.clone(),
+            regfile_levels: self.regfile_levels.clone(),
             indices: Vec::new(),
             region: None,
         }
@@ -405,6 +413,7 @@ impl<'a> Placement<'a> {
             offset,
             path: Rc::from(path),
             regfile_indices: self.regfile_indices.clone(),
+            regfile_levels: self.regfile_levels.clone(),
             indices: indices.iter().copied().zip(dims.iter().copied()).collect(),
             region: None,
         }
@@ -415,6 +424,8 @@ impl<'a> Placement<'a> {
     pub fn enter_regfile(&self) -> Placement<'a> {
         let mut regfile_indices = self.regfile_indices.clone();
         regfile_indices.extend_from_slice(&self.indices);
+        let mut regfile_levels = self.regfile_levels.clone();
+        regfile_levels.push(self.indices.len());
         Placement {
             map: self.map,
             table: self.table,
@@ -422,6 +433,7 @@ impl<'a> Placement<'a> {
             offset: self.offset,
             path: self.path.clone(),
             regfile_indices,
+            regfile_levels,
             indices: Vec::new(),
             region: None,
         }
@@ -437,6 +449,7 @@ impl<'a> Placement<'a> {
             offset: self.offset,
             path: self.path.clone(),
             regfile_indices: Vec::new(),
+            regfile_levels: Vec::new(),
             indices: Vec::new(),
             region: None,
         }
@@ -580,6 +593,7 @@ pub fn build_root<T>(
         offset: 0,
         path: Rc::from(""),
         regfile_indices: Vec::new(),
+        regfile_levels: Vec::new(),
         indices: Vec::new(),
         region: None,
     };

@@ -58,6 +58,8 @@ pub struct RegBase {
     width: usize,
     rights: Rights,
     regfile_indices: Box<[usize]>,
+    /// The number of `regfile_indices` each enclosing register file has.
+    regfile_levels: Box<[usize]>,
     indices: Box<[usize]>,
     mirror: RefCell<Box<[u64]>>,
     reset: RefCell<Box<[u64]>>,
@@ -96,6 +98,20 @@ impl RegBase {
     /// The enclosing register files' indices, outermost first.
     pub fn regfile_indices(&self) -> &[usize] {
         &self.regfile_indices
+    }
+
+    /// The enclosing register files' indices, a slice per register file
+    /// (empty for one not arrayed), outermost first.
+    pub fn regfile_levels(&self) -> Vec<&[usize]> {
+        let mut rest = &self.regfile_indices[..];
+        self.regfile_levels
+            .iter()
+            .map(|&n| {
+                let (level, after) = rest.split_at(n);
+                rest = after;
+                level
+            })
+            .collect()
     }
 
     pub(crate) fn mirror(&self) -> Ref<'_, Box<[u64]>> {
@@ -399,6 +415,7 @@ impl<R: Reg> RegInner<R> {
             width: R::WIDTH,
             rights: R::RIGHTS,
             regfile_indices: at.regfile_indices().iter().map(|(i, _)| *i).collect(),
+            regfile_levels: at.regfile_levels().into(),
             indices: indices.iter().map(|(i, _)| *i).collect(),
             mirror: RefCell::new(vec![0; words].into()),
             reset: RefCell::new(vec![0; words].into()),

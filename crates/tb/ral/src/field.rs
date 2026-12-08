@@ -77,6 +77,19 @@ impl FieldBase {
         self.reg.regfile_indices()
     }
 
+    /// Its indices at each level of its path from its block, outermost
+    /// first: a slice per enclosing register file, its register's, its own
+    /// (each empty where that level is not arrayed). A field and the field
+    /// it refers to, both from the same block, compare their places by it
+    /// (`register_file_2[1].register_0[0][2].bit_field_1[3]` is `[[1],
+    /// [0, 2], [3]]`).
+    pub fn path_indices(&self) -> Vec<&[usize]> {
+        let mut levels = self.reg.regfile_levels();
+        levels.push(self.reg.indices());
+        levels.push(self.index.as_slice());
+        levels
+    }
+
     /// Its register's path in the model.
     pub fn register_name(&self) -> &str {
         self.reg.name()

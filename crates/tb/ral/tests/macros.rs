@@ -51,6 +51,19 @@ pub struct Top {
     pub inner: Inner,
 }
 
+/// A register file not arrayed between arrayed ones.
+#[regfile]
+pub struct Mid {
+    #[addrmap(0x0)]
+    pub file: File,
+}
+
+#[block]
+pub struct Nested {
+    #[addrmap(0x0, array = [2])]
+    pub mid: Mid,
+}
+
 #[test]
 fn sizes_are_the_furthest_member_s_end() {
     assert_eq!(<Element as Mapped>::SIZE, 2);
@@ -103,4 +116,29 @@ fn resets_are_flattened_over_every_level() {
     // (file, element, nibble) = (1, 0, *): 4, 5
     assert_eq!(m.file[1].element[0].get_raw(), 0x0504);
     assert_eq!(m.file[0].element[1].get_raw(), 0x0302);
+}
+
+#[test]
+fn path_indices_are_per_level() {
+    let m = Top::new(0, Prediction::Auto, ReadCheck::On).unwrap();
+    let empty: &[usize] = &[];
+    assert_eq!(
+        m.file[1].element[0].nibble[1].base().path_indices(),
+        [&[1][..], &[0], &[1]]
+    );
+    assert_eq!(
+        m.file[1].wide.flag.base().path_indices(),
+        [&[1][..], empty, empty]
+    );
+    // a block's members from that block
+    assert_eq!(
+        m.inner.cell[1][2].nibble[0].base().path_indices(),
+        [&[1, 2][..], &[0]]
+    );
+    // a level not arrayed is empty
+    let n = Nested::new(0, Prediction::Auto, ReadCheck::On).unwrap();
+    assert_eq!(
+        n.mid[1].file.element[0].nibble[1].base().path_indices(),
+        [&[1][..], empty, &[0], &[1]]
+    );
 }

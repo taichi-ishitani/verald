@@ -708,7 +708,15 @@ self.register_file_0.bind_refs(self)?;   // calls register_5.bind_refs(top)
   element of the same index where both are arrayed, every element to the
   one field where only the referring side is) is its types' (rggen's
   crate), from their own indices and the referred array; Verald has no
-  rule of its own for it.
+  rule of its own for it. It gives what a rule needs: a field's indices
+  at each level of its path from its block (`FieldBase::path_indices`, a
+  slice per enclosing register file, its register's, its own, each empty
+  where that level is not arrayed), for the referring field and for each
+  element of a referred array alike. rggen's types take, where both paths
+  are as deep, the element whose indices at each level are empty or the
+  referring field's at that level, as rggen-sv-ral matches a name with or
+  without the referring element's indices; the levels the referring side
+  alone is arrayed at are passed over.
 - A model integrated as an external register cannot refer to its
   parent's fields (nor can it in rggen: it is another block).
 - References are bound in two steps of the build: every member is made
