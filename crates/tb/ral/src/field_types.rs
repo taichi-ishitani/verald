@@ -1,221 +1,279 @@
 //! UVM's standard access types, each a field type of its own, named by
 //! Rust's rules from UVM's access names (`RW` is `Rw`, `W1C` is `W1c`).
-//! They implement `FieldType` as a user's type does.
+//! They are declared as a user's type is: `#[field_type]`, and the hooks,
+//! each by the macros of the hooks it shares (`read_only!`,
+//! `clear_on_write!`, ..).
 //!
 //! A module of their own, not re-exported at the crate's root: `Rc` (RC)
 //! would meet `std::rc::Rc` in a glob import. A model names them through
 //! the module (`field_types::Rw`) or imports those it uses.
 
-use std::marker::PhantomData;
+use verald_tb_ral_macros::field_type;
 
-use crate::field::{FieldBase, FieldContext, FieldType};
+use crate::field::FieldType;
+use crate::hooks::WriteOnce;
 use crate::value::RalValue;
+use crate::{
+    clear_on_read, clear_on_write, read_only, set_on_read, set_on_write, toggle_on_write,
+    write_once, write_only,
+};
 
-/// Declares field types: the struct, generic over its value type, and its
-/// `FieldType` with the hooks given.
-macro_rules! field_types {
-    ($(
-        $(#[$doc:meta])*
-        $name:ident $(<state = $state:ty>)? { $($hooks:tt)* }
-    )*) => {$(
-        $(#[$doc])*
-        pub struct $name<V> {
-            base: FieldBase,
-            _value: PhantomData<V>,
-        }
+/// RW: read and written.
+#[field_type]
+pub struct Rw<V>;
 
-        impl<V: RalValue> FieldType for $name<V> {
-            type Value = V;
-            type State = field_types!(@state $($state)?);
-
-            fn new(base: FieldBase) -> Self {
-                $name { base, _value: PhantomData }
-            }
-
-            fn base(&self) -> &FieldBase {
-                &self.base
-            }
-
-            $($hooks)*
-        }
-    )*};
-    (@state) => { () };
-    (@state $state:ty) => { $state };
+impl<V: RalValue> FieldType for Rw<V> {
+    type Value = V;
+    type State = ();
 }
 
-/// The hooks of a field not writable: `writable` false.
-macro_rules! read_only {
-    () => {
-        fn writable(&self, _context: &FieldContext<Self::State>) -> bool {
-            false
-        }
-    };
+/// RO: read only; writes have no effect.
+#[field_type]
+pub struct Ro<V>;
+
+impl<V: RalValue> FieldType for Ro<V> {
+    type Value = V;
+    type State = ();
+    read_only!();
 }
 
-/// `readable` false.
-macro_rules! write_only {
-    () => {
-        fn readable(&self, _context: &FieldContext<Self::State>) -> bool {
-            false
-        }
-    };
+/// WO: written only; reads return no value of it.
+#[field_type]
+pub struct Wo<V>;
+
+impl<V: RalValue> FieldType for Wo<V> {
+    type Value = V;
+    type State = ();
+    write_only!();
 }
 
-/// A read clearing (`0`) or setting (`ones`) the field.
-macro_rules! on_read {
-    (clear) => {
-        fn predict_read(
-            &self,
-            _context: &mut FieldContext<Self::State>,
-            _current: V,
-            _read: V,
-        ) -> V {
-            V::zero()
-        }
-    };
-    (set) => {
-        fn predict_read(
-            &self,
-            context: &mut FieldContext<Self::State>,
-            _current: V,
-            _read: V,
-        ) -> V {
-            context.ones()
-        }
-    };
+/// RC: read only; a read clears it.
+#[field_type]
+pub struct Rc<V>;
+
+impl<V: RalValue> FieldType for Rc<V> {
+    type Value = V;
+    type State = ();
+    read_only!();
+    clear_on_read!();
 }
 
-/// A write acting by its value: `|current, written, ones| expr`, with its
-/// value of no effect (`zero` or `ones`), or `any` (none: any write acts).
-macro_rules! on_write {
-    (|$c:ident, $w:ident, $o:ident| $e:expr, $no_effect:ident) => {
-        fn predict_write(&self, context: &mut FieldContext<Self::State>, $c: V, $w: V) -> V {
-            let $o: V = context.ones();
-            let _ = (&$c, &$w, &$o);
-            $e
-        }
-        on_write!(@no_effect $no_effect);
-    };
-    (@no_effect zero) => {
-        fn no_effect(&self, _context: &FieldContext<Self::State>, _current: V) -> Option<V> {
-            Some(V::zero())
-        }
-    };
-    (@no_effect ones) => {
-        fn no_effect(&self, context: &FieldContext<Self::State>, _current: V) -> Option<V> {
-            Some(context.ones())
-        }
-    };
-    (@no_effect any) => {
-        fn no_effect(&self, _context: &FieldContext<Self::State>, _current: V) -> Option<V> {
-            None
-        }
-    };
+/// RS: read only; a read sets it.
+#[field_type]
+pub struct Rs<V>;
+
+impl<V: RalValue> FieldType for Rs<V> {
+    type Value = V;
+    type State = ();
+    read_only!();
+    set_on_read!();
 }
 
-/// The state of a field written once (`W1`, `WO1`): whether it has been
-/// written since the reset.
-#[derive(Default, Clone, Copy, Debug)]
-pub struct WriteOnce {
-    pub written: bool,
+/// WRC: written as is; a read clears it.
+#[field_type]
+pub struct Wrc<V>;
+
+impl<V: RalValue> FieldType for Wrc<V> {
+    type Value = V;
+    type State = ();
+    clear_on_read!();
 }
 
-/// The hooks of a field written once: the first write after a reset sets
-/// it, later writes have no effect.
-macro_rules! write_once {
-    () => {
-        fn writable(&self, context: &FieldContext<Self::State>) -> bool {
-            context.rights.writable() && !context.state.written
-        }
+/// WRS: written as is; a read sets it.
+#[field_type]
+pub struct Wrs<V>;
 
-        fn predict_write(
-            &self,
-            context: &mut FieldContext<Self::State>,
-            _current: V,
-            written: V,
-        ) -> V {
-            context.state.written = true;
-            written
-        }
-    };
+impl<V: RalValue> FieldType for Wrs<V> {
+    type Value = V;
+    type State = ();
+    set_on_read!();
 }
 
-field_types! {
-    /// RW: read and written.
-    Rw {}
+/// WC: a write clears it.
+#[field_type]
+pub struct Wc<V>;
 
-    /// RO: read only; writes have no effect.
-    Ro { read_only!(); }
+impl<V: RalValue> FieldType for Wc<V> {
+    type Value = V;
+    type State = ();
+    clear_on_write!(any);
+}
 
-    /// WO: written only; reads return no value of it.
-    Wo { write_only!(); }
+/// WS: a write sets it.
+#[field_type]
+pub struct Ws<V>;
 
-    /// RC: read only; a read clears it.
-    Rc { read_only!(); on_read!(clear); }
+impl<V: RalValue> FieldType for Ws<V> {
+    type Value = V;
+    type State = ();
+    set_on_write!(any);
+}
 
-    /// RS: read only; a read sets it.
-    Rs { read_only!(); on_read!(set); }
+/// WSRC: a write sets it, a read clears it.
+#[field_type]
+pub struct Wsrc<V>;
 
-    /// WRC: written as is; a read clears it.
-    Wrc { on_read!(clear); }
+impl<V: RalValue> FieldType for Wsrc<V> {
+    type Value = V;
+    type State = ();
+    set_on_write!(any);
+    clear_on_read!();
+}
 
-    /// WRS: written as is; a read sets it.
-    Wrs { on_read!(set); }
+/// WCRS: a write clears it, a read sets it.
+#[field_type]
+pub struct Wcrs<V>;
 
-    /// WC: a write clears it.
-    Wc { on_write!(|current, written, ones| V::zero(), any); }
+impl<V: RalValue> FieldType for Wcrs<V> {
+    type Value = V;
+    type State = ();
+    clear_on_write!(any);
+    set_on_read!();
+}
 
-    /// WS: a write sets it.
-    Ws { on_write!(|current, written, ones| ones, any); }
+/// W1C: a 1 written clears the bit.
+#[field_type]
+pub struct W1c<V>;
 
-    /// WSRC: a write sets it, a read clears it.
-    Wsrc { on_write!(|current, written, ones| ones, any); on_read!(clear); }
+impl<V: RalValue> FieldType for W1c<V> {
+    type Value = V;
+    type State = ();
+    clear_on_write!(1);
+}
 
-    /// WCRS: a write clears it, a read sets it.
-    Wcrs { on_write!(|current, written, ones| V::zero(), any); on_read!(set); }
+/// W1S: a 1 written sets the bit.
+#[field_type]
+pub struct W1s<V>;
 
-    /// W1C: a 1 written clears the bit.
-    W1c { on_write!(|current, written, ones| current & !written, zero); }
+impl<V: RalValue> FieldType for W1s<V> {
+    type Value = V;
+    type State = ();
+    set_on_write!(1);
+}
 
-    /// W1S: a 1 written sets the bit.
-    W1s { on_write!(|current, written, ones| current | written, zero); }
+/// W1T: a 1 written toggles the bit.
+#[field_type]
+pub struct W1t<V>;
 
-    /// W1T: a 1 written toggles the bit.
-    W1t { on_write!(|current, written, ones| current ^ written, zero); }
+impl<V: RalValue> FieldType for W1t<V> {
+    type Value = V;
+    type State = ();
+    toggle_on_write!(1);
+}
 
-    /// W0C: a 0 written clears the bit.
-    W0c { on_write!(|current, written, ones| current & written, ones); }
+/// W0C: a 0 written clears the bit.
+#[field_type]
+pub struct W0c<V>;
 
-    /// W0S: a 0 written sets the bit.
-    W0s { on_write!(|current, written, ones| current | (!written & ones), ones); }
+impl<V: RalValue> FieldType for W0c<V> {
+    type Value = V;
+    type State = ();
+    clear_on_write!(0);
+}
 
-    /// W0T: a 0 written toggles the bit.
-    W0t { on_write!(|current, written, ones| current ^ (!written & ones), ones); }
+/// W0S: a 0 written sets the bit.
+#[field_type]
+pub struct W0s<V>;
 
-    /// W1SRC: a 1 written sets the bit; a read clears it.
-    W1src { on_write!(|current, written, ones| current | written, zero); on_read!(clear); }
+impl<V: RalValue> FieldType for W0s<V> {
+    type Value = V;
+    type State = ();
+    set_on_write!(0);
+}
 
-    /// W1CRS: a 1 written clears the bit; a read sets it.
-    W1crs { on_write!(|current, written, ones| current & !written, zero); on_read!(set); }
+/// W0T: a 0 written toggles the bit.
+#[field_type]
+pub struct W0t<V>;
 
-    /// W0SRC: a 0 written sets the bit; a read clears it.
-    W0src {
-        on_write!(|current, written, ones| current | (!written & ones), ones);
-        on_read!(clear);
-    }
+impl<V: RalValue> FieldType for W0t<V> {
+    type Value = V;
+    type State = ();
+    toggle_on_write!(0);
+}
 
-    /// W0CRS: a 0 written clears the bit; a read sets it.
-    W0crs { on_write!(|current, written, ones| current & written, ones); on_read!(set); }
+/// W1SRC: a 1 written sets the bit; a read clears it.
+#[field_type]
+pub struct W1src<V>;
 
-    /// WOC: written only; a write clears it.
-    Woc { write_only!(); on_write!(|current, written, ones| V::zero(), any); }
+impl<V: RalValue> FieldType for W1src<V> {
+    type Value = V;
+    type State = ();
+    set_on_write!(1);
+    clear_on_read!();
+}
 
-    /// WOS: written only; a write sets it.
-    Wos { write_only!(); on_write!(|current, written, ones| ones, any); }
+/// W1CRS: a 1 written clears the bit; a read sets it.
+#[field_type]
+pub struct W1crs<V>;
 
-    /// W1: the first write after a reset sets it; read.
-    W1<state = WriteOnce> { write_once!(); }
+impl<V: RalValue> FieldType for W1crs<V> {
+    type Value = V;
+    type State = ();
+    clear_on_write!(1);
+    set_on_read!();
+}
 
-    /// WO1: the first write after a reset sets it; written only.
-    Wo1<state = WriteOnce> { write_once!(); write_only!(); }
+/// W0SRC: a 0 written sets the bit; a read clears it.
+#[field_type]
+pub struct W0src<V>;
+
+impl<V: RalValue> FieldType for W0src<V> {
+    type Value = V;
+    type State = ();
+    set_on_write!(0);
+    clear_on_read!();
+}
+
+/// W0CRS: a 0 written clears the bit; a read sets it.
+#[field_type]
+pub struct W0crs<V>;
+
+impl<V: RalValue> FieldType for W0crs<V> {
+    type Value = V;
+    type State = ();
+    clear_on_write!(0);
+    set_on_read!();
+}
+
+/// WOC: written only; a write clears it.
+#[field_type]
+pub struct Woc<V>;
+
+impl<V: RalValue> FieldType for Woc<V> {
+    type Value = V;
+    type State = ();
+    clear_on_write!(any);
+    write_only!();
+}
+
+/// WOS: written only; a write sets it.
+#[field_type]
+pub struct Wos<V>;
+
+impl<V: RalValue> FieldType for Wos<V> {
+    type Value = V;
+    type State = ();
+    set_on_write!(any);
+    write_only!();
+}
+
+/// W1: the first write after a reset sets it; read.
+#[field_type]
+pub struct W1<V>;
+
+impl<V: RalValue> FieldType for W1<V> {
+    type Value = V;
+    type State = WriteOnce;
+    write_once!();
+}
+
+/// WO1: the first write after a reset sets it; written only.
+#[field_type]
+pub struct Wo1<V>;
+
+impl<V: RalValue> FieldType for Wo1<V> {
+    type Value = V;
+    type State = WriteOnce;
+    write_once!();
+    write_only!();
 }

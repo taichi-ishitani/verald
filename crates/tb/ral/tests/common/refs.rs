@@ -2,34 +2,19 @@
 //! referring to fields of the block, from a register and from a register
 //! file, and two indirect registers sharing an address.
 
-use std::marker::PhantomData;
-
 use verald_tb_ral::field_types::*;
 use verald_tb_ral::*;
 
 /// RgGen's RWE: writable while its mode field is 1. An arrayed one takes
 /// the mode of its own index from an arrayed reference.
+#[field_type]
 pub struct Rwe<V> {
-    base: FieldBase,
     mode: BoundRef<bool>,
-    _value: PhantomData<V>,
 }
 
 impl<V: RalValue> FieldType for Rwe<V> {
     type Value = V;
     type State = ();
-
-    fn new(base: FieldBase) -> Self {
-        Rwe {
-            base,
-            mode: BoundRef::new(),
-            _value: PhantomData,
-        }
-    }
-
-    fn base(&self) -> &FieldBase {
-        &self.base
-    }
 
     fn set_refs(&self, refs: &[RefArg]) -> Result<(), RefError> {
         RefError::expect_count(refs, 1)?;

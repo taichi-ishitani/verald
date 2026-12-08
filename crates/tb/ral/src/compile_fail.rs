@@ -283,3 +283,82 @@
 //! let connect: fn(&Sub<Top>, &Rc<Top>) -> Result<(), verald_tb_runtime::TestError> =
 //!     Sub::<Top>::connect_model;
 //! ```
+//!
+//! A field type declared with `#[field_type]` compiles: generic over its
+//! value type alone, with members of its own or none.
+//!
+//! ```
+//! # use verald_tb_ral::*;
+//! #[field_type]
+//! pub struct Plain<V>;
+//! impl<V: RalValue> FieldType for Plain<V> {
+//!     type Value = V;
+//!     type State = ();
+//! }
+//! #[field_type]
+//! pub struct Guarded<V> {
+//!     mode: BoundRef<bool>,
+//! }
+//! impl<V: RalValue> FieldType for Guarded<V> {
+//!     type Value = V;
+//!     type State = ();
+//!     fn writable(&self, context: &FieldContext<()>) -> bool {
+//!         context.rights.writable() && self.mode.get().get()
+//!     }
+//! }
+//! #[reg_type]
+//! pub struct Kind;
+//! impl RegType for Kind {}
+//! ```
+//!
+//! Settings after the value type, a constant or a type, used by the hooks
+//! alone.
+//!
+//! ```
+//! # use verald_tb_ral::*;
+//! pub trait Action { const CLEAR: bool; }
+//! pub struct Clear;
+//! impl Action for Clear { const CLEAR: bool = true; }
+//! #[field_type]
+//! pub struct Trigger<V, const BIT: bool, A: Action>;
+//! impl<V: RalValue, const BIT: bool, A: Action + 'static> FieldType for Trigger<V, BIT, A> {
+//!     type Value = V;
+//!     type State = ();
+//!     fn no_effect(&self, context: &FieldContext<()>, _current: V) -> Option<V> {
+//!         Some(if BIT { V::zero() } else { context.ones() })
+//!     }
+//!     fn predict_write(&self, _: &mut FieldContext<()>, current: V, _: V) -> V {
+//!         if A::CLEAR { V::zero() } else { current }
+//!     }
+//! }
+//! pub type Trigger1<V> = Trigger<V, true, Clear>;
+//! #[reg(width = 8)]
+//! pub struct R {
+//!     #[field(lsb = 0, width = 4)] pub f: Trigger1,
+//!     #[field(lsb = 4, width = 4)] pub g: Trigger<false, Clear>,
+//! }
+//! ```
+//!
+//! A field type with no value type, or with a setting before it.
+//!
+//! ```compile_fail
+//! # use verald_tb_ral::*;
+//! #[field_type]
+//! pub struct Plain;
+//! ```
+//!
+//! ```compile_fail
+//! # use verald_tb_ral::*;
+//! #[field_type]
+//! pub struct Plain<const BIT: bool, V>;
+//! ```
+//!
+//! A member named as the one the attribute adds.
+//!
+//! ```compile_fail
+//! # use verald_tb_ral::*;
+//! #[field_type]
+//! pub struct Plain<V> {
+//!     _params: u8,
+//! }
+//! ```

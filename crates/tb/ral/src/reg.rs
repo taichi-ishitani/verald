@@ -8,6 +8,7 @@ use std::ops::Deref;
 use std::rc::{Rc, Weak};
 
 use verald_tb_core::SequencerHandle;
+use verald_tb_ral_macros::reg_type;
 
 use crate::access::{Direction, RalAccess, Status, Transfer};
 use crate::error::{BuildError, RalError, RefError};
@@ -160,15 +161,20 @@ impl RegContext {
     }
 }
 
-/// A register type: an ordinary register (`DefaultReg`), or a user's (the
-/// maskable register), chosen in `#[reg(.., kind = ..)]`. Its hooks have
-/// defaults, an ordinary register's.
-pub trait RegType: Sized + 'static {
+/// A register type's base and its construction, which `#[reg_type]`
+/// implements.
+pub trait HasRegBase: Sized {
     /// Called by the register's construction; the type keeps `base`.
     fn new(base: Rc<RegBase>) -> Self;
 
     fn base(&self) -> &RegBase;
+}
 
+/// A register type: an ordinary register (`DefaultReg`), or a user's (the
+/// maskable register), chosen in `#[reg(.., kind = ..)]`. Its hooks have
+/// defaults, an ordinary register's. Declared with `#[reg_type]`, which
+/// gives it its base (`HasRegBase`), as a field type is.
+pub trait RegType: HasRegBase + 'static {
     /// The data written; `enable` the bits of the fields to write (all for
     /// `write`, those needing it for `update`).
     fn write_data(&self, _context: &RegContext, data: &[u64], _enable: &[u64], out: &mut [u64]) {
@@ -194,19 +200,10 @@ pub trait RegType: Sized + 'static {
 }
 
 /// An ordinary register, after rggen's `default` register type.
-pub struct DefaultReg {
-    base: Rc<RegBase>,
-}
+#[reg_type]
+pub struct DefaultReg;
 
-impl RegType for DefaultReg {
-    fn new(base: Rc<RegBase>) -> Self {
-        DefaultReg { base }
-    }
-
-    fn base(&self) -> &RegBase {
-        &self.base
-    }
-}
+impl RegType for DefaultReg {}
 
 /// Each field of a register, visited statically: the register's code calls
 /// `field` once per field (per element of an arrayed field). The

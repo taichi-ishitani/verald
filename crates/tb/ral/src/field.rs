@@ -135,6 +135,15 @@ impl<'a, S> FieldContext<'a, S> {
     }
 }
 
+/// A field type's base and its construction, which `#[field_type]`
+/// implements.
+pub trait HasFieldBase: Sized {
+    /// Called by the register's construction; the type keeps `base`.
+    fn new(base: FieldBase) -> Self;
+
+    fn base(&self) -> &FieldBase;
+}
+
 /// A field type: an access type (`Rw`, `W1c`, ..), Verald's or a user's.
 /// Generic over its value type, the field's, which the macro gives
 /// (`pub struct Rw<V>`, `impl<V: RalValue> FieldType for Rw<V>`): the
@@ -146,16 +155,14 @@ impl<'a, S> FieldContext<'a, S> {
 /// given a write to predict), error responses (no hook is called) and
 /// borrowing: a hook reading another field (a `FieldRef`) sees its mirror
 /// as it was before the access.
-pub trait FieldType: Sized {
+///
+/// A field type is declared with `#[field_type]`, which gives it its base
+/// (`HasFieldBase`), and implements this trait, its hooks.
+pub trait FieldType: HasFieldBase {
     /// The field's value type, the type parameter.
     type Value: RalValue;
     /// The type's own state, kept per field by its register.
     type State: Default;
-
-    /// Called by the register's construction; the type keeps `base`.
-    fn new(base: FieldBase) -> Self;
-
-    fn base(&self) -> &FieldBase;
 
     /// The mirrored value.
     fn get(&self) -> Self::Value {

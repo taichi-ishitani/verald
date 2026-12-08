@@ -341,7 +341,7 @@ pub(crate) fn reg(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenSt
             let set = quote! {
                 #ral::FieldType::set_refs(field, &refs).map_err(|error| {
                     #ral::__private::bind_error(
-                        &#ral::FieldType::base(field).path(),
+                        &#ral::HasFieldBase::base(field).path(),
                         #text,
                         error,
                     )
@@ -458,7 +458,7 @@ pub(crate) fn reg(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenSt
         binds.push(quote! {{
             let refs = #reg_refs;
             #ral::RegType::set_refs(kind, &refs).map_err(|error| {
-                #ral::__private::bind_error(#ral::RegType::base(kind).name(), #reg_text, error)
+                #ral::__private::bind_error(#ral::HasRegBase::base(kind).name(), #reg_text, error)
             })?;
         }});
     }

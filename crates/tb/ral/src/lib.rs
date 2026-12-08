@@ -17,6 +17,7 @@ mod error;
 mod field;
 pub mod field_types;
 mod frontdoor;
+mod hooks;
 mod indirect;
 mod model;
 mod reg;
@@ -27,22 +28,25 @@ mod visit;
 
 pub use access::{Beat, Beats, Direction, RalAccess, RalObserved, Status, from_words, to_words};
 pub use error::{BuildError, RalError, RefError};
-pub use field::{AnyFieldRef, BoundRef, FieldBase, FieldContext, FieldRef, FieldType, RefArg};
+pub use field::{
+    AnyFieldRef, BoundRef, FieldBase, FieldContext, FieldRef, FieldType, HasFieldBase, RefArg,
+};
 pub use frontdoor::{AnyFrontdoor, LocalFuture, RalFrontdoor};
+pub use hooks::WriteOnce;
 pub use indirect::{Indirect, IndirectElement};
 pub use model::{Block, Mapped, NullBlock, Predicted, Prediction, RalModel, ReadCheck};
-pub use reg::{DefaultReg, Reg, RegBase, RegContext, RegType, Register, Rights};
+pub use reg::{DefaultReg, HasRegBase, Reg, RegBase, RegContext, RegType, Register, Rights};
 pub use sequences::{BitBashSequence, HwResetSequence};
 pub use subscriber::{RalModelRef, RalSubscriber};
 pub use value::{RalValue, WordBuf};
-pub use verald_tb_ral_macros::{block, ral_subscriber, reg, regfile};
+pub use verald_tb_ral_macros::{block, field_type, ral_subscriber, reg, reg_type, regfile};
 pub use visit::{BlockView, FieldView, HasRegs, RegFields, RegView};
 
 /// The names a testbench usually needs.
 pub mod prelude {
     pub use crate::{
-        Direction, FieldType, Prediction, RalAccess, RalError, RalFrontdoor, RalModel, RalModelRef,
-        RalObserved, RalSubscriber, ReadCheck, Status,
+        Direction, FieldType, HasFieldBase, Prediction, RalAccess, RalError, RalFrontdoor,
+        RalModel, RalModelRef, RalObserved, RalSubscriber, ReadCheck, Status,
     };
 }
 

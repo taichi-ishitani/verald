@@ -10,6 +10,7 @@ mod mapped;
 mod refs;
 mod reg;
 mod subscriber;
+mod types;
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
@@ -72,6 +73,36 @@ pub fn regfile(attr: TokenStream, item: TokenStream) -> TokenStream {
 pub fn block(attr: TokenStream, item: TokenStream) -> TokenStream {
     expand(mapped::mapped(
         mapped::Kind::Block,
+        attr.into(),
+        item.into(),
+    ))
+}
+
+/// Makes a struct a field type, a type of `FieldType`: `#[field_type]` on
+/// `struct Name<V, ..> { .. }`, generic over its value type, its first
+/// parameter, and over its settings after it, if any (`const BIT: bool`),
+/// with the members of its own (references, `BoundRef`s), or none
+/// (`struct Name<V>;`). It adds the field's base (`base: FieldBase`,
+/// `self.base` in its hooks) and a marker of its type parameters
+/// (`_params`), and implements `HasFieldBase`, its construction, its own
+/// members made by `Default`; the type implements `FieldType`, its hooks.
+#[proc_macro_attribute]
+pub fn field_type(attr: TokenStream, item: TokenStream) -> TokenStream {
+    expand(types::type_struct(
+        types::Kind::Field,
+        attr.into(),
+        item.into(),
+    ))
+}
+
+/// Makes a struct a register type, a type of `RegType`, as `#[field_type]`
+/// makes a field type: it adds the register's base (`base: Rc<RegBase>`)
+/// and a marker of its type parameters, if any, and implements
+/// `HasRegBase`.
+#[proc_macro_attribute]
+pub fn reg_type(attr: TokenStream, item: TokenStream) -> TokenStream {
+    expand(types::type_struct(
+        types::Kind::Reg,
         attr.into(),
         item.into(),
     ))

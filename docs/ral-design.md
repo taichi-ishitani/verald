@@ -61,7 +61,7 @@ of their own because they need neither):
 - Its macros are a crate of their own, not part of `verald-tb-macros`,
   and use `verald-macros-codegen` where they share code with the others.
   They are re-exported at the crate's root (`ral::{block, regfile,
-  reg, ral_subscriber}`), not in the prelude, whose names are short and
+  reg, field_type, reg_type, ral_subscriber}`), not in the prelude, whose names are short and
   common.
 - rggen's crate of RgGen's types depends on `verald`.
 
@@ -192,7 +192,7 @@ and the declared struct becomes `Register0`'s fields, `Register0Fields`. A handl
 fields' references reach the same register (implementation:
 `crates/tb/ral/src/reg.rs`). A register's place and mirror are
 its `RegBase`, as a field's are its `FieldBase`, shared by `Rc`: its
-register type holds it (`RegType::new(base: Rc<RegBase>)`), and so do
+register type holds it (`HasRegBase::new(base: Rc<RegBase>)`), and so do
 its fields' bases (`field.base().register()`) and the register.
 
 Arrays:
@@ -280,20 +280,55 @@ Decided:
   writing it in the declaration is rejected, so there is one way. So
   `field.get()` and the hooks are typed by the field's width
   (`FieldType::Value`), with no type annotation at the call.
-- A field type is made by `FieldType::new(base)`, the base the
+- A field type is made by `HasFieldBase::new(base)`, the base the
   framework's (its position, its register). It takes no settings of its
-  own: behaviour is in the type, each type implementing its own, with
-  no type parameters but its value type. rggen's custom, a combination of read and write
-  actions and write-once, is the one exception; how it takes them (type
-  parameters after the value type, `rggen::Custom<ReadClear, Write1Set, false>`
-  becoming `rggen::Custom<u8, ReadClear, Write1Set, false>`, or
-  otherwise) is open, but not as arguments of `new`, which stays the
-  same for every type. Its
+  own at run time: behaviour is in the type, each type implementing its
+  own, and `new` stays the same for every type. Settings a type does
+  have are type parameters after its value type, its first: a constant
+  (`Wtrg<V, const BIT: bool>`) or a type (rggen's custom, a combination
+  of read and write actions and write-once, as `rggen::Custom<u8,
+  ReadClear, WriteSet1, false>`). A model names such a type by an alias
+  fixing its settings (`pub type W1trg<V> = Wtrg<V, true>;`), so its
+  declaration still names it without its value type (`bit_field_0:
+  rggen::W1trg`), or by its settings (`rggen::Custom<ReadClear,
+  WriteSet1, false>`), the macro putting the value type first. Its
   references are `ref(..)` keys, one per reference, given to its
   `set_refs` in order, each a path and its related values, if any (see
   [References to fields](#references-to-fields)). The key is generic,
   so a crate of field types (rggen's) adds nothing to Verald's macros,
   which cannot be extended from another crate.
+- A field type is declared with `#[field_type]` on its struct, which
+  adds its base (`base: FieldBase`, and a marker of its type parameters) and
+  implements `HasFieldBase` (`new` and `base`), its own members made by
+  `Default`; the type implements `FieldType`, its hooks alone. A register
+  type likewise, with `#[reg_type]` (`base: Rc<RegBase>`, `HasRegBase`).
+  So a type is written as its own members and its hooks, Verald's as a
+  user's (rggen's crate): construction is the same for every type, as
+  `new` takes the base alone. `HasFieldBase` is in the prelude beside
+  `FieldType`, so `field.base()` needs no import.
+- Hooks many types share are macros written in a type's `impl
+  FieldType`, at the crate's root: `read_only!()` (`writable` false),
+  `write_only!()` (`readable` false), `clear_on_read!()` /
+  `set_on_read!()` (`predict_read`), `set_on_write!(k)` /
+  `clear_on_write!(k)` / `toggle_on_write!(k)` (`predict_write` and
+  `no_effect`, by the bits a write acts on: `1` the bits written 1, `0`
+  those written 0, `any` the whole field by any write, as W1S, W0S and WS),
+  `no_effect!(zero | ones | none)` and `write_once!()` (`writable` and
+  `predict_write`, its state `WriteOnce`). A type's own behaviour, beyond
+  them, is a method it writes. Verald's types use them as a user's
+  (rggen's crate) does:
+
+  ```rust
+  #[field_type]
+  pub struct W1src<V>;
+
+  impl<V: RalValue> FieldType for W1src<V> {
+      type Value = V;
+      type State = ();
+      set_on_write!(1);
+      clear_on_read!();
+  }
+  ```
 - RgGen's types map as rggen-sv-ral maps them: most are UVM's access
   types (W1CRS, WSRC, ..), and rwc, rwhw, rws, counter, rof, rohw,
   rotrg, rwtrg and wotrg are RW, RO or WO, so rggen's generator writes
@@ -329,17 +364,21 @@ pub struct FieldContext<'a, S> {
     // ones(): all ones over the field's width
 }
 
-/// a field type: generic over its value type `V`, which the macro gives
-/// (`pub struct Rw<V> { base: FieldBase, .. }`, `impl<V: RalValue> FieldType for Rw<V>`)
-pub trait FieldType: Sized {
-    /// the field's value type, the type parameter
-    type Value: RalValue;
-    type State: Default;
+/// a field type's base and its construction, implemented by `#[field_type]`
+pub trait HasFieldBase: Sized {
     /// called by the register's construction, which the macro writes; the type keeps `base`
     fn new(base: FieldBase) -> Self;
     /// its LSB and width, its register, its indices (every level's, apart: `index()`,
     /// `None` for a field not arrayed, `register_indices()`, `regfile_indices()`)
     fn base(&self) -> &FieldBase;
+}
+
+/// a field type: generic over its value type `V`, which the macro gives
+/// (`#[field_type] pub struct Rw<V>;`, `impl<V: RalValue> FieldType for Rw<V>`)
+pub trait FieldType: HasFieldBase {
+    /// the field's value type, the type parameter
+    type Value: RalValue;
+    type State: Default;
     // provided, built on base(): get() -> Self::Value, as_ref() (its AnyFieldRef), ..
     fn readable(&self, context: &FieldContext<Self::State>) -> bool { context.rights.readable() }
     fn writable(&self, context: &FieldContext<Self::State>) -> bool { context.rights.writable() }
@@ -374,11 +413,15 @@ pub struct BoundRef<V>(OnceCell<FieldRef<V>>);
 /// after it (related values, their meaning the field's or register's type's)
 pub struct RefArg { pub field: AnyFieldRef, pub values: &'static [u128] }
 
-pub trait RegType: Sized {
+/// a register type's base and its construction, implemented by `#[reg_type]`
+pub trait HasRegBase: Sized {
     /// called by the register's construction; the type keeps `base` (its register's place,
     /// its indices, its mirror), shared with its fields' bases
     fn new(base: Rc<RegBase>) -> Self;
     fn base(&self) -> &RegBase;
+}
+
+pub trait RegType: HasRegBase + 'static {
     /// the data written; `enable` the bits of the fields to write (all for `write`, those needing it for `update`)
     fn write_data(&self, context: &RegContext, data: &[u64], enable: &[u64], out: &mut [u64]) { out.copy_from_slice(data) }
     /// the bits an observed write writes (by default those its byte enables cover)
@@ -401,13 +444,12 @@ pub trait RegType: Sized {
 - Example of a type taking a reference:
 
   ```rust
-  pub struct Rwe<V> { base: FieldBase, mode: BoundRef<bool>, _value: PhantomData<V> }
+  #[field_type]
+  pub struct Rwe<V> { mode: BoundRef<bool> }   // `base` added, `mode` made by `Default`
 
   impl<V: RalValue> FieldType for Rwe<V> {
       type Value = V;
       type State = ();
-      fn new(base: FieldBase) -> Self { Rwe { base, mode: BoundRef::new(), _value: PhantomData } }
-      fn base(&self) -> &FieldBase { &self.base }
       fn set_refs(&self, refs: &[RefArg]) -> Result<(), RefError> {
           RefError::expect_count(refs, 1)?;
           let r = &refs[0].field;
@@ -427,8 +469,11 @@ pub trait RegType: Sized {
   giving 0; `Wc` has `no_effect` None. rggen's ROWO keeps its read side in
   its state (`predict_read` stores the read value and keeps the mirror,
   `expected_read` gives the stored one); custom combines its read and write
-  actions and write-once (how it takes them is open), with a written
-  flag as its state; the maskable
+  actions, types of traits of rggen's crate (`SwRead`, `SwWrite`: a
+  marker type per action of RgGen's `sw_read` and `sw_write`, as
+  `ReadClear`, `WriteSet1`), and write-once, a constant, all type
+  parameters after its value type, with a written flag as its state (its
+  hardware updates make it volatile alone, which the model gives); the maskable
   register's `write_data` puts `enable` in the register's upper half
   (its fields sit in the lower half) and `written_bits` takes it from
   there, knowing only the register's width.
@@ -1246,12 +1291,7 @@ Its goal is the types and uses RgGen supports.
 
 To be decided:
 
-- The hooks' details, as RgGen's types are written with them (see
-  [Hooks](#hooks)).
 - The hooks' method names, with their details when implementing.
-- How rggen's custom takes its read and write actions and write-once
-  (type parameters or otherwise; not `new`'s arguments), when rggen's
-  crate is written.
 
 ## Decisions and rejected alternatives
 
@@ -1341,6 +1381,17 @@ To be decided:
   field's value type, its reset value and a reference's values are all
   primitives (`u128` at most), and only a register's `Raw` and the bus's
   data need `bnum`.
+- **Field and register types declared with an attribute
+  (`#[field_type]`, `#[reg_type]`) rather than written out**: the base,
+  the value type's marker, `new` and `base` are the same in every type;
+  the attribute leaves a type its own members and its hooks. Its base and
+  construction are a trait of their own (`HasFieldBase`, `HasRegBase`)
+  so that the attribute implements them apart from the hooks the user's
+  `impl` holds.
+- **Shared hooks as macros in the type's `impl`, one hook each, rather
+  than a macro declaring a whole type** (Verald's first `field_types!`):
+  a type is read as Rust, its struct and its `impl` written out, the
+  macros naming only what many types repeat.
 - **`ref` rather than keys of each field type's own**: a procedural
   macro cannot be extended from another crate.
 - **Behaviour in types, each implementing its own, rather than a
