@@ -12,7 +12,7 @@ regblock_vip = { path = "../vip" }
 verald = { path = "../../../crates/verald" }
 # The component derives refer to `::veryl_component`; the same version as
 # the runtime's.
-veryl-component = { git = "https://github.com/taichi-ishitani/veryl", rev = "1b7004e" }
+veryl-component = { git = "https://github.com/veryl-lang/veryl", rev = "6e3ab8a" }
 
 # Standalone package.
 [workspace]

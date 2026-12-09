@@ -16,9 +16,8 @@ The name is Verification + Emerald, after Veryl's Verilog + Beryl: the
 emerald is a variety of beryl.
 
 > **Status:** in development and not released. It needs Veryl with
-> veryl-lang/veryl#3815, not merged yet: Veryl built from that pull
-> request's commit (`veryl +local`), with `veryl-component` from the
-> same commit.
+> veryl-lang/veryl#3815, not released yet: the nightly Veryl
+> (`veryl +nightly`), with `veryl-component` from the nightly's commit.
 
 ## Testbench
 
@@ -178,8 +177,8 @@ and `examples/regblock`.
 
 ## Getting started
 
-1. Build Veryl from veryl-lang/veryl#3815 (`verylup install local` in a
-   checkout of its branch), until a release has it.
+1. Install the nightly Veryl (`verylup install nightly`), until a release
+   has veryl-lang/veryl#3815.
 2. Add a Rust crate for the components to the Veryl project, a `cdylib`
    depending on `verald` and on `veryl-component` (the derives name it),
    the version released with that Veryl (the component's ABI follows
@@ -191,7 +190,7 @@ and `examples/regblock`.
 
    [dependencies]
    verald = { git = "https://github.com/taichi-ishitani/verald" }
-   veryl-component = { git = "https://github.com/taichi-ishitani/veryl", rev = "1b7004e" }
+   veryl-component = { git = "https://github.com/veryl-lang/veryl", rev = "6e3ab8a" }
    ```
 
    `verald`'s features choose the parts: `tb`, `random` and `assertion`
@@ -215,14 +214,14 @@ and `examples/regblock`.
 5. In a `#[test]` module, register the clocks, resets and interfaces, give
    options (`tb.option`) and settings (`tb.set`), and start a test by its
    registered name (`tb.start`).
-6. Run `veryl +local test`. Runtime arguments override the test module:
+6. Run `veryl +nightly test`. Runtime arguments override the test module:
    `--runtime-arg=VERALD_TESTNAME=<test>` starts another test, and
    `--runtime-arg=VERALD_<OPTION>=<value>` sets an option
    (`VERALD_LOG_LEVEL=debug`); a test reads its own with `runtime_arg_value`.
 
 ## Examples
 
-Each is a Veryl project run with `veryl +local test` in its directory;
+Each is a Veryl project run with `veryl +nightly test` in its directory;
 in `examples/regblock`, `make` runs its tests one after another, each named
 by a runtime argument.
 

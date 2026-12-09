@@ -23,7 +23,7 @@ examples/regblock/
 └── assertions_component/   a component holding the assertions alone
 ```
 
-Run it with `veryl +local test` in `examples/regblock`; the test and the
+Run it with `veryl +nightly test` in `examples/regblock`; the test and the
 options are given as runtime arguments
 (`--runtime-arg=VERALD_TESTNAME=ReverseTest`, see section 2). `make` there
 runs every test, one after another (`make ReverseTest` one, `make SEED=5`
@@ -128,7 +128,7 @@ framework's options, are given when it runs, as runtime arguments, as
 UVM's `+UVM_*` plusargs:
 
 ```text
-veryl +local test --runtime-arg=VERALD_TESTNAME=ReverseTest --runtime-arg=VERALD_TIMEOUT=100000
+veryl +nightly test --runtime-arg=VERALD_TESTNAME=ReverseTest --runtime-arg=VERALD_TIMEOUT=100000
 ```
 
 - `VERALD_TESTNAME` names the test over the one given to `start`: the
@@ -875,7 +875,7 @@ Results are reproducible from Veryl's seed. Every component and every
 started sequence has its own seed source, derived from the test's seed and
 its names (its type and path), as UVM seeds them, so adding a component
 or a sequence elsewhere changes no other numbers. The seed is printed in
-the report summary; `veryl +local test --seed 5` gives the same run every
+the report summary; `veryl +nightly test --seed 5` gives the same run every
 time.
 
 ## 10. The register model
@@ -1056,7 +1056,7 @@ test):
 
 ## 11. Running and reading the output
 
-`veryl +local test` builds the crate, then runs the `#[test]` module. For
+`veryl +nightly test` builds the crate, then runs the `#[test]` module. For
 `BasicTest`:
 
 ```text

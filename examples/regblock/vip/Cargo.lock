@@ -383,7 +383,7 @@ dependencies = [
 [[package]]
 name = "veryl-component"
 version = "0.2.0"
-source = "git+https://github.com/taichi-ishitani/veryl?rev=1b7004e#1b7004ee43ed0f49c5e40666d251c2b323810cdf"
+source = "git+https://github.com/veryl-lang/veryl?rev=6e3ab8a#6e3ab8ada4bd5985fddbc7cd511c0147189fb6a3"
 dependencies = [
  "anyhow",
  "bnum",
@@ -396,7 +396,7 @@ dependencies = [
 [[package]]
 name = "veryl-component-macros"
 version = "0.2.0"
-source = "git+https://github.com/taichi-ishitani/veryl?rev=1b7004e#1b7004ee43ed0f49c5e40666d251c2b323810cdf"
+source = "git+https://github.com/veryl-lang/veryl?rev=6e3ab8a#6e3ab8ada4bd5985fddbc7cd511c0147189fb6a3"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -408,7 +408,7 @@ dependencies = [
 [[package]]
 name = "veryl-component-sys"
 version = "0.2.0"
-source = "git+https://github.com/taichi-ishitani/veryl?rev=1b7004e#1b7004ee43ed0f49c5e40666d251c2b323810cdf"
+source = "git+https://github.com/veryl-lang/veryl?rev=6e3ab8a#6e3ab8ada4bd5985fddbc7cd511c0147189fb6a3"
 
 [[package]]
 name = "winnow"
