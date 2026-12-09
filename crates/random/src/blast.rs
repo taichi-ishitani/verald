@@ -6,17 +6,25 @@ use super::ir::{BinOp, Expr, UnOp, VarId};
 use super::sat::{Lit, SatSolver};
 use super::value::Ty;
 
-/// A bit vector: literals, least significant bit first.
+/// A bit vector: literals, least significant bit first. Only the low bits
+/// that vary are kept (at least one, at most the type's width): the bits
+/// above are the last one's copies for a signed type and zeros for an
+/// unsigned one, so that an operation works on the bits its operands
+/// have rather than on their types' widths.
 #[derive(Clone, Debug)]
 pub struct Bv {
     pub bits: Vec<Lit>,
     pub ty: Ty,
 }
 
+/// A variable's bits: those kept, whether the bits above copy the last one
+/// (else they are zeros), and its type.
+type VarBits = (Vec<Lit>, bool, Ty);
+
 pub struct Blaster<'s> {
     pub sat: &'s mut dyn SatSolver,
     t: Lit,
-    vars: Vec<Option<Vec<Lit>>>,
+    vars: Vec<Option<VarBits>>,
     /// Conditions that must hold for the expressions encoded since the
     /// last `take_side` (non-zero divisors).
     side: Vec<Lit>,
@@ -51,11 +59,50 @@ impl<'s> Blaster<'s> {
         if self.vars.len() <= id {
             self.vars.resize(id + 1, None);
         }
-        self.vars[id] = Some(bits);
+        self.vars[id] = Some((bits, ty.signed, ty));
     }
 
-    pub fn var_bits(&self, id: VarId) -> &[Lit] {
-        self.vars[id].as_deref().expect("declared variable")
+    /// Allocates the bits of a variable whose values lie in `lo..=hi`: only
+    /// the low bits the range needs are free, the others are the constant
+    /// (or sign) bits of every value in it, so that the gates over them
+    /// fold away.
+    pub fn declare_var_in(
+        &mut self,
+        id: VarId,
+        ty: Ty,
+        polarity: &[bool],
+        lo: &BigInt,
+        hi: &BigInt,
+    ) {
+        let w = ty.width as usize;
+        // The bits a value of `lo..=hi` needs: unsigned when it has no
+        // negative value, else with its sign bit.
+        let (free, signed) = if lo.sign() != num_bigint::Sign::Minus {
+            (hi.bits() as usize, false)
+        } else {
+            let need = |v: &BigInt| {
+                if v.sign() == num_bigint::Sign::Minus {
+                    (-v - 1u8).bits() as usize + 1
+                } else {
+                    v.bits() as usize + 1
+                }
+            };
+            (need(lo).max(need(hi)), true)
+        };
+        let free = free.clamp(1, w);
+        let bits: Vec<Lit> = (0..free)
+            .map(|i| Lit::pos(self.sat.new_var(polarity.get(i).copied())))
+            .collect();
+        if self.vars.len() <= id {
+            self.vars.resize(id + 1, None);
+        }
+        self.vars[id] = Some((bits, signed, ty));
+    }
+
+    /// A variable's bits at its type's width.
+    pub fn var_bits(&self, id: VarId) -> Vec<Lit> {
+        let (bits, signed, ty) = self.vars[id].as_ref().expect("declared variable");
+        self.extend(bits, *signed, ty.width as usize)
     }
 
     pub fn take_side(&mut self) -> Vec<Lit> {
@@ -169,19 +216,78 @@ impl<'s> Blaster<'s> {
                 }
             })
             .collect();
-        Bv { bits, ty }
+        self.fit(bits, ty.signed, ty)
+    }
+
+    /// `bits` extended (or truncated) to `w` bits: by copies of the last
+    /// where `signed`, else by zeros.
+    fn extend(&self, bits: &[Lit], signed: bool, w: usize) -> Vec<Lit> {
+        let mut out = bits.to_vec();
+        let fill = if signed {
+            *bits.last().expect("a bit at least")
+        } else {
+            self.fls()
+        };
+        out.resize(w, fill);
+        out
     }
 
     /// The bits of `a` extended (or truncated) to `w` bits, by `a`'s sign.
     fn ext(&self, a: &Bv, w: u32) -> Vec<Lit> {
-        let mut bits = a.bits.clone();
-        let fill = if a.ty.signed {
-            *a.bits.last().expect("width >= 1")
+        self.extend(&a.bits, a.ty.signed, w as usize)
+    }
+
+    /// The bits `a` keeps where it is read as signed: one more, a zero,
+    /// for an unsigned value.
+    fn signed_len(a: &Bv) -> u32 {
+        a.bits.len() as u32 + u32::from(!a.ty.signed)
+    }
+
+    /// A value of type `ty` from `bits`, extended above by copies of the
+    /// last where `signed` and else by zeros: truncated to the type's
+    /// width, and extended where the type's own extension differs, then
+    /// with the bits that do not vary dropped.
+    fn fit(&self, mut bits: Vec<Lit>, signed: bool, ty: Ty) -> Bv {
+        let w = ty.width as usize;
+        if bits.is_empty() {
+            bits.push(self.fls());
+        }
+        if bits.len() >= w {
+            bits.truncate(w);
+        } else if signed && !ty.signed {
+            bits = self.extend(&bits, true, w);
+        } else if !signed && ty.signed {
+            bits.push(self.fls());
+        }
+        // Drop the bits the type's extension gives back.
+        if ty.signed {
+            while bits.len() > 1 && bits[bits.len() - 1] == bits[bits.len() - 2] {
+                bits.pop();
+            }
         } else {
-            self.fls()
-        };
-        bits.resize(w as usize, fill);
-        bits
+            while bits.len() > 1 && self.is_f(bits[bits.len() - 1]) {
+                bits.pop();
+            }
+        }
+        Bv { bits, ty }
+    }
+
+    /// The value of `a` when it is a constant.
+    fn const_value(&self, a: &Bv) -> Option<BigInt> {
+        let mut v = BigInt::from(0u8);
+        for (i, l) in a.bits.iter().enumerate() {
+            if self.is_t(*l) {
+                v.set_bit(i as u64, true);
+            } else if !self.is_f(*l) {
+                return None;
+            }
+        }
+        let n = a.bits.len() as u32;
+        Some(if a.ty.signed && v.bit(u64::from(n) - 1) {
+            v - (BigInt::from(1u8) << n)
+        } else {
+            v
+        })
     }
 
     fn add_bits(&mut self, a: &[Lit], b: &[Lit], mut carry: Lit) -> Vec<Lit> {
@@ -339,10 +445,11 @@ impl<'s> Blaster<'s> {
     pub fn expr(&mut self, e: &Expr) -> Bv {
         match e {
             Expr::Const(v, ty) => self.konst(v, *ty),
-            Expr::Var(id, ty) => Bv {
-                bits: self.var_bits(*id).to_vec(),
-                ty: *ty,
-            },
+            Expr::Var(id, ty) => {
+                let (bits, signed, _) = self.vars[*id].as_ref().expect("declared variable");
+                let (bits, signed) = (bits.clone(), *signed);
+                self.fit(bits, signed, *ty)
+            }
             Expr::Skip => unreachable!("items with Skip are dropped"),
             Expr::Ite(c, a, b, ty) => {
                 let c = self.expr(c);
@@ -358,116 +465,175 @@ impl<'s> Blaster<'s> {
                 for i in n1..self.side.len() {
                     self.side[i] = self.or2(s, self.side[i]);
                 }
-                let (ab, bb) = (self.ext(&a, ty.width), self.ext(&b, ty.width));
-                let bits = (0..ty.width as usize)
+                // The branches as values of the result's type.
+                let a = self.fit(a.bits.clone(), a.ty.signed, *ty);
+                let b = self.fit(b.bits.clone(), b.ty.signed, *ty);
+                let cw = a.bits.len().max(b.bits.len()) as u32;
+                let (ab, bb) = (self.ext(&a, cw), self.ext(&b, cw));
+                let bits = (0..cw as usize)
                     .map(|i| self.mux(s, ab[i], bb[i]))
                     .collect();
-                Bv { bits, ty: *ty }
+                self.fit(bits, ty.signed, *ty)
             }
             Expr::Un(op, a, ty) => {
                 let a = self.expr(a);
-                let bits = match op {
+                match op {
                     UnOp::Neg => {
-                        let x = self.ext(&a, ty.width);
-                        self.neg_bits(&x)
+                        let cw = (Self::signed_len(&a) + 1).min(ty.width);
+                        let x = self.ext(&a, cw);
+                        let bits = self.neg_bits(&x);
+                        self.fit(bits, true, *ty)
                     }
-                    UnOp::LNot => vec![!self.truth(&a)],
-                    UnOp::BitNot => a.bits.iter().map(|l| !*l).collect(),
-                    UnOp::Cast => self.ext(&a, ty.width),
-                };
-                Bv { bits, ty: *ty }
+                    UnOp::LNot => {
+                        let l = !self.truth(&a);
+                        self.fit(vec![l], false, *ty)
+                    }
+                    UnOp::BitNot => {
+                        // An unsigned value's zeros above turn to ones.
+                        let x = if a.ty.signed {
+                            a.bits.clone()
+                        } else {
+                            self.ext(&a, a.ty.width)
+                        };
+                        let bits = x.iter().map(|l| !*l).collect();
+                        self.fit(bits, a.ty.signed, *ty)
+                    }
+                    UnOp::Cast => self.fit(a.bits.clone(), a.ty.signed, *ty),
+                }
             }
             Expr::Bin(op, a, b, ty) => {
                 let a = self.expr(a);
                 let b = self.expr(b);
-                let bits = self.bin(*op, &a, &b, *ty);
-                Bv { bits, ty: *ty }
+                self.bin(*op, &a, &b, *ty)
             }
         }
     }
 
-    fn bin(&mut self, op: BinOp, a: &Bv, b: &Bv, ty: Ty) -> Vec<Lit> {
+    fn bin(&mut self, op: BinOp, a: &Bv, b: &Bv, ty: Ty) -> Bv {
         use BinOp::*;
         let w = ty.width;
+        let len = |x: &Bv| x.bits.len() as u32;
         // Unsigned division by a constant power of two: a shift or a mask.
         if matches!(op, Div | Rem)
             && !a.ty.signed
             && !b.ty.signed
             && let Some(k) = self.const_pow2(b)
         {
-            let mut out: Vec<Lit> = if op == Div {
+            let out: Vec<Lit> = if op == Div {
                 a.bits.iter().skip(k).copied().collect()
             } else {
                 a.bits.iter().take(k).copied().collect()
             };
-            out.resize(w as usize, self.fls());
-            return out;
+            return self.fit(out, false, ty);
         }
         match op {
-            Add => {
-                let (x, y) = (self.ext(a, w), self.ext(b, w));
-                let f = self.fls();
-                self.add_bits(&x, &y, f)
-            }
-            Sub => {
-                let (x, y) = (self.ext(a, w), self.ext(b, w));
-                self.sub_bits(&x, &y)
-            }
-            Mul => {
-                let (x, y) = (self.ext(a, w), self.ext(b, w));
-                self.mul_bits(&x, &y)
+            Add | Sub | Mul => {
+                // Exact at a width that holds the result (at most the
+                // type's, which the result is taken modulo).
+                let signed = ty.signed || a.ty.signed || b.ty.signed;
+                let (na, nb) = if signed {
+                    (Self::signed_len(a), Self::signed_len(b))
+                } else {
+                    (len(a), len(b))
+                };
+                let cw = match op {
+                    Mul => na + nb,
+                    _ => na.max(nb) + 1,
+                }
+                .min(w);
+                let (x, y) = (self.ext(a, cw), self.ext(b, cw));
+                let bits = match op {
+                    Add => {
+                        let f = self.fls();
+                        self.add_bits(&x, &y, f)
+                    }
+                    Sub => self.sub_bits(&x, &y),
+                    _ => self.mul_bits(&x, &y),
+                };
+                self.fit(bits, signed, ty)
             }
             Div | Rem => {
                 let nz = self.truth(b);
                 self.side.push(nz);
                 if !a.ty.signed && !b.ty.signed {
-                    let cw = a.ty.width.max(b.ty.width);
+                    let cw = len(a).max(len(b));
                     let (x, y) = (self.ext(a, cw), self.ext(b, cw));
                     let (q, r) = self.udivrem_bits(&x, &y);
-                    let mut out = if op == Div { q } else { r };
-                    out.truncate(w as usize);
-                    out
+                    self.fit(if op == Div { q } else { r }, false, ty)
                 } else {
-                    let cw = a.ty.as_signed_width().max(b.ty.as_signed_width()) + 1;
-                    let sa = Bv {
-                        bits: self.ext(a, cw),
-                        ty: Ty::signed(cw),
-                    };
-                    let sb = Bv {
-                        bits: self.ext(b, cw),
-                        ty: Ty::signed(cw),
-                    };
-                    let (na, nb) = (sa.bits[cw as usize - 1], sb.bits[cw as usize - 1]);
-                    let (x, y) = (self.abs_bits(&sa.bits), self.abs_bits(&sb.bits));
+                    let cw = Self::signed_len(a).max(Self::signed_len(b)) + 1;
+                    let (sa, sb) = (self.ext(a, cw), self.ext(b, cw));
+                    let (na, nb) = (sa[cw as usize - 1], sb[cw as usize - 1]);
+                    let (x, y) = (self.abs_bits(&sa), self.abs_bits(&sb));
                     let (q, r) = self.udivrem_bits(&x, &y);
-                    let mut out = if op == Div {
+                    let out = if op == Div {
                         let s = self.xor2(na, nb);
                         self.cond_neg(s, &q)
                     } else {
                         self.cond_neg(na, &r)
                     };
-                    out.truncate(w as usize);
-                    out
+                    self.fit(out, true, ty)
                 }
             }
             And | Or | Xor => {
-                let (x, y) = (self.ext(a, w), self.ext(b, w));
-                (0..w as usize)
+                // One bit above both operands' bits, so that the top bit
+                // is the operation on their extensions, which it extends.
+                let signed = a.ty.signed || b.ty.signed;
+                let cw = if signed {
+                    len(a).max(len(b)) + 1
+                } else {
+                    len(a).max(len(b))
+                }
+                .min(w);
+                let (x, y) = (self.ext(a, cw), self.ext(b, cw));
+                let bits = (0..cw as usize)
                     .map(|i| match op {
                         And => self.and2(x[i], y[i]),
                         Or => self.or2(x[i], y[i]),
                         _ => self.xor2(x[i], y[i]),
                     })
-                    .collect()
+                    .collect();
+                self.fit(bits, signed && cw < w, ty)
             }
-            Shl => self.shift_bits(a, b, true),
-            Shr => self.shift_bits(a, b, false),
+            Shl | Shr => {
+                let aw = a.ty.width as u64;
+                if let Some(v) = self.const_value(b) {
+                    // A constant amount: the bits moved.
+                    let n = super::ir::shift_amount(&v, b.ty);
+                    if op == Shl {
+                        if n >= aw {
+                            return self.fit(Vec::new(), false, ty);
+                        }
+                        let mut bits = vec![self.fls(); n as usize];
+                        bits.extend_from_slice(&a.bits);
+                        return self.fit(bits, a.ty.signed, ty);
+                    }
+                    let bits = if (n as usize) < a.bits.len() {
+                        a.bits[n as usize..].to_vec()
+                    } else if a.ty.signed {
+                        vec![*a.bits.last().expect("a bit at least")]
+                    } else {
+                        Vec::new()
+                    };
+                    return self.fit(bits, a.ty.signed, ty);
+                }
+                let full = Bv {
+                    bits: self.ext(a, a.ty.width),
+                    ty: a.ty,
+                };
+                let amount = Bv {
+                    bits: self.ext(b, b.ty.width),
+                    ty: b.ty,
+                };
+                let bits = self.shift_bits(&full, &amount, op == Shl);
+                self.fit(bits, a.ty.signed, ty)
+            }
             Eq | Ne | Lt | Le | Gt | Ge => {
                 let (x, y, signed) = if a.ty.signed || b.ty.signed {
-                    let cw = a.ty.as_signed_width().max(b.ty.as_signed_width());
+                    let cw = Self::signed_len(a).max(Self::signed_len(b));
                     (self.ext(a, cw), self.ext(b, cw), true)
                 } else {
-                    let cw = a.ty.width.max(b.ty.width);
+                    let cw = len(a).max(len(b));
                     (self.ext(a, cw), self.ext(b, cw), false)
                 };
                 let lt = |s: &mut Self, x: &[Lit], y: &[Lit]| {
@@ -491,15 +657,16 @@ impl<'s> Blaster<'s> {
                     Le => !lt(self, &y, &x),
                     _ => !lt(self, &x, &y),
                 };
-                vec![l]
+                self.fit(vec![l], false, ty)
             }
             LAnd | LOr => {
                 let (x, y) = (self.truth(a), self.truth(b));
-                vec![if op == LAnd {
+                let l = if op == LAnd {
                     self.and2(x, y)
                 } else {
                     self.or2(x, y)
-                }]
+                };
+                self.fit(vec![l], false, ty)
             }
         }
     }

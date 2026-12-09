@@ -4,19 +4,21 @@
 //! intervals; it is drawn from them directly, by its `dist` if it has one.
 //! See `random-design.md`.
 
-use std::collections::{HashMap, HashSet};
+use crate::hash::{HashMap, HashSet};
 
 use num_bigint::BigInt;
-use num_traits::Zero;
+use num_traits::{Signed, Zero};
 
 use super::RandError;
+use super::interval;
 use super::ir::{BinOp, DistRange, Expr, Item, OriginId, UnOp, VarId, shift_amount};
+use super::linear::linear;
 use super::rng::SplitMix64;
 use super::solve::Problem;
 use super::value::Ty;
 
 /// Sorted, disjoint, inclusive intervals.
-type Dom = Vec<(BigInt, BigInt)>;
+pub(crate) type Dom = Vec<(BigInt, BigInt)>;
 
 fn norm(mut d: Dom) -> Dom {
     d.retain(|(lo, hi)| lo <= hi);
@@ -75,7 +77,7 @@ fn size(d: &Dom) -> BigInt {
 }
 
 /// A value of `d` (not empty), uniformly.
-fn pick(d: &Dom, rng: &mut SplitMix64) -> BigInt {
+pub(crate) fn pick(d: &Dom, rng: &mut SplitMix64) -> BigInt {
     let mut k = rng.below_big(&size(d));
     for (lo, hi) in d {
         let n = hi - lo + 1;
@@ -105,7 +107,7 @@ fn is_var(e: &Expr, id: VarId) -> bool {
 
 /// The values of variable `id` (of the values `full`) for which `e` is
 /// true, when `e` is a condition on it alone in a form held here.
-fn cond_dom(e: &Expr, id: VarId, full: &Dom) -> Option<Dom> {
+pub(crate) fn cond_dom(e: &Expr, id: VarId, full: &Dom) -> Option<Dom> {
     match e {
         Expr::Const(c, _) => Some(if c.is_zero() {
             Vec::new()
@@ -121,47 +123,136 @@ fn cond_dom(e: &Expr, id: VarId, full: &Dom) -> Option<Dom> {
             Some(join(cond_dom(a, id, full)?, cond_dom(b, id, full)?))
         }
         Expr::Bin(op, a, b, _) if op.is_compare() => {
-            // `x op c`, or `c op x` turned around; `x` may be shifted right
-            // by a constant (`x >> n op c`).
-            let (n, op, c) = match (&**a, &**b) {
-                (x, Expr::Const(c, _)) => (shifted(x, id)?, *op, c),
-                (Expr::Const(c, _), x) => (shifted(x, id)?, flip(*op), c),
+            // A linear comparison, terms gathered: `k * x + m op 0`.
+            let lin = linear(a).sub(linear(b));
+            if lin.terms.is_empty() && lin.vars.keys().all(|v| *v == id) {
+                let (k, m) = (lin.coef(id), lin.konst);
+                let (min, max) = (&full[0].0, &full[full.len() - 1].1);
+                let (y0, y1) = (&k * min + &m, &k * max + &m);
+                let ys = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
+                let d = compare_dom(*op, &BigInt::zero(), &vec![ys])?;
+                if k.is_zero() {
+                    return Some(if d.is_empty() {
+                        Vec::new()
+                    } else {
+                        full.clone()
+                    });
+                }
+                let xs = d
+                    .into_iter()
+                    .map(|(lo, hi)| {
+                        // `k * x + m` in lo..=hi.
+                        let (a, b) = (lo - &m, hi - &m);
+                        let (a, b) = if k.is_positive() { (a, b) } else { (b, a) };
+                        (-floor_div(-a, &k), floor_div(b, &k))
+                    })
+                    .collect();
+                return Some(meet(&norm(xs), full));
+            }
+            // `g op c`, or `c op g` turned around, where `g` is the
+            // variable under monotonic operations with constants: the
+            // values of `g`, those for which `g op c` holds, then the
+            // variable's values giving them.
+            let (g, op, c) = match (&**a, &**b) {
+                (g, Expr::Const(c, _)) => (g, *op, c),
+                (Expr::Const(c, _), g) => (g, flip(*op), c),
                 _ => return None,
             };
-            // The values of `x >> n`, then those of `x` giving them: `x >> n`
-            // is `x` divided by 2^n, rounded down.
-            let ys = vec![(&full[0].0 >> n, &full[full.len() - 1].1 >> n)];
-            let d = compare_dom(op, c, &ys)?;
-            let xs = d
-                .into_iter()
-                .map(|(lo, hi)| (lo << n, ((hi + 1) << n) - 1))
-                .collect();
-            Some(meet(&norm(xs), full))
+            let (min, max) = (&full[0].0, &full[full.len() - 1].1);
+            let gs = interval::range(g, &|_, _| (min.clone(), max.clone()))?;
+            let d = compare_dom(op, c, &vec![gs])?;
+            preimage(g, id, d, full)
         }
         _ => None,
     }
 }
 
-/// The shift `n` when `e` is variable `id` (0) or `x >> n` of it with a
-/// constant `n`, either maybe cast to a type keeping every value.
-fn shifted(e: &Expr, id: VarId) -> Option<usize> {
+/// The least and greatest values of variable `id`, of those in `cur`, for
+/// which condition `e` holds, when `e` is on it alone in a form held here
+/// and leaves it a value.
+pub fn hull(e: &Expr, id: VarId, cur: &(BigInt, BigInt)) -> Option<(BigInt, BigInt)> {
+    let d = cond_dom(e, id, &vec![cur.clone()])?;
+    match (d.first(), d.last()) {
+        (Some(f), Some(l)) => Some((f.0.clone(), l.1.clone())),
+        _ => None,
+    }
+}
+
+/// The values of variable `id` (of the values `full`) for which `e` takes
+/// a value in `d`, when `e` is the variable under monotonic operations
+/// with constants: a cast keeping every value, adding or subtracting a
+/// constant, multiplying by a positive constant, dividing an unsigned
+/// value by a positive constant, a right shift by a constant.
+fn preimage(e: &Expr, id: VarId, d: Dom, full: &Dom) -> Option<Dom> {
+    let map = |d: Dom, f: &dyn Fn(BigInt, BigInt) -> (BigInt, BigInt)| -> Dom {
+        norm(d.into_iter().map(|(lo, hi)| f(lo, hi)).collect())
+    };
+    let konst = |e: &Expr| e.as_const().cloned();
     match e {
-        _ if is_var(e, id) => Some(0),
+        _ if is_var(e, id) => Some(meet(&d, full)),
         Expr::Un(UnOp::Cast, a, ty) => {
             let t = a.ty();
             if ty.min() <= t.min() && t.max() <= ty.max() {
-                shifted(a, id)
+                preimage(a, id, d, full)
             } else {
                 None
             }
         }
-        Expr::Bin(BinOp::Shr, x, n, _) if is_var(x, id) => {
+        Expr::Bin(BinOp::Add, a, b, _) => {
+            let (x, k) = match (konst(a), konst(b)) {
+                (None, Some(k)) => (a, k),
+                (Some(k), None) => (b, k),
+                _ => return None,
+            };
+            preimage(x, id, map(d, &|lo, hi| (lo - &k, hi - &k)), full)
+        }
+        Expr::Bin(BinOp::Sub, a, b, _) => match (konst(a), konst(b)) {
+            (None, Some(k)) => preimage(a, id, map(d, &|lo, hi| (lo + &k, hi + &k)), full),
+            (Some(k), None) => preimage(b, id, map(d, &|lo, hi| (&k - hi, &k - lo)), full),
+            _ => None,
+        },
+        Expr::Bin(BinOp::Mul, a, b, _) => {
+            let (x, k) = match (konst(a), konst(b)) {
+                (None, Some(k)) => (a, k),
+                (Some(k), None) => (b, k),
+                _ => return None,
+            };
+            if !k.is_positive() {
+                return None;
+            }
+            let d = map(d, &|lo, hi| (-floor_div(-lo, &k), floor_div(hi, &k)));
+            preimage(x, id, d, full)
+        }
+        Expr::Bin(BinOp::Div, a, b, _) if !a.ty().signed => {
+            let k = konst(b).filter(|k| k.is_positive())?;
+            let d = map(d, &|lo, hi| {
+                let lo = lo.max(BigInt::zero());
+                (lo * &k, hi * &k + &k - 1)
+            });
+            preimage(a, id, d, full)
+        }
+        Expr::Bin(BinOp::Shr, a, n, _) => {
+            // `a >> n` is `a` divided by 2^n, rounded down, for signed and
+            // unsigned values alike; a shift past the width leaves the
+            // same as one by the width.
             let Expr::Const(c, t) = &**n else {
                 return None;
             };
-            Some(shift_amount(c, *t).min(u64::from(x.ty().width)) as usize)
+            let n = shift_amount(c, *t).min(u64::from(a.ty().width));
+            let d = map(d, &|lo, hi| (lo << n, ((hi + 1) << n) - 1));
+            preimage(a, id, d, full)
         }
         _ => None,
+    }
+}
+
+/// `a / k` rounded down, for a non-zero `k`.
+fn floor_div(a: BigInt, k: &BigInt) -> BigInt {
+    let q = &a / k;
+    if &q * k != a && (a.is_negative() != k.is_negative()) {
+        q - 1
+    } else {
+        q
     }
 }
 
@@ -190,6 +281,156 @@ fn flip(op: BinOp) -> BinOp {
     }
 }
 
+/// The domains of the variables `vars` by the top-level hard items on
+/// each alone (as far as `cond_dom` reads them) and an enum's variants:
+/// the values to draw from when they are tied to others.
+pub fn own_doms(p: &Problem, items: &[&Item], vars: &[VarId]) -> HashMap<VarId, Dom> {
+    let mut out: HashMap<VarId, Dom> = HashMap::default();
+    for &id in vars {
+        let v = &p.vars[id];
+        let mut dom = full(v.ty);
+        if let Some(points) = &v.domain {
+            dom = meet(
+                &dom,
+                &norm(points.iter().map(|x| (x.clone(), x.clone())).collect()),
+            );
+        }
+        out.insert(id, dom);
+    }
+    for it in items {
+        let Item::Hard(e, _) = it else {
+            continue;
+        };
+        let mut vs = Vec::new();
+        e.vars(&mut vs);
+        vs.sort_unstable();
+        vs.dedup();
+        let [id] = vs[..] else {
+            continue;
+        };
+        let Some(cur) = out.get_mut(&id) else {
+            continue;
+        };
+        if let Some(d) = cond_dom(e, id, &full(p.vars[id].ty)) {
+            *cur = meet(cur, &d);
+        }
+    }
+    out
+}
+
+/// The domain of variable `id` to draw a `solve_before` choice from,
+/// with the values `fixed` so far: its own domain (`own`, as `own_doms`
+/// gives it), narrowed by each top-level hard item read with the values
+/// fixed as constants, where it is then on `id` alone (as `cond_dom` reads
+/// it), or compares `id` with an expression not reading it (`id == e`,
+/// `id < e`, ...), whose range bounds `id`, the other variables in the
+/// hulls of their own domains (`others`).
+pub fn before_dom(
+    p: &Problem,
+    items: &[&Item],
+    id: VarId,
+    own: &Dom,
+    others: &HashMap<VarId, Dom>,
+    fixed: &HashMap<VarId, BigInt>,
+) -> Dom {
+    let ty = p.vars[id].ty;
+    let whole = full(ty);
+    let mut dom = own.clone();
+    for it in items {
+        let Item::Hard(e, _) = it else {
+            continue;
+        };
+        if !reads_var(e, id) {
+            continue;
+        }
+        let e = fix(e, fixed);
+        let mut vs = Vec::new();
+        e.vars(&mut vs);
+        let d = if vs.iter().all(|v| *v == id) {
+            cond_dom(&e, id, &whole)
+        } else {
+            compare_range(&e, id, others, ty, &whole)
+        };
+        if let Some(d) = d {
+            dom = meet(&dom, &d);
+        }
+    }
+    dom
+}
+
+/// The values of `id` (of `whole`) that `id op e` allows, `e` not reading
+/// `id` and in its range by the hulls of the domains `others`.
+fn compare_range(
+    e: &Expr,
+    id: VarId,
+    others: &HashMap<VarId, Dom>,
+    ty: Ty,
+    whole: &Dom,
+) -> Option<Dom> {
+    let Expr::Bin(op, a, b, _) = e else {
+        return None;
+    };
+    let (op, rest) = if is_var(a, id) {
+        (*op, b)
+    } else if is_var(b, id) {
+        (flip(*op), a)
+    } else {
+        return None;
+    };
+    if reads_var(rest, id) {
+        return None;
+    }
+    let var = |v: VarId, t: Ty| match others.get(&v) {
+        Some(d) if !d.is_empty() => (d[0].0.clone(), d[d.len() - 1].1.clone()),
+        _ => (t.min(), t.max()),
+    };
+    let (lo, hi) = interval::range(rest, &var)?;
+    let d = match op {
+        BinOp::Eq => vec![(lo, hi)],
+        BinOp::Lt => vec![(ty.min(), hi - 1)],
+        BinOp::Le => vec![(ty.min(), hi)],
+        BinOp::Gt => vec![(lo + 1, ty.max())],
+        BinOp::Ge => vec![(lo, ty.max())],
+        _ => return None,
+    };
+    Some(meet(&norm(d), whole))
+}
+
+fn reads_var(e: &Expr, id: VarId) -> bool {
+    let mut vs = Vec::new();
+    e.vars(&mut vs);
+    vs.contains(&id)
+}
+
+/// `it` with the variables `fixed` replaced by their values.
+pub(crate) fn fix_item(it: &Item, fixed: &HashMap<VarId, BigInt>) -> Item {
+    match it {
+        Item::Hard(e, o) => Item::Hard(fix(e, fixed), *o),
+        Item::Soft(e, prio) => Item::Soft(fix(e, fixed), *prio),
+        Item::Dist(e, ranges, o) => Item::Dist(fix(e, fixed), ranges.clone(), *o),
+        Item::If(c, a, b) => Item::If(
+            fix(c, fixed),
+            a.iter().map(|i| fix_item(i, fixed)).collect(),
+            b.iter().map(|i| fix_item(i, fixed)).collect(),
+        ),
+    }
+}
+
+/// `e` with the variables `fixed` replaced by their values.
+fn fix(e: &Expr, fixed: &HashMap<VarId, BigInt>) -> Expr {
+    match e {
+        Expr::Var(v, ty) => match fixed.get(v) {
+            Some(x) => Expr::konst_ty(x.clone(), *ty),
+            None => e.clone(),
+        },
+        Expr::Const(..) | Expr::Skip => e.clone(),
+        Expr::Un(UnOp::Cast, a, ty) => Expr::cast(fix(a, fixed), *ty),
+        Expr::Un(op, a, _) => Expr::un(*op, fix(a, fixed)),
+        Expr::Bin(op, a, b, _) => Expr::bin(*op, fix(a, fixed), fix(b, fixed)),
+        Expr::Ite(c, a, b, _) => Expr::ite(fix(c, fixed), fix(a, fixed), fix(b, fixed)),
+    }
+}
+
 /// What bounds one variable.
 #[derive(Default)]
 struct Bounds<'p> {
@@ -198,17 +439,45 @@ struct Bounds<'p> {
     dists: Vec<(&'p [DistRange], OriginId)>,
 }
 
-/// The variables of `used` that are solved here, and their values; the
-/// error names the constraints that leave one no value.
-pub fn solve_alone(
+/// A variable solved alone: the domain it is drawn from (its soft
+/// constraints applied), and the `dist` it is drawn by, if any.
+pub struct AloneVar {
+    pub id: VarId,
+    dom: Dom,
+    dist: Option<Vec<DistRange>>,
+}
+
+/// Why the variables alone have no values.
+pub enum AloneError {
+    /// The constraints that leave a variable no value.
+    Unsat(Vec<OriginId>),
+    /// A `Vec` length whose domain passes its limit: its index in
+    /// `Problem::bounded`.
+    Unbounded(usize),
+}
+
+impl AloneError {
+    pub fn to_error(&self, p: &Problem) -> RandError {
+        match self {
+            AloneError::Unsat(core) => RandError::unsat(p, core),
+            AloneError::Unbounded(i) => {
+                let (_, limit, path) = &p.bounded[*i];
+                super::solve::unbounded(p, path, limit)
+            }
+        }
+    }
+}
+
+/// The variables of `used` (sorted) that are solved here, with what they
+/// are drawn from: what does not change while the problem does not.
+pub fn prepare_alone(
     p: &Problem,
-    used: &HashSet<VarId>,
-    rng: &mut SplitMix64,
-) -> Result<HashMap<VarId, BigInt>, RandError> {
-    let mut out: HashSet<VarId> = p.before.iter().flatten().copied().collect();
-    out.extend(p.bounded.iter().map(|b| b.0));
-    let mut bounds: HashMap<VarId, Bounds> = HashMap::new();
-    for it in &p.items {
+    items: &[&Item],
+    used: &[VarId],
+) -> Result<Vec<AloneVar>, AloneError> {
+    let mut out: HashSet<VarId> = HashSet::default();
+    let mut bounds: HashMap<VarId, Bounds> = HashMap::default();
+    for it in items {
         let mut vs = Vec::new();
         item_vars(it, &mut vs);
         vs.sort_unstable();
@@ -239,10 +508,8 @@ pub fn solve_alone(
         }
     }
 
-    let mut ids: Vec<VarId> = used.iter().copied().filter(|v| !out.contains(v)).collect();
-    ids.sort_unstable();
-    let mut values = HashMap::new();
-    for id in ids {
+    let mut vars = Vec::new();
+    for &id in used.iter().filter(|v| !out.contains(v)) {
         let v = &p.vars[id];
         let b = bounds.remove(&id).unwrap_or_default();
         let mut dom = full(v.ty);
@@ -272,7 +539,13 @@ pub fn solve_alone(
                 .map(|(_, o)| *o)
                 .chain(b.dists.iter().map(|(_, o)| *o))
                 .collect();
-            return Err(RandError::unsat(p, &core));
+            return Err(AloneError::Unsat(core));
+        }
+        // A `Vec` length whose domain passes its limit.
+        if let Some(i) = p.bounded.iter().position(|b| b.0 == id)
+            && dom.last().is_some_and(|(_, hi)| hi > &p.bounded[i].1)
+        {
+            return Err(AloneError::Unbounded(i));
         }
         // Soft constraints, highest priority first, each kept if it fits.
         let mut soft = b.soft;
@@ -283,13 +556,23 @@ pub fn solve_alone(
                 dom = m;
             }
         }
-        let value = match b.dists.first() {
-            Some((ranges, _)) => pick_dist(ranges, &dom, rng),
-            None => pick(&dom, rng),
-        };
-        values.insert(id, value);
+        let dist = b.dists.first().map(|(ranges, _)| ranges.to_vec());
+        vars.push(AloneVar { id, dom, dist });
     }
-    Ok(values)
+    Ok(vars)
+}
+
+/// Draws the variables alone, in their order.
+pub fn draw_alone(vars: &[AloneVar], rng: &mut SplitMix64) -> HashMap<VarId, BigInt> {
+    let mut values = HashMap::default();
+    for v in vars {
+        let value = match &v.dist {
+            Some(ranges) => pick_dist(ranges, &v.dom, rng),
+            None => pick(&v.dom, rng),
+        };
+        values.insert(v.id, value);
+    }
+    values
 }
 
 /// A value of `dom` by a `dist`'s weights: each value weighs its range's

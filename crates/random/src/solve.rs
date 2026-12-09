@@ -1,6 +1,6 @@
 //! Solving a problem in stages (see `random-design.md`).
 
-use std::collections::HashSet;
+use crate::hash::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use num_bigint::BigInt;
@@ -10,11 +10,13 @@ use super::RandError;
 use super::blast::Blaster;
 use super::domain::{self, item_vars};
 use super::ir::{BinOp, DistRange, Expr, Item, Origin, VarId, eval};
+use super::optimize::{self, optimize};
 use super::rng::SplitMix64;
 use super::sat::{Lit, SatSolver, SolveResult};
+use super::stats::{self, Timer};
 use super::value::Ty;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct VarInfo {
     pub name: String,
     pub ty: Ty,
@@ -43,97 +45,363 @@ pub struct Problem {
 /// Retries for picking a value of a `solve_before` or `dist` variable.
 const PICK_TRIES: usize = 8;
 
+/// Tries for drawing the variables tied to others all at once, before the
+/// SAT solver: a try is checked by the evaluator, at a few microseconds,
+/// against hundreds for bit-blasting and solving.
+const JOINT_TRIES: usize = 32;
+
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[cfg(test)]
+thread_local! {
+    /// Whether variables are declared with the bits of their ranges only;
+    /// off in the tests of the circuit, which fix every variable by an
+    /// item on it alone (and would leave no free bit).
+    pub static NARROW: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// Whether every problem goes to the SAT solver (no variable alone, no
+    /// draw all at once), for the tests of the circuit.
+    pub static SAT_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn narrow() -> bool {
+    #[cfg(test)]
+    {
+        NARROW.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
+
+fn sat_only() -> bool {
+    #[cfg(test)]
+    {
+        SAT_ONLY.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+/// Solves `p`; `sat` makes the SAT solver, only when one is needed.
 pub fn solve(
     p: &Problem,
     rng: &mut SplitMix64,
-    sat: &mut dyn SatSolver,
+    sat: &mut dyn FnMut() -> Box<dyn SatSolver>,
+    timeout: Option<Duration>,
+) -> Result<Vec<BigInt>, RandError> {
+    let plan = plan(p);
+    let mut values = solve_items(p, &plan.items, &plan.defs, &plan.prep, rng, sat, timeout)?;
+    optimize::compute_defs(&plan.defs, &mut values);
+    debug_assert!(check(p, &values), "the solution satisfies the constraints");
+    Ok(values)
+}
+
+/// What `solve` prepares from a problem alone, kept to reuse while the
+/// same problem comes back (see `random-design.md`, "Plan cache").
+struct Plan {
+    /// The optimized items.
+    items: Vec<Item>,
+    /// The defined variables and their expressions.
+    defs: Vec<(VarId, Expr)>,
+    prep: Prep,
+}
+
+/// What the stages read of the problem and its items, before they draw.
+struct Prep {
+    /// The variables alone, or why they have no value.
+    alone: Result<Vec<domain::AloneVar>, domain::AloneError>,
+    /// The items that read no variable alone: their indices.
+    rest: Vec<usize>,
+    /// The variables of `used` not alone; sorted.
+    rest_used: Vec<VarId>,
+    /// The domains of those by the items on each alone
+    /// (`domain::own_doms`), for the draws all at once and `solve_before`.
+    own: HashMap<VarId, domain::Dom>,
+    /// The ranges the items on each alone give them, for the bits they
+    /// are declared with.
+    bounds: HashMap<VarId, (BigInt, BigInt)>,
+}
+
+impl Prep {
+    fn of(p: &Problem, items: &[Item], defined: &HashSet<VarId>) -> Prep {
+        let refs: Vec<&Item> = items.iter().collect();
+        let mut used = Vec::new();
+        for it in items {
+            item_vars(it, &mut used);
+        }
+        for b in &p.before {
+            used.extend(b);
+        }
+        used.extend(p.bounded.iter().map(|b| b.0));
+        used.retain(|v| !defined.contains(v));
+        used.sort_unstable();
+        used.dedup();
+        let alone = if sat_only() {
+            Ok(Vec::new())
+        } else {
+            domain::prepare_alone(p, &refs, &used)
+        };
+        let alone_ids: HashSet<VarId> = match &alone {
+            Ok(vs) => vs.iter().map(|v| v.id).collect(),
+            Err(_) => HashSet::default(),
+        };
+        let rest: Vec<usize> = (0..items.len())
+            .filter(|i| {
+                let mut vs = Vec::new();
+                item_vars(&items[*i], &mut vs);
+                !vs.iter().any(|v| alone_ids.contains(v))
+            })
+            .collect();
+        // The variables the items, `solve_before` and the limits read but
+        // for those defined, less those alone.
+        let rest_used: Vec<VarId> = used
+            .iter()
+            .copied()
+            .filter(|v| !alone_ids.contains(v))
+            .collect();
+        let rest_items: Vec<&Item> = rest.iter().map(|i| &items[*i]).collect();
+        let own = domain::own_doms(p, &rest_items, &rest_used);
+        let bounds = if narrow() {
+            optimize::bounds(p, rest_items.iter().copied())
+        } else {
+            HashMap::default()
+        };
+        Prep {
+            alone,
+            rest,
+            rest_used,
+            own,
+            bounds,
+        }
+    }
+}
+
+/// What a plan depends on: the problem but for what only its reports read.
+struct Key {
+    vars: Vec<VarInfo>,
+    items: Vec<Item>,
+    before: Vec<Vec<VarId>>,
+    bounded: Vec<(VarId, BigInt, String)>,
+}
+
+impl Key {
+    fn of(p: &Problem) -> Key {
+        Key {
+            vars: p.vars.clone(),
+            items: p.items.clone(),
+            before: p.before.clone(),
+            bounded: p.bounded.clone(),
+        }
+    }
+
+    fn hash(p: &Problem) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = rustc_hash::FxHasher::default();
+        p.vars.hash(&mut h);
+        p.items.hash(&mut h);
+        p.before.hash(&mut h);
+        p.bounded.hash(&mut h);
+        h.finish()
+    }
+
+    fn matches(&self, p: &Problem) -> bool {
+        self.vars == p.vars
+            && self.items == p.items
+            && self.before == p.before
+            && self.bounded == p.bounded
+    }
+}
+
+/// The plans kept on a thread, the oldest dropped beyond `PLANS`.
+#[derive(Default)]
+struct PlanCache {
+    map: HashMap<u64, (Key, std::rc::Rc<Plan>)>,
+    order: std::collections::VecDeque<u64>,
+}
+
+/// The plans kept on a thread.
+const PLANS: usize = 64;
+
+thread_local! {
+    static PLAN_CACHE: std::cell::RefCell<PlanCache> = Default::default();
+}
+
+/// The plan of `p`: kept from an earlier call with the same problem, or
+/// made now and kept.
+fn plan(p: &Problem) -> std::rc::Rc<Plan> {
+    let h = Key::hash(p);
+    let hit = PLAN_CACHE.with(|c| {
+        let c = c.borrow();
+        c.map
+            .get(&h)
+            .filter(|(k, _)| k.matches(p))
+            .map(|(_, plan)| plan.clone())
+    });
+    stats::mark("plan cached", hit.is_none());
+    if let Some(plan) = hit {
+        return plan;
+    }
+    let opt = stats::time("optimize", || optimize(p));
+    let items: Vec<Item> = opt.items.into_iter().map(|c| c.into_owned()).collect();
+    let defined: HashSet<VarId> = opt.defs.iter().map(|d| d.0).collect();
+    let prep = stats::time("prepare", || Prep::of(p, &items, &defined));
+    let plan = std::rc::Rc::new(Plan {
+        items,
+        defs: opt.defs,
+        prep,
+    });
+    PLAN_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.map.insert(h, (Key::of(p), plan.clone())).is_none() {
+            c.order.push_back(h);
+        }
+        while c.order.len() > PLANS {
+            if let Some(old) = c.order.pop_front() {
+                c.map.remove(&old);
+            }
+        }
+    });
+    plan
+}
+
+/// Solves `p` without optimizing it, for the tests of the circuit.
+#[cfg(test)]
+pub fn solve_unoptimized(
+    p: &Problem,
+    rng: &mut SplitMix64,
+    sat: &mut dyn FnMut() -> Box<dyn SatSolver>,
+    timeout: Option<Duration>,
+) -> Result<Vec<BigInt>, RandError> {
+    let prep = Prep::of(p, &p.items, &HashSet::default());
+    solve_items(p, &p.items, &[], &prep, rng, sat, timeout)
+}
+
+/// Solves `p` with its items replaced by `items` (the optimized ones),
+/// but for the variables `defs` defines, computed afterwards; `prep` is
+/// what is read of them before drawing.
+fn solve_items(
+    p: &Problem,
+    items: &[Item],
+    defs: &[(VarId, Expr)],
+    prep: &Prep,
+    rng: &mut SplitMix64,
+    sat: &mut dyn FnMut() -> Box<dyn SatSolver>,
     timeout: Option<Duration>,
 ) -> Result<Vec<BigInt>, RandError> {
     let deadline = timeout.map(|t| Instant::now() + t);
-    sat.set_deadline(deadline);
-
-    // Variables used by the constraints; the others are picked directly.
-    let mut used = Vec::new();
-    for it in &p.items {
-        item_vars(it, &mut used);
-    }
-    for b in &p.before {
-        used.extend(b);
-    }
-    used.extend(p.bounded.iter().map(|b| b.0));
-    let used: HashSet<VarId> = used.into_iter().collect();
+    let defined: HashSet<VarId> = defs.iter().map(|d| d.0).collect();
 
     // Variables bound only alone by constants: drawn from their domains.
-    let alone = domain::solve_alone(p, &used, rng)?;
-    let items: Vec<&Item> = p
-        .items
-        .iter()
-        .filter(|it| {
-            let mut vs = Vec::new();
-            item_vars(it, &mut vs);
-            !vs.iter().any(|v| alone.contains_key(v))
-        })
-        .collect();
+    let alone = match &prep.alone {
+        Ok(vs) => stats::time("alone", || domain::draw_alone(vs, rng)),
+        Err(e) => return Err(e.to_error(p)),
+    };
+    let items: Vec<&Item> = prep.rest.iter().map(|i| &items[*i]).collect();
 
     let mut values: Vec<BigInt> = vec![BigInt::zero(); p.vars.len()];
     for (id, v) in &alone {
         values[*id] = v.clone();
     }
-    let used: HashSet<VarId> = used
-        .into_iter()
-        .filter(|v| !alone.contains_key(v))
-        .collect();
+    let used: HashSet<VarId> = prep.rest_used.iter().copied().collect();
     if items.is_empty() && used.is_empty() {
         for (id, v) in p.vars.iter().enumerate() {
             if !alone.contains_key(&id) {
                 values[id] = random_value(v, rng);
             }
         }
-        debug_assert!(check(p, &values), "the solution satisfies the constraints");
         return Ok(values);
     }
 
-    let mut bl = Blaster::new(sat);
+    // All at once, before the SAT solver: not with a `solve_before` (its
+    // first side is chosen first) or a `dist` (its weights), which the
+    // stages below keep.
+    if p.before.is_empty() && !items.iter().any(|it| has_dist(it)) && !sat_only() {
+        let t = Timer::start();
+        let drawn = draw_joint(p, &items, &prep.rest_used, &prep.own, &mut values, rng);
+        t.stop("joint");
+        stats::mark("joint drawn", !drawn);
+        if drawn {
+            for (id, v) in p.vars.iter().enumerate() {
+                if !alone.contains_key(&id) && !used.contains(&id) {
+                    values[id] = random_value(v, rng);
+                }
+            }
+            return Ok(values);
+        }
+    }
+
+    // `solve_before` without the SAT solver: the first sides drawn in order
+    // from their domains, then the rest all at once. Where the rest is not
+    // drawn, the choices go to the SAT solver as the first candidates, so
+    // that one is dropped only where it leaves no solution (a miss alone
+    // would weigh it by how much of the box its solutions fill).
+    let mut pre: Vec<(VarId, BigInt)> = Vec::new();
+    if !p.before.is_empty() && !items.iter().any(|it| has_dist(it)) && !sat_only() {
+        let t = Timer::start();
+        let drawn = draw_before(p, &items, prep, &alone, &mut pre, &mut values, rng);
+        t.stop("joint before");
+        stats::mark("joint before drawn", drawn != Some(true));
+        let solved = match drawn {
+            Some(true) => true,
+            // The choices as constants, by circuits smaller than the
+            // problem's.
+            Some(false) => match solve_fixed(p, &items, prep, &alone, &pre, rng, sat, deadline)? {
+                Some(vs) => {
+                    for (id, v) in vs {
+                        values[id] = v;
+                    }
+                    true
+                }
+                None => false,
+            },
+            None => false,
+        };
+        stats::mark("solved before", !solved);
+        if solved {
+            for (id, v) in p.vars.iter().enumerate() {
+                if !alone.contains_key(&id) && !used.contains(&id) {
+                    values[id] = random_value(v, rng);
+                }
+            }
+            return Ok(values);
+        }
+    }
+    let mut pre = pre.into_iter().peekable();
+
+    let blast = Timer::start();
+    // Made only here: most calls are solved before (variables alone, the
+    // draw all at once), and making and dropping one costs.
+    let mut solver = sat();
+    solver.set_deadline(deadline);
+    let mut bl = Blaster::new(solver.as_mut());
+    // The ranges the items on each variable alone give it: its bits
+    // beyond them are constants.
+    let own = &prep.bounds;
     for (id, v) in p.vars.iter().enumerate() {
         if alone.contains_key(&id) {
             continue;
         }
         if used.contains(&id) {
             let pol: Vec<bool> = (0..v.ty.width).map(|_| rng.next_u64() & 1 == 1).collect();
-            bl.declare_var(id, v.ty, &pol);
+            match own.get(&id) {
+                Some((lo, hi)) if lo <= hi => bl.declare_var_in(id, v.ty, &pol, lo, hi),
+                _ => bl.declare_var(id, v.ty, &pol),
+            }
         } else {
             values[id] = random_value(v, rng);
         }
     }
 
     // Hard items get a selector each, so that the unsat core names them.
-    let mut hard: Vec<(Lit, usize)> = Vec::new();
-    let mut soft: Vec<(Lit, usize)> = Vec::new();
-    let mut dists: Vec<(Expr, Vec<DistRange>)> = Vec::new();
-    let t = bl.tru();
-    for (id, v) in p.vars.iter().enumerate() {
-        if let (true, Some(dom)) = (used.contains(&id), &v.domain) {
-            let e = Expr::Var(id, v.ty);
-            let lits: Vec<Lit> = dom
-                .iter()
-                .map(|d| {
-                    let eq = Expr::bin(BinOp::Eq, e.clone(), Expr::konst_ty(d.clone(), v.ty));
-                    let b = bl.expr(&eq);
-                    b.bits[0]
-                })
-                .collect();
-            let l = bl.or_n(&lits);
-            bl.sat.add_clause(&[l]);
-        }
-    }
-    for it in &items {
-        encode_item(&mut bl, it, t, &mut hard, &mut soft, &mut dists);
-    }
+    let (hard, mut soft, dists) = encode_items(&mut bl, p, &used, &items);
+
+    blast.stop("blast");
 
     let mut assume: Vec<Lit> = hard.iter().map(|(l, _)| *l).collect();
-    match bl.sat.solve(&assume) {
+    match stats::sat("sat first", bl.sat, &assume) {
         SolveResult::Sat => {}
         SolveResult::Unsat => {
             let core: Vec<usize> = hard
@@ -146,21 +414,25 @@ pub fn solve(
         SolveResult::Interrupted => return Err(RandError::timeout(p)),
     }
 
-    // A `Vec` length the constraints do not bound.
+    // A `Vec` length the constraints do not bound: none when the bounds
+    // the items on the length alone give it are within the limit (a length
+    // alone was checked with its domain).
     for (id, limit, path) in &p.bounded {
+        // A defined length was bounded by its expression's range.
+        if alone.contains_key(id)
+            || defined.contains(id)
+            || own.get(id).is_some_and(|(_, hi)| hi <= limit)
+        {
+            continue;
+        }
         let ty = p.vars[*id].ty;
         let gt = Expr::bin(BinOp::Gt, Expr::Var(*id, ty), Expr::konst(limit.clone()));
         let l = cond_lit(&mut bl, &gt);
         let mut a = assume.clone();
         a.push(l);
-        match bl.sat.solve(&a) {
+        match stats::sat("sat bound", bl.sat, &a) {
             SolveResult::Sat => {
-                return Err(RandError::build(
-                    &p.owner,
-                    format!(
-                        "the length of `{path}` is not bounded: add a constraint like `{path}.len() <= N` (N <= {limit})"
-                    ),
-                ));
+                return Err(unbounded(p, path, limit));
             }
             SolveResult::Unsat => {}
             SolveResult::Interrupted => return Err(RandError::timeout(p)),
@@ -171,7 +443,7 @@ pub fn solve(
     soft.sort_by_key(|(_, prio)| std::cmp::Reverse(*prio));
     for (l, _) in &soft {
         assume.push(*l);
-        match bl.sat.solve(&assume) {
+        match stats::sat("sat soft", bl.sat, &assume) {
             SolveResult::Sat => {}
             SolveResult::Unsat => {
                 assume.pop();
@@ -180,29 +452,94 @@ pub fn solve(
         }
     }
 
-    // `solve_before`: fix the variables in order, each by a random value
-    // where it fits.
+    // `solve_before`: fix the variables in order, each by a value drawn
+    // from its own domain (the items on it alone) where it fits; a
+    // variable in several groups is fixed once.
+    let own = &prep.own;
+    let mut fixed_before: HashSet<VarId> = HashSet::default();
+    let mut before_values: Vec<(VarId, BigInt)> = Vec::new();
+    let mut fixed_map: HashMap<VarId, BigInt> = alone.clone();
     for group in &p.before {
         for &id in group {
+            // A variable alone is drawn from its domain already, uniformly
+            // over the values that leave a solution.
+            if !fixed_before.insert(id) || alone.contains_key(&id) {
+                continue;
+            }
             let v = &p.vars[id];
+            let dom = match own.get(&id) {
+                Some(d) => domain::before_dom(p, &items, id, d, own, &fixed_map),
+                None => Vec::new(),
+            };
+            // The choice drawn before the SAT solver, while the variables
+            // before it took theirs (the same domain, so the same draw).
+            let mut first = match pre.peek() {
+                Some((w, _)) if *w == id => pre.next().map(|(_, c)| c),
+                _ => None,
+            };
+            // The domain holds every value left a solution, and one is (the
+            // assumptions so far hold): a single value needs no check.
+            if let [(lo, hi)] = &dom[..]
+                && lo == hi
+            {
+                assume.extend(eq_lits(&bl, id, v.ty, lo));
+                fixed_map.insert(id, lo.clone());
+                before_values.push((id, lo.clone()));
+                continue;
+            }
             let mut fixed = false;
             for _ in 0..PICK_TRIES {
-                let cand = random_value(v, rng);
+                let cand = if let Some(c) = first.take() {
+                    c
+                } else if dom.is_empty() {
+                    random_value(v, rng)
+                } else {
+                    domain::pick(&dom, rng)
+                };
                 let lits = eq_lits(&bl, id, v.ty, &cand);
                 let n = assume.len();
                 assume.extend(lits);
-                match bl.sat.solve(&assume) {
+                match stats::sat("sat before", bl.sat, &assume) {
                     SolveResult::Sat => {
+                        fixed_map.insert(id, cand.clone());
+                        before_values.push((id, cand));
                         fixed = true;
                         break;
                     }
-                    SolveResult::Unsat => assume.truncate(n),
+                    SolveResult::Unsat => {
+                        assume.truncate(n);
+                        // The choices after it were drawn given this one.
+                        pre = Vec::new().into_iter().peekable();
+                    }
                     SolveResult::Interrupted => return Err(RandError::timeout(p)),
                 }
             }
             if !fixed {
-                fix_to_model(&mut bl, &mut assume, id, v.ty, p)?;
+                let v = fix_to_model(&mut bl, &mut assume, id, v.ty, p)?;
+                fixed_map.insert(id, v.clone());
+                before_values.push((id, v));
             }
+        }
+    }
+
+    // The rest all at once, the first sides fixed (and so read as
+    // constants), as before the SAT instance: not with a `dist`.
+    if !before_values.is_empty() && dists.is_empty() {
+        let rest: Vec<VarId> = prep
+            .rest_used
+            .iter()
+            .copied()
+            .filter(|v| !before_values.iter().any(|(w, _)| w == v))
+            .collect();
+        for (id, v) in &before_values {
+            values[*id] = v.clone();
+        }
+        let t = Timer::start();
+        let drawn = draw_joint(p, &items, &rest, &prep.own, &mut values, rng);
+        t.stop("joint after");
+        stats::mark("joint after drawn", !drawn);
+        if drawn {
+            return Ok(values);
         }
     }
 
@@ -232,7 +569,7 @@ pub fn solve(
             let b = bl.expr(&eq);
             bl.take_side();
             assume.push(b.bits[0]);
-            match bl.sat.solve(&assume) {
+            match stats::sat("sat dist", bl.sat, &assume) {
                 SolveResult::Sat => break,
                 SolveResult::Unsat => {
                     assume.pop();
@@ -242,7 +579,7 @@ pub fn solve(
         }
     }
 
-    match bl.sat.solve(&assume) {
+    match stats::sat("sat last", bl.sat, &assume) {
         SolveResult::Sat => {}
         SolveResult::Unsat => unreachable!("the assumptions were checked"),
         SolveResult::Interrupted => return Err(RandError::timeout(p)),
@@ -252,8 +589,337 @@ pub fn solve(
             values[id] = bl.model_value(id, v.ty);
         }
     }
-    debug_assert!(check(p, &values), "the solution satisfies the constraints");
     Ok(values)
+}
+
+/// `solve_before` before the SAT solver: each first side not alone drawn
+/// in order from its domain (`domain::before_dom`, given those drawn so
+/// far), into `pre`, then the rest all at once (`draw_joint`); whether the
+/// rest was drawn, or `None` where the choices were not all made (a domain
+/// empty) or a length may pass its limit. `pre` holds the choices made,
+/// for the SAT solver to try first.
+fn draw_before(
+    p: &Problem,
+    items: &[&Item],
+    prep: &Prep,
+    alone: &HashMap<VarId, BigInt>,
+    pre: &mut Vec<(VarId, BigInt)>,
+    values: &mut [BigInt],
+    rng: &mut SplitMix64,
+) -> Option<bool> {
+    let own = &prep.own;
+    let mut fixed: HashMap<VarId, BigInt> = alone.clone();
+    for group in &p.before {
+        for &id in group {
+            if fixed.contains_key(&id) {
+                continue;
+            }
+            let d = own.get(&id)?;
+            let dom = domain::before_dom(p, items, id, d, own, &fixed);
+            if dom.is_empty() {
+                return None;
+            }
+            let v = domain::pick(&dom, rng);
+            pre.push((id, v.clone()));
+            fixed.insert(id, v);
+        }
+    }
+    let rest: Vec<VarId> = prep
+        .rest_used
+        .iter()
+        .copied()
+        .filter(|v| !fixed.contains_key(v))
+        .collect();
+    // A length past its limit is for the SAT solver to check.
+    for (id, limit, _) in &p.bounded {
+        if prep
+            .rest_used
+            .contains(id)
+            .then(|| own.get(id))
+            .flatten()
+            .is_some_and(|d| d.last().is_some_and(|(_, hi)| hi > limit))
+        {
+            return None;
+        }
+    }
+    for (id, v) in pre.iter() {
+        values[*id] = v.clone();
+    }
+    Some(draw_joint(p, items, &rest, own, values, rng))
+}
+
+/// What a check of the first sides' choices by a circuit with them as
+/// constants found.
+enum Fixed {
+    /// A solution: the values of the variables declared.
+    Sat(Vec<(VarId, BigInt)>),
+    /// None, with the `soft` items or without.
+    Unsat,
+    /// None with every `soft` item, one without: whether the choices are
+    /// dropped depends on the `soft` items kept, which the stages decide.
+    Soft,
+}
+
+/// `solve_before` by circuits with the first sides' choices as constants,
+/// where the draw all at once missed: much smaller than the circuit of the
+/// whole problem, with the choices assumed, where an operation on them
+/// folds (a division by a size chosen first). The whole choice is checked
+/// first (a solution with it has every prefix too); else each choice in
+/// order, given those before it, each redrawn while it leaves no solution
+/// (`PICK_TRIES`), so that a choice is dropped only where it leaves none.
+/// Every `soft` item must hold, as in the draw all at once. `None` leaves
+/// the call to the stages (a `soft` item not kept, or the tries out).
+#[allow(clippy::too_many_arguments)]
+fn solve_fixed(
+    p: &Problem,
+    items: &[&Item],
+    prep: &Prep,
+    alone: &HashMap<VarId, BigInt>,
+    pre: &[(VarId, BigInt)],
+    rng: &mut SplitMix64,
+    sat: &mut dyn FnMut() -> Box<dyn SatSolver>,
+    deadline: Option<Instant>,
+) -> Result<Option<Vec<(VarId, BigInt)>>, RandError> {
+    let mut fixed: HashMap<VarId, BigInt> = pre.iter().cloned().collect();
+    let mut check = |fixed: &HashMap<VarId, BigInt>, rng: &mut SplitMix64| {
+        check_fixed(p, items, prep, fixed, rng, sat, deadline)
+    };
+    let model = match check(&fixed, rng)? {
+        Fixed::Sat(m) => Some(m),
+        Fixed::Soft => return Ok(None),
+        Fixed::Unsat => None,
+    };
+    let model = match model {
+        Some(m) => m,
+        None => {
+            // In order: the choices kept while those before them are.
+            let own = &prep.own;
+            let mut before: HashMap<VarId, BigInt> = alone.clone();
+            fixed.clear();
+            let mut kept = true;
+            let mut last = None;
+            for (id, first) in pre {
+                let mut cand = if kept {
+                    first.clone()
+                } else {
+                    let Some(d) = own.get(id) else {
+                        return Ok(None);
+                    };
+                    let dom = domain::before_dom(p, items, *id, d, own, &before);
+                    if dom.is_empty() {
+                        return Ok(None);
+                    }
+                    domain::pick(&dom, rng)
+                };
+                let mut found = None;
+                for _ in 0..PICK_TRIES {
+                    fixed.insert(*id, cand.clone());
+                    match check(&fixed, rng)? {
+                        Fixed::Sat(m) => {
+                            found = Some(m);
+                            break;
+                        }
+                        Fixed::Soft => return Ok(None),
+                        Fixed::Unsat => {
+                            kept = false;
+                            let Some(d) = own.get(id) else {
+                                return Ok(None);
+                            };
+                            let dom = domain::before_dom(p, items, *id, d, own, &before);
+                            if dom.is_empty() {
+                                return Ok(None);
+                            }
+                            cand = domain::pick(&dom, rng);
+                        }
+                    }
+                }
+                let Some(m) = found else {
+                    return Ok(None);
+                };
+                before.insert(*id, cand);
+                last = Some(m);
+            }
+            match last {
+                Some(m) => m,
+                None => return Ok(None),
+            }
+        }
+    };
+    let mut out: Vec<(VarId, BigInt)> = fixed.into_iter().collect();
+    out.extend(model);
+    Ok(Some(out))
+}
+
+/// Checks the items with the variables `fixed` as constants, by a circuit
+/// of the other variables of `prep.rest_used`.
+fn check_fixed(
+    p: &Problem,
+    items: &[&Item],
+    prep: &Prep,
+    fixed: &HashMap<VarId, BigInt>,
+    rng: &mut SplitMix64,
+    sat: &mut dyn FnMut() -> Box<dyn SatSolver>,
+    deadline: Option<Instant>,
+) -> Result<Fixed, RandError> {
+    let t = Timer::start();
+    let items: Vec<Item> = items.iter().map(|it| domain::fix_item(it, fixed)).collect();
+    let decl: Vec<VarId> = prep
+        .rest_used
+        .iter()
+        .copied()
+        .filter(|v| !fixed.contains_key(v))
+        .collect();
+    let mut solver = sat();
+    solver.set_deadline(deadline);
+    let mut bl = Blaster::new(solver.as_mut());
+    let bounds = if narrow() {
+        optimize::bounds(p, items.iter())
+    } else {
+        HashMap::default()
+    };
+    for &id in &decl {
+        let ty = p.vars[id].ty;
+        let pol: Vec<bool> = (0..ty.width).map(|_| rng.next_u64() & 1 == 1).collect();
+        match bounds.get(&id) {
+            Some((lo, hi)) if lo <= hi => bl.declare_var_in(id, ty, &pol, lo, hi),
+            _ => bl.declare_var(id, ty, &pol),
+        }
+    }
+    let refs: Vec<&Item> = items.iter().collect();
+    let used: HashSet<VarId> = decl.iter().copied().collect();
+    let (hard, soft, _) = encode_items(&mut bl, p, &used, &refs);
+    t.stop("blast fixed");
+    let mut assume: Vec<Lit> = hard.iter().map(|(l, _)| *l).collect();
+    let n = assume.len();
+    assume.extend(soft.iter().map(|(l, _)| *l));
+    let r = match stats::sat("sat fixed", bl.sat, &assume) {
+        SolveResult::Sat => {
+            let m = decl
+                .iter()
+                .map(|&id| (id, bl.model_value(id, p.vars[id].ty)))
+                .collect();
+            Fixed::Sat(m)
+        }
+        SolveResult::Unsat if soft.is_empty() => Fixed::Unsat,
+        SolveResult::Unsat => match stats::sat("sat fixed", bl.sat, &assume[..n]) {
+            SolveResult::Sat => Fixed::Soft,
+            SolveResult::Unsat => Fixed::Unsat,
+            SolveResult::Interrupted => return Err(RandError::timeout(p)),
+        },
+        SolveResult::Interrupted => return Err(RandError::timeout(p)),
+    };
+    Ok(r)
+}
+
+/// Encodes `items` and the variants of the enums of `used`: the hard
+/// items' selectors, the `soft` items', and the `dist`s.
+#[allow(clippy::type_complexity)]
+fn encode_items(
+    bl: &mut Blaster,
+    p: &Problem,
+    used: &HashSet<VarId>,
+    items: &[&Item],
+) -> (
+    Vec<(Lit, usize)>,
+    Vec<(Lit, usize)>,
+    Vec<(Expr, Vec<DistRange>)>,
+) {
+    let mut hard: Vec<(Lit, usize)> = Vec::new();
+    let mut soft: Vec<(Lit, usize)> = Vec::new();
+    let mut dists: Vec<(Expr, Vec<DistRange>)> = Vec::new();
+    let t = bl.tru();
+    for (id, v) in p.vars.iter().enumerate() {
+        if let (true, Some(dom)) = (used.contains(&id), &v.domain) {
+            let e = Expr::Var(id, v.ty);
+            let lits: Vec<Lit> = dom
+                .iter()
+                .map(|d| {
+                    let eq = Expr::bin(BinOp::Eq, e.clone(), Expr::konst_ty(d.clone(), v.ty));
+                    let b = bl.expr(&eq);
+                    b.bits[0]
+                })
+                .collect();
+            let l = bl.or_n(&lits);
+            bl.sat.add_clause(&[l]);
+        }
+    }
+    for it in items {
+        encode_item(bl, it, t, &mut hard, &mut soft, &mut dists);
+    }
+    (hard, soft, dists)
+}
+
+/// Draws the variables `ids` all at once, each uniformly from its own
+/// domain (`domain::own_doms`), and checks every item by the evaluator,
+/// `soft` ones included, up to `JOINT_TRIES` times; whether a draw held.
+/// A draw that holds is uniform over the solutions in the box of the
+/// domains (those keeping every `soft`). Not tried where a length's own
+/// domain passes its limit, which the SAT solver checks.
+fn draw_joint(
+    p: &Problem,
+    items: &[&Item],
+    ids: &[VarId],
+    doms: &HashMap<VarId, domain::Dom>,
+    values: &mut [BigInt],
+    rng: &mut SplitMix64,
+) -> bool {
+    if ids.iter().any(|id| doms[id].is_empty()) {
+        return false;
+    }
+    for (id, limit, _) in &p.bounded {
+        if ids.contains(id) && doms[id].last().is_some_and(|(_, hi)| hi > limit) {
+            return false;
+        }
+    }
+    for _ in 0..JOINT_TRIES {
+        for id in ids {
+            values[*id] = domain::pick(&doms[id], rng);
+        }
+        let var = |v: VarId| values[v].clone();
+        if items.iter().all(|it| holds(it, &var, true)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_dist(it: &Item) -> bool {
+    match it {
+        Item::Dist(..) => true,
+        Item::If(_, a, b) => a.iter().chain(b).any(has_dist),
+        Item::Hard(..) | Item::Soft(..) => false,
+    }
+}
+
+/// Whether item `it` holds; a `soft` one must hold too where `soft`.
+fn holds(it: &Item, var: &dyn Fn(VarId) -> BigInt, soft: bool) -> bool {
+    let t = |e: &Expr| eval(e, var).is_some_and(|v| !v.is_zero());
+    match it {
+        Item::Hard(e, _) => t(e),
+        Item::Soft(e, _) => !soft || t(e),
+        Item::Dist(e, ranges, _) => eval(e, var).is_some_and(|v| {
+            ranges
+                .iter()
+                .any(|r| !r.weight.is_zero() && r.lo <= v && v <= r.hi)
+        }),
+        Item::If(c, a, b) => {
+            if t(c) {
+                a.iter().all(|i| holds(i, var, soft))
+            } else {
+                b.iter().all(|i| holds(i, var, soft))
+            }
+        }
+    }
+}
+
+/// The error for a `Vec` length that may exceed its limit.
+pub fn unbounded(p: &Problem, path: &str, limit: &BigInt) -> RandError {
+    RandError::build(
+        &p.owner,
+        format!(
+            "the length of `{path}` is not bounded: add a constraint like `{path}.len() <= N` (N <= {limit})"
+        ),
+    )
 }
 
 fn fix_to_model(
@@ -262,13 +928,13 @@ fn fix_to_model(
     id: VarId,
     ty: Ty,
     p: &Problem,
-) -> Result<(), RandError> {
-    match bl.sat.solve(assume) {
+) -> Result<BigInt, RandError> {
+    match stats::sat("sat fix", bl.sat, assume) {
         SolveResult::Sat => {
             let v = bl.model_value(id, ty);
             let lits = eq_lits(bl, id, ty, &v);
             assume.extend(lits);
-            Ok(())
+            Ok(v)
         }
         SolveResult::Unsat => unreachable!("the assumptions were checked"),
         SolveResult::Interrupted => Err(RandError::timeout(p)),
@@ -360,26 +1026,7 @@ fn cond_lit(bl: &mut Blaster, e: &Expr) -> Lit {
 /// Checks a solution against the hard constraints.
 pub fn check(p: &Problem, values: &[BigInt]) -> bool {
     let var = |id: VarId| values[id].clone();
-    fn holds(it: &Item, var: &dyn Fn(VarId) -> BigInt) -> bool {
-        let t = |e: &Expr| eval(e, var).is_some_and(|v| !v.is_zero());
-        match it {
-            Item::Hard(e, _) => t(e),
-            Item::Soft(..) => true,
-            Item::Dist(e, ranges, _) => eval(e, var).is_some_and(|v| {
-                ranges
-                    .iter()
-                    .any(|r| !r.weight.is_zero() && r.lo <= v && v <= r.hi)
-            }),
-            Item::If(c, a, b) => {
-                if t(c) {
-                    a.iter().all(|i| holds(i, var))
-                } else {
-                    b.iter().all(|i| holds(i, var))
-                }
-            }
-        }
-    }
-    p.items.iter().all(|i| holds(i, &var))
+    p.items.iter().all(|i| holds(i, &var, false))
         && p.vars.iter().enumerate().all(|(id, v)| {
             v.domain.as_ref().is_none_or(|d| d.contains(&values[id]))
                 && v.ty.wrap(&values[id]) == values[id]

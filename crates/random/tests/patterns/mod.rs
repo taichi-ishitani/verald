@@ -1,0 +1,529 @@
+//! Constraint patterns shared by the solver's benchmark
+//! (`examples/solver_bench.rs`) and the distribution tests
+//! (`tests/distribution.rs`).
+
+#![allow(dead_code)]
+
+use bnum::types::{U256, U512};
+use verald_random::{RandEnum, constraints, randomize};
+
+/// A length alone in a narrow range: drawn from its domain, without SAT.
+#[randomize]
+#[derive(Clone, Debug, Default)]
+pub struct Alone {
+    #[rand]
+    pub len: u32,
+}
+
+#[constraints]
+impl Alone {
+    fn c() {
+        len >= 1;
+        len <= 32;
+    }
+}
+
+/// The same narrow range, tied to another variable: solved by SAT.
+#[randomize]
+#[derive(Clone, Debug, Default)]
+pub struct Narrow {
+    #[rand]
+    pub len: u32,
+    #[rand]
+    pub beats: u32,
+}
+
+#[constraints]
+impl Narrow {
+    fn c() {
+        len >= 1;
+        len <= 32;
+        beats == (len + 3) / 4;
+    }
+}
+
+/// Variables tied by a division by a variable.
+#[randomize]
+#[derive(Clone, Debug, Default)]
+pub struct Div {
+    #[rand]
+    pub x: u32,
+    #[rand]
+    pub y: u32,
+    #[rand]
+    pub q: u32,
+}
+
+#[constraints]
+impl Div {
+    fn c() {
+        x < 4096;
+        y >= 1;
+        y <= 16;
+        q == x / y;
+    }
+}
+
+/// A sum fixed by a constant, neither side a variable alone: moving a
+/// term across leaves the size alone.
+#[randomize]
+#[derive(Clone, Debug, Default)]
+pub struct Sum {
+    #[rand]
+    pub addr: u32,
+    #[rand]
+    pub size: u32,
+    pub limit: u32,
+}
+
+impl Sum {
+    pub fn new() -> Sum {
+        Sum {
+            limit: 0x1000,
+            ..Default::default()
+        }
+    }
+}
+
+#[constraints]
+impl Sum {
+    fn c() {
+        addr + size == limit;
+        size >= 1;
+        size <= 256;
+    }
+}
+
+/// A sum fixed by a constant with another tie between its terms: moving a
+/// term across still leaves a condition for SAT.
+#[randomize]
+#[derive(Clone, Debug, Default)]
+pub struct SumTied {
+    #[rand]
+    pub b: u8,
+    #[rand]
+    pub c: u8,
+}
+
+#[constraints]
+impl SumTied {
+    fn tie() {
+        b + c == 100;
+        b < c;
+    }
+}
+
+/// Two variables tied by an order, which no rewriting unties: drawn all
+/// at once and checked, uniform over the pairs.
+#[randomize]
+#[derive(Clone, Debug, Default)]
+pub struct Pair {
+    #[rand]
+    pub x: u8,
+    #[rand]
+    pub y: u8,
+}
+
+#[constraints]
+impl Pair {
+    fn c() {
+        x <= 7;
+        y <= 7;
+        x < y;
+    }
+}
+
+/// Bus data wider than 128 bits, each element bounded alone: drawn from
+/// its domain, without SAT.
+#[randomize]
+#[derive(Clone, Debug, Default)]
+pub struct WideAlone {
+    #[rand]
+    pub data: Vec<U512>,
+}
+
+#[constraints]
+impl WideAlone {
+    fn c() {
+        data.len() >= 1;
+        data.len() <= 8;
+        for i in 0..data.len() {
+            data[i] >> 384 == 0;
+            data[i] != 0;
+        }
+    }
+}
+
+/// Wide variables tied by an order and a definition: drawn all at once
+/// (half the draws hold), the definition computed.
+#[randomize]
+#[derive(Clone, Debug, Default)]
+pub struct WideTied {
+    #[rand]
+    pub a: U512,
+    #[rand]
+    pub b: U512,
+    #[rand]
+    pub c: U512,
+}
+
+#[constraints]
+impl WideTied {
+    fn tie() {
+        a < b;
+        c == a ^ b;
+    }
+}
+
+/// Wide data under a random mask, which draws seldom keep: solved by SAT
+/// over 512-bit variables.
+#[randomize]
+#[derive(Clone, Debug, Default)]
+pub struct WideMask {
+    #[rand]
+    pub mask: U512,
+    #[rand]
+    pub data: Vec<U512>,
+}
+
+#[constraints]
+impl WideMask {
+    fn c() {
+        mask != 0;
+        data.len() >= 1;
+        data.len() <= 4;
+        for i in 0..data.len() {
+            data[i] & mask == data[i];
+        }
+    }
+}
+
+/// An address aligned to a transfer size (as AXI's `AxSIZE`), the size
+/// usually chosen first: the share of addresses allowed halves with each
+/// size.
+#[randomize]
+#[derive(Clone, Debug, Default)]
+pub struct Aligned {
+    #[rand]
+    pub size: u8,
+    #[rand]
+    pub addr: u64,
+}
+
+#[constraints]
+impl Aligned {
+    fn c() {
+        size <= 7;
+        addr >> 32 == 0;
+        addr % (1 << size) == 0;
+    }
+}
+
+impl Aligned {
+    /// With the size chosen first.
+    pub fn randomize_size_first(&mut self) {
+        verald_random::randomize_with!(*self, {
+            solve_before([size], [addr]);
+        })
+        .unwrap();
+    }
+}
+
+/// A `Vec` of increasing elements: a size phase and an elements phase
+/// where the elements depend on each other.
+#[randomize]
+#[derive(Clone, Debug, Default)]
+pub struct Array {
+    #[rand]
+    pub list: Vec<u16>,
+}
+
+#[constraints]
+impl Array {
+    fn size() {
+        list.len() >= 1;
+        list.len() <= 16;
+    }
+    fn increasing() {
+        for i in 0..list.len() {
+            list[i] < 1000;
+            if i + 1 < list.len() {
+                list[i] < list[i + 1];
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, RandEnum)]
+pub enum Cmd {
+    #[default]
+    Null,
+    Read,
+    Write,
+    WriteNp,
+    Broadcast,
+    Atomic,
+    AtomicNp,
+    Message,
+    MessageNp,
+}
+
+/// A bus request: an enum, narrow and wide integers tied by arithmetic,
+/// and a `Vec` sized by them. The `solve_before` orders are given inline
+/// (see `REQ_*` in the users).
+#[randomize]
+#[derive(Clone, Debug, Default)]
+pub struct Req {
+    #[rand]
+    pub cmd: Cmd,
+    #[rand]
+    pub id: u32,
+    #[rand]
+    pub addr: u64,
+    #[rand]
+    pub len: u32,
+    #[rand]
+    pub beats: u32,
+    #[rand]
+    pub data: Vec<U512>,
+}
+
+#[constraints]
+impl Req {
+    fn c() {
+        cmd != Cmd::Null;
+        id >> 4 == 0;
+        addr >> 32 == 0;
+        len >= 1;
+        len <= 32;
+        let offset: u32 = (addr >> 2) % 4;
+        beats == (len + offset + 3) / 4;
+        beats <= 32;
+        if cmd.inside([Cmd::Write, Cmd::WriteNp]) {
+            data.len() == beats;
+        } else {
+            data.len() == 0;
+        }
+        for i in 0..data.len() {
+            data[i] >> 128 == 0;
+        }
+    }
+}
+
+/// `Req` in each `solve_before` order: none, the data after the command
+/// and the beats, and also the beats after the command, the address and
+/// the length (the command in two groups).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReqOrder {
+    None,
+    Before1,
+    Before2,
+}
+
+impl Req {
+    pub fn randomize_in(&mut self, order: ReqOrder) {
+        use verald_random::randomize_with;
+        match order {
+            ReqOrder::None => self.randomize().unwrap(),
+            ReqOrder::Before1 => randomize_with!(*self, {
+                solve_before([cmd, beats], [data]);
+            })
+            .unwrap(),
+            ReqOrder::Before2 => randomize_with!(*self, {
+                solve_before([cmd, addr, len], [beats]);
+                solve_before([cmd, beats], [data]);
+            })
+            .unwrap(),
+        }
+    }
+}
+
+// ---- An AXI request, as tvip-axi's `tvip_axi_item` constrains it ----
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, RandEnum)]
+pub enum AccessType {
+    #[default]
+    Read,
+    Write,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, RandEnum)]
+pub enum BurstType {
+    Fixed,
+    #[default]
+    Incr,
+    Wrap,
+}
+
+/// A delay's configuration (tvip-common's `tvip_delay_configuration`).
+#[derive(Clone, Debug, Default)]
+pub struct DelayConfig {
+    pub min: i32,
+    pub mid: [i32; 2],
+    pub max: i32,
+    pub weight_zero: u32,
+    pub weight_short: u32,
+    pub weight_long: u32,
+}
+
+impl DelayConfig {
+    pub fn new(min: i32, mid: [i32; 2], max: i32, weights: [u32; 3]) -> DelayConfig {
+        DelayConfig {
+            min,
+            mid,
+            max,
+            weight_zero: weights[0],
+            weight_short: weights[1],
+            weight_long: weights[2],
+        }
+    }
+}
+
+/// The agent's configuration the item's constraints read.
+pub struct AxiConfig {
+    pub id_width: u32,
+    pub address_width: u32,
+    pub data_width: u32,
+    pub strobe_width: u32,
+    pub max_burst_length: u32,
+    pub qos: [u8; 2],
+    pub request_start_delay: DelayConfig,
+    pub write_data_delay: DelayConfig,
+    pub bready_delay: DelayConfig,
+    pub rready_delay: DelayConfig,
+}
+
+impl AxiConfig {
+    /// AXI4, 32-bit addresses, 256-bit data, bursts up to 256.
+    pub fn axi4() -> AxiConfig {
+        AxiConfig {
+            id_width: 4,
+            address_width: 32,
+            data_width: 256,
+            strobe_width: 32,
+            max_burst_length: 256,
+            qos: [0, 15],
+            request_start_delay: DelayConfig::new(0, [2, 5], 10, [6, 3, 1]),
+            write_data_delay: DelayConfig::new(0, [1, 3], 8, [8, 2, 1]),
+            bready_delay: DelayConfig::new(0, [1, 2], 4, [4, 2, 1]),
+            rready_delay: DelayConfig::new(0, [1, 2], 4, [4, 2, 1]),
+        }
+    }
+}
+
+/// tvip-common's `tvip_delay_constraint`.
+#[verald_random::constraint_fn]
+pub fn delay(d: i32, #[constant] cfg: DelayConfig) {
+    if cfg.max > cfg.min {
+        (d >= cfg.min && d <= cfg.mid[0]) || (d >= cfg.mid[1] && d <= cfg.max);
+        if cfg.min == 0 {
+            dist!(d, 0 => each cfg.weight_zero,
+                     1..=cfg.mid[0] => total cfg.weight_short,
+                     cfg.mid[1]..=cfg.max => total cfg.weight_long);
+        } else {
+            dist!(d, cfg.min..=cfg.mid[0] => total cfg.weight_short,
+                     cfg.mid[1]..=cfg.max => total cfg.weight_long);
+        }
+    } else {
+        d == cfg.min;
+    }
+}
+
+/// A request of an AXI4 master (the request's constraints of
+/// `tvip_axi_item`, the protocol AXI4).
+#[randomize(context = AxiConfig)]
+#[derive(Clone, Debug, Default)]
+pub struct AxiRequest {
+    #[rand]
+    pub access_type: AccessType,
+    #[rand]
+    pub id: u32,
+    #[rand]
+    pub address: u64,
+    #[rand]
+    pub burst_length: u32,
+    #[rand]
+    pub burst_size: u32,
+    #[rand]
+    pub burst_type: BurstType,
+    #[rand]
+    pub qos: u8,
+    #[rand]
+    pub data: Vec<U256>,
+    #[rand]
+    pub strobe: Vec<u32>,
+    #[rand]
+    pub start_delay: i32,
+    #[rand]
+    pub write_data_delay: Vec<i32>,
+    #[rand]
+    pub response_ready_delay: Vec<i32>,
+}
+
+#[constraints]
+impl AxiRequest {
+    fn c_valid_id() {
+        id >> context.id_width == 0;
+    }
+    fn c_valid_address() {
+        address >> context.address_width == 0;
+    }
+    fn c_valid_burst_length() {
+        burst_length.inside([1..=context.max_burst_length]);
+    }
+    fn c_valid_burst_size() {
+        burst_size.inside([1, 2, 4, 8, 16, 32, 64, 128]);
+        8 * burst_size <= context.data_width;
+    }
+    fn c_boundary_4kb() {
+        (address & (0x1000 - burst_size)) + burst_length * burst_size <= 4096;
+    }
+    fn c_valid_qos() {
+        qos.inside([context.qos[0]..=context.qos[1]]);
+    }
+    fn c_valid_write_data() {
+        solve_before([access_type, burst_length], [data, strobe]);
+        if access_type == AccessType::Write {
+            data.len() == burst_length;
+            strobe.len() == burst_length;
+        } else {
+            data.len() == 0;
+            strobe.len() == 0;
+        }
+        for i in 0..data.len() {
+            data[i] >> context.data_width == 0;
+        }
+        for i in 0..strobe.len() {
+            strobe[i] >> context.strobe_width == 0;
+        }
+    }
+    fn c_address_start_delay() {
+        delay(start_delay, context.request_start_delay);
+    }
+    fn c_write_data_delay() {
+        solve_before([access_type, burst_length], [write_data_delay]);
+        if access_type == AccessType::Write {
+            write_data_delay.len() == burst_length;
+        } else {
+            write_data_delay.len() == 0;
+        }
+        for i in 0..write_data_delay.len() {
+            delay(write_data_delay[i], context.write_data_delay);
+        }
+    }
+    fn c_response_ready_delay() {
+        solve_before([access_type, burst_length], [response_ready_delay]);
+        if access_type == AccessType::Write {
+            response_ready_delay.len() == 1;
+        } else {
+            response_ready_delay.len() == burst_length;
+        }
+        for i in 0..response_ready_delay.len() {
+            if access_type == AccessType::Write {
+                delay(response_ready_delay[i], context.bready_delay);
+            } else {
+                delay(response_ready_delay[i], context.rready_delay);
+            }
+        }
+    }
+}

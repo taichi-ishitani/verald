@@ -32,16 +32,22 @@
 mod blast;
 mod builder;
 mod domain;
+mod hash;
+mod interval;
 mod ir;
+mod linear;
+mod optimize;
 #[cfg(feature = "veryl")]
 mod rand_enum;
 mod rng;
 mod sat;
 mod solve;
+#[cfg_attr(not(feature = "stats"), doc(hidden))]
+pub mod stats;
 mod value;
 
+use crate::hash::{HashMap, HashSet};
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -637,12 +643,12 @@ impl<T: RandValue> RandField for T {
 
 impl<T: RandField, const N: usize> RandField for [T; N] {
     fn declare(&self, b: &mut Builder, path: &str, rand: bool, width: Option<u32>) -> Operand {
-        Operand::Array(
+        Operand::Array(std::rc::Rc::new(
             self.iter()
                 .enumerate()
                 .map(|(i, e)| e.declare(b, &builder::elem(path, i), rand, width))
                 .collect(),
-        )
+        ))
     }
 
     fn write_back(&mut self, sol: &Solution, path: &str, rand: bool) {
@@ -666,7 +672,7 @@ impl<T: RandField + Default> RandField for Vec<T> {
         let Some(n) = n else {
             return Operand::List {
                 len,
-                elems: Vec::new(),
+                elems: Default::default(),
                 sized: false,
             };
         };
@@ -681,7 +687,7 @@ impl<T: RandField + Default> RandField for Vec<T> {
         }
         Operand::List {
             len,
-            elems,
+            elems: std::rc::Rc::new(elems),
             sized: true,
         }
     }
@@ -787,7 +793,7 @@ fn run<T: RandStruct>(
         let off = T::FIELDS.iter().copied().filter(|f| e.__fn_rand_off(f));
         obj.__state_mut().call_off.extend(off);
     }
-    let r = solve_and_write(obj, extra, inline, context);
+    let r = stats::time("randomize", || solve_and_write(obj, extra, inline, context));
     obj.__state_mut().call_off.clear();
     r
 }
@@ -827,17 +833,19 @@ fn solve_and_write<T: RandStruct>(
     // Sizes first, if there are random `Vec`s; the first side of each
     // `solve_before` is fixed with them, so that the elements' constraints
     // read it as a constant.
-    let (p, lens, size_paths) = build(obj, Phase::Size, HashMap::new(), HashMap::new())?;
-    let mut sizes = HashMap::new();
-    let mut fixed = HashMap::new();
+    let (p, lens, size_paths) = stats::time("ir size", || {
+        build(obj, Phase::Size, HashMap::default(), HashMap::default())
+    })?;
+    let mut sizes = HashMap::default();
+    let mut fixed = HashMap::default();
     if !lens.is_empty() {
         let mut p = p;
         let limit = BigInt::from(MAX_LEN);
         for (path, id) in &lens {
             p.bounded.push((*id, limit.clone(), path.clone()));
         }
-        let mut sat = new_solver(rng.next_u64());
-        let values = solve::solve(&p, &mut rng, sat.as_mut(), timeout)?;
+        let seed = rng.next_u64();
+        let values = solve::solve(&p, &mut rng, &mut || new_solver(seed), timeout)?;
         for (path, id) in &lens {
             let n = values[*id].clone();
             sizes.insert(path.clone(), usize::try_from(n).unwrap_or(0));
@@ -850,9 +858,11 @@ fn solve_and_write<T: RandStruct>(
         }
     }
 
-    let (p, _, by_path) = build(obj, Phase::Elements, sizes.clone(), fixed.clone())?;
-    let mut sat = new_solver(rng.next_u64());
-    let values = solve::solve(&p, &mut rng, sat.as_mut(), timeout)?;
+    let (p, _, by_path) = stats::time("ir elements", || {
+        build(obj, Phase::Elements, sizes.clone(), fixed.clone())
+    })?;
+    let seed = rng.next_u64();
+    let values = solve::solve(&p, &mut rng, &mut || new_solver(seed), timeout)?;
     let sol = Solution {
         values,
         by_path,
@@ -1002,18 +1012,23 @@ pub fn __std_randomize(
     constraints: &dyn Fn(&mut Builder),
 ) -> Result<Solution, RandError> {
     let mut rng = SplitMix64::new(take_seed());
-    let mut b = Builder::new(Phase::Elements, HashMap::new(), None);
+    let mut b = Builder::new(Phase::Elements, HashMap::default(), None);
     let root = declare(&mut b);
     b.with_this(root, |b| b.inline_block(|b| constraints(b)));
     let by_path = b.by_path.clone();
     let p = b.finish("std_randomize")?;
-    let mut sat = new_solver(rng.next_u64());
-    let values = solve::solve(&p, &mut rng, sat.as_mut(), TIMEOUT.with(Cell::get))?;
+    let seed = rng.next_u64();
+    let values = solve::solve(
+        &p,
+        &mut rng,
+        &mut || new_solver(seed),
+        TIMEOUT.with(Cell::get),
+    )?;
     Ok(Solution {
         values,
         by_path,
-        sizes: HashMap::new(),
-        fixed: HashMap::new(),
+        sizes: HashMap::default(),
+        fixed: HashMap::default(),
     })
 }
 

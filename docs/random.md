@@ -843,8 +843,15 @@ not a goal.
   narrower one is extended (sign-extended if signed). The bitwise
   complement, which Rust writes `!a` and SV `~a`, is written
   `bit_not(a)` (`verald::random::bit_not`).
-- **Integer literals** take the smallest width that holds their value;
-  there is no SV 32-bit default for unsized literals.
+- **Integer literals** are typed as Rust infers them. An unsuffixed
+  literal takes the type of the operand it meets: the other side of an
+  arithmetic or bitwise operator or a comparison, a `let`'s type, a
+  function's parameter, an `inside` list's value; the value shifted
+  takes it from what the shift meets (`addr % (1 << size)` shifts a
+  value of `addr`'s type, and `x == bit_not(0)` for `x: u8` is
+  `x == 255`). A literal that meets no typed operand is a `u64` (`i64`
+  if negative, wider if its value needs it), and so is one that does not
+  fit the type it meets. A suffixed literal (`1u128`) is of its type.
 - **`/` and `%`** truncate toward zero, as in Rust. An assignment that
   makes the divisor zero is not a solution.
 - Rust's overflow checks never apply inside constraints, since the

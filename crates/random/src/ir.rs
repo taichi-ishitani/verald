@@ -11,7 +11,7 @@ use super::value::Ty;
 
 pub type VarId = usize;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum UnOp {
     /// Arithmetic negation (exact).
     Neg,
@@ -23,7 +23,7 @@ pub enum UnOp {
     Cast,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BinOp {
     Add,
     Sub,
@@ -54,7 +54,7 @@ impl BinOp {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Expr {
     Const(BigInt, Ty),
     Var(VarId, Ty),
@@ -103,6 +103,21 @@ impl Expr {
             Expr::Un(_, a, _) => a.has_skip(),
             Expr::Bin(_, a, b, _) => a.has_skip() || b.has_skip(),
             Expr::Ite(c, a, b, _) => c.has_skip() || a.has_skip() || b.has_skip(),
+        }
+    }
+
+    /// Whether the expression may have no value: a divisor that is not a
+    /// non-zero constant.
+    pub fn may_fail(&self) -> bool {
+        match self {
+            Expr::Const(..) | Expr::Var(..) | Expr::Skip => false,
+            Expr::Un(_, a, _) => a.may_fail(),
+            Expr::Bin(op, a, b, _) => {
+                let divisor = matches!(op, BinOp::Div | BinOp::Rem)
+                    && b.as_const().is_none_or(|k| k.is_zero());
+                divisor || a.may_fail() || b.may_fail()
+            }
+            Expr::Ite(c, a, b, _) => c.may_fail() || a.may_fail() || b.may_fail(),
         }
     }
 
@@ -170,15 +185,21 @@ impl Expr {
         let all_const = match &e {
             Expr::Un(_, a, _) => a.as_const().is_some(),
             Expr::Bin(op, a, b, _) => {
-                // Short-circuit logical operators with one constant side.
+                // Short-circuit logical operators with one constant side,
+                // unless the side dropped may have no value: its divisor's
+                // condition belongs to the item.
                 if matches!(op, BinOp::LAnd | BinOp::LOr) {
                     let lit = |x: &Expr| x.as_const().map(|v| !v.is_zero());
                     match (op, lit(a), lit(b)) {
-                        (BinOp::LAnd, Some(false), _) | (BinOp::LAnd, _, Some(false)) => {
-                            return Expr::bool(false);
+                        (BinOp::LAnd, Some(false), _) | (BinOp::LOr, Some(true), _) => {
+                            if !b.may_fail() {
+                                return Expr::bool(*op == BinOp::LOr);
+                            }
                         }
-                        (BinOp::LOr, Some(true), _) | (BinOp::LOr, _, Some(true)) => {
-                            return Expr::bool(true);
+                        (BinOp::LAnd, _, Some(false)) | (BinOp::LOr, _, Some(true)) => {
+                            if !a.may_fail() {
+                                return Expr::bool(*op == BinOp::LOr);
+                            }
                         }
                         (_, Some(_), None) => return Expr::truth((**b).clone()),
                         (_, None, Some(_)) => return Expr::truth((**a).clone()),
@@ -353,7 +374,7 @@ pub struct Origin {
 pub type OriginId = usize;
 
 /// A weighted range of a `dist`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct DistRange {
     pub lo: BigInt,
     pub hi: BigInt,
@@ -361,7 +382,7 @@ pub struct DistRange {
     pub weight: BigInt,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Item {
     /// The expression must be true.
     Hard(Expr, OriginId),

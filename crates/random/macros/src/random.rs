@@ -352,10 +352,23 @@ impl Cg {
         let rt = rt();
         match e {
             Expr::Lit(ExprLit { lit, .. }) => match lit {
-                Lit::Int(i) => {
-                    let d = i.base10_digits();
-                    Ok(quote!(#b.lit(#d)))
-                }
+                // A suffixed literal is a constant of its type; an
+                // unsuffixed one takes the type of what it meets.
+                Lit::Int(i) => match i.suffix() {
+                    "" => match i.base10_parse::<u128>() {
+                        Ok(v) => Ok(quote!(#b.lit_u128(#v))),
+                        Err(_) => {
+                            let d = i.base10_digits();
+                            Ok(quote!(#b.lit(#d)))
+                        }
+                    },
+                    "u8" | "u16" | "u32" | "u64" | "u128" | "i8" | "i16" | "i32" | "i64"
+                    | "i128" | "usize" => Ok(quote!(#b.konst(&#i))),
+                    other => Err(err(
+                        i.span(),
+                        format!("unsupported literal suffix `{other}`"),
+                    )),
+                },
                 Lit::Bool(v) => {
                     let v = v.value;
                     Ok(quote!(#b.bool_lit(#v)))
@@ -1093,7 +1106,7 @@ pub fn randomize(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStr
                 use #rt::{ViaField as _, ViaOther as _};
                 let mut __rv_m: ::std::vec::Vec<(&'static str, #rt::Operand)> = ::std::vec::Vec::new();
                 #declare
-                #rt::Operand::Struct(__rv_m)
+                #rt::Operand::Struct(::std::rc::Rc::new(__rv_m))
             }
 
             fn __type_blocks(&self, #b: &mut #rt::Builder) {
@@ -1664,7 +1677,7 @@ pub fn std_randomize(input: TokenStream2) -> syn::Result<TokenStream2> {
                     let __rv_o = #rt::RandField::declare(&#vars, #b, #names, true, ::core::option::Option::None);
                     __rv_m.push((#names, __rv_o));
                 )*
-                #rt::Operand::Struct(__rv_m)
+                #rt::Operand::Struct(::std::rc::Rc::new(__rv_m))
             },
             &|#b: &mut #rt::Builder| {
                 #[allow(unused_braces)]

@@ -12,6 +12,7 @@ batsat = { version = "0.6", optional = true }
 bnum.workspace = true
 num-bigint = "0.5"
 num-traits = "0.2"
+rustc-hash = "2"
 verald-random-macros.workspace = true
 veryl-component = { workspace = true, optional = true }
 
@@ -23,3 +24,10 @@ batsat = ["dep:batsat"]
 # `impl_rand_enum!`: the enums Veryl's `import!` generates as random
 # variables.
 veryl = ["dep:veryl-component"]
+# `stats`: the solver's calls and time by stage, for profiling (see
+# `examples/solver_bench.rs`).
+stats = []
+
+[[example]]
+name = "solver_bench"
+required-features = ["stats"]

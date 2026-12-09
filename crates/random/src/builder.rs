@@ -4,7 +4,8 @@
 //! by the code that `#[randomize]`, `#[constraints]`, `#[constraint_fn]`
 //! and `randomize_with!` generate, not by hand.
 
-use std::collections::HashMap;
+use crate::hash::HashMap;
+use std::rc::Rc;
 
 use num_bigint::BigInt;
 use num_traits::{ToPrimitive, Zero};
@@ -18,16 +19,24 @@ use super::{ConstraintName, RandError};
 #[derive(Clone, Debug)]
 pub enum Operand {
     Scalar(Expr),
-    /// A fixed-size array.
-    Array(Vec<Operand>),
+    /// An expression of literals without a type yet (an unsuffixed literal,
+    /// and operations on them): it takes the type of the operand it meets,
+    /// as Rust infers a literal's type (see `Builder::lit`). Kept unfolded,
+    /// so that a width-dependent operation (`bit_not(0)`, `1 << n`) is
+    /// computed at the type it takes.
+    Untyped(Expr),
+    /// A fixed-size array. The elements, a struct's fields and a `Vec`'s
+    /// are shared (`Rc`), so that reading one (`data[i]`, `cfg.max`)
+    /// copies no more than it.
+    Array(Rc<Vec<Operand>>),
     /// A `Vec`: its length, and its elements once the length is known.
     List {
         len: Expr,
-        elems: Vec<Operand>,
+        elems: Rc<Vec<Operand>>,
         sized: bool,
     },
     /// A `#[randomize]` struct: its fields.
-    Struct(Vec<(&'static str, Operand)>),
+    Struct(Rc<Vec<(&'static str, Operand)>>),
     /// A field whose type cannot be used in constraints.
     Opaque(String),
 }
@@ -36,6 +45,53 @@ impl Operand {
     fn skip() -> Operand {
         Operand::Scalar(Expr::Skip)
     }
+}
+
+/// The type of an unsuffixed literal that meets no typed operand: `u64`,
+/// `i64` for a negative value, wider for a value that does not fit.
+fn lit_ty(v: &BigInt) -> Ty {
+    let t = Ty::of_value(v);
+    Ty {
+        width: t.width.max(64),
+        signed: t.signed,
+    }
+}
+
+/// Whether `op` takes both operands at one type in Rust and gives that
+/// type (so that an untyped operand takes the other's type).
+fn same_type_op(op: BinOp) -> bool {
+    use BinOp::*;
+    matches!(op, Add | Sub | Mul | Div | Rem | And | Or | Xor)
+}
+
+/// The untyped expression `e` built at type `ty`: its literals given `ty`
+/// where `ty` is given and every literal fits it, else each its own
+/// (`lit_ty`); a shift's amount is typed already.
+fn build_untyped(e: &Expr, ty: Option<Ty>) -> Expr {
+    let fits = |e: &Expr, ty: Ty| -> bool {
+        fn all(e: &Expr, ty: Ty) -> bool {
+            match e {
+                Expr::Const(v, _) => ty.wrap(v) == *v,
+                Expr::Un(_, a, _) => all(a, ty),
+                Expr::Bin(BinOp::Shl | BinOp::Shr, a, _, _) => all(a, ty),
+                Expr::Bin(_, a, b, _) => all(a, ty) && all(b, ty),
+                _ => true,
+            }
+        }
+        all(e, ty)
+    };
+    fn go(e: &Expr, ty: Option<Ty>) -> Expr {
+        match e {
+            Expr::Const(v, _) => Expr::Const(v.clone(), ty.unwrap_or_else(|| lit_ty(v))),
+            Expr::Un(op, a, _) => Expr::un(*op, go(a, ty)),
+            Expr::Bin(op @ (BinOp::Shl | BinOp::Shr), a, b, _) => {
+                Expr::bin(*op, go(a, ty), (**b).clone())
+            }
+            Expr::Bin(op, a, b, _) => Expr::bin(*op, go(a, ty), go(b, ty)),
+            other => other.clone(),
+        }
+    }
+    go(e, ty.filter(|t| fits(e, *t)))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -97,10 +153,10 @@ impl<'c> Builder<'c> {
             phase,
             context,
             vars: Vec::new(),
-            by_path: HashMap::new(),
+            by_path: HashMap::default(),
             lens: Vec::new(),
             sizes,
-            fixed: HashMap::new(),
+            fixed: HashMap::default(),
             frames: vec![Frame {
                 items: Vec::new(),
                 cond: None,
@@ -299,13 +355,14 @@ impl<'c> Builder<'c> {
     }
 
     pub fn field(&mut self, name: &str) -> Operand {
+        // `this` shares its fields: a copy of it is a count.
         let this = self.this();
         self.member(this, name)
     }
 
     pub fn member(&mut self, op: Operand, name: &str) -> Operand {
         match op {
-            Operand::Struct(fields) => match fields.into_iter().find(|(n, _)| *n == name) {
+            Operand::Struct(fields) => match fields.iter().find(|(n, _)| *n == name).cloned() {
                 Some((_, Operand::Opaque(path))) => {
                     self.fail(format!(
                         "`{path}` cannot be used in constraints: its type is not a random value"
@@ -333,6 +390,13 @@ impl<'c> Builder<'c> {
         })
     }
 
+    /// An unsuffixed integer literal that fits `u128`, as the macro read it.
+    pub fn lit_u128(&mut self, v: u128) -> Operand {
+        let v = BigInt::from(v);
+        Operand::Untyped(Expr::Const(v.clone(), lit_ty(&v)))
+    }
+
+    /// An unsuffixed integer literal, from its decimal digits.
     pub fn lit(&mut self, digits: &str) -> Operand {
         let clean: String = digits.chars().filter(|c| *c != '_').collect();
         let v = if let Some(h) = clean.strip_prefix("0x") {
@@ -345,7 +409,7 @@ impl<'c> Builder<'c> {
             BigInt::parse_bytes(clean.as_bytes(), 10)
         };
         match v {
-            Some(v) => Operand::Scalar(Expr::konst(v)),
+            Some(v) => Operand::Untyped(Expr::Const(v.clone(), lit_ty(&v))),
             None => {
                 self.fail(format!("bad integer literal `{digits}`"));
                 Operand::Scalar(Expr::bool(false))
@@ -366,6 +430,7 @@ impl<'c> Builder<'c> {
     pub fn scalar_of(&mut self, op: Operand) -> Expr {
         match op {
             Operand::Scalar(e) => e,
+            Operand::Untyped(e) => build_untyped(&e, None),
             _ => {
                 self.fail("an array or struct where a value is expected");
                 Expr::bool(false)
@@ -374,6 +439,10 @@ impl<'c> Builder<'c> {
     }
 
     pub fn un(&mut self, op: UnOp, a: Operand) -> Operand {
+        if let (Operand::Untyped(e), UnOp::Neg | UnOp::BitNot) = (&a, op) {
+            let ty = e.ty();
+            return Operand::Untyped(Expr::Un(op, Box::new(e.clone()), ty));
+        }
         let a = self.scalar_of(a);
         if a.has_skip() {
             return Operand::skip();
@@ -382,16 +451,52 @@ impl<'c> Builder<'c> {
     }
 
     pub fn bin(&mut self, op: BinOp, a: Operand, b: Operand) -> Operand {
-        let a = self.scalar_of(a);
-        let b = self.scalar_of(b);
-        if a.has_skip() || b.has_skip() {
-            return Operand::skip();
+        let shift = matches!(op, BinOp::Shl | BinOp::Shr);
+        match (a, b) {
+            // A shift of an untyped value: typed by what it meets, its
+            // amount by itself.
+            (Operand::Untyped(a), b) if shift => {
+                let b = self.scalar_of(b);
+                if b.has_skip() {
+                    return Operand::skip();
+                }
+                let ty = a.ty();
+                Operand::Untyped(Expr::Bin(op, Box::new(a), Box::new(b), ty))
+            }
+            (Operand::Untyped(a), Operand::Untyped(b)) if same_type_op(op) => {
+                let ty = super::ir::bin_ty(op, a.ty(), b.ty());
+                Operand::Untyped(Expr::Bin(op, Box::new(a), Box::new(b), ty))
+            }
+            // An untyped operand takes the other's type (not a shift's
+            // amount, nor the value shifted by an untyped amount).
+            (a, b) => {
+                let (a, b) = match (a, b) {
+                    (Operand::Untyped(u), t) if !shift => {
+                        let t = self.scalar_of(t);
+                        (build_untyped(&u, (!t.has_skip()).then(|| t.ty())), t)
+                    }
+                    (t, Operand::Untyped(u)) if !shift => {
+                        let t = self.scalar_of(t);
+                        let u = build_untyped(&u, (!t.has_skip()).then(|| t.ty()));
+                        (t, u)
+                    }
+                    (a, b) => (self.scalar_of(a), self.scalar_of(b)),
+                };
+                if a.has_skip() || b.has_skip() {
+                    return Operand::skip();
+                }
+                Operand::Scalar(Expr::bin(op, a, b))
+            }
         }
-        Operand::Scalar(Expr::bin(op, a, b))
     }
 
     pub fn cast<T: RandValue>(&mut self, a: Operand) -> Operand {
-        let a = self.scalar_of(a);
+        // An untyped value takes the type it is cast to (a `let` with a
+        // type, a function's parameter or result).
+        let a = match (a, T::TY) {
+            (Operand::Untyped(e), Some(ty)) => build_untyped(&e, Some(ty)),
+            (a, _) => self.scalar_of(a),
+        };
         if a.has_skip() {
             return Operand::skip();
         }
@@ -439,7 +544,7 @@ impl<'c> Builder<'c> {
         }
         // A random index: one case per element, and the index in range.
         let mut scalars = Vec::new();
-        for e in &elems {
+        for e in elems.iter() {
             match e {
                 Operand::Scalar(x) => scalars.push(x.clone()),
                 _ => {
@@ -486,7 +591,7 @@ impl<'c> Builder<'c> {
                 return Some(Vec::new());
             }
         };
-        Some(elems.into_iter().map(|e| self.scalar_of(e)).collect())
+        Some(elems.iter().map(|e| self.scalar_of(e.clone())).collect())
     }
 
     /// `sum`, `product`, `and`, `or`, `xor` of an array.
@@ -517,7 +622,10 @@ impl<'c> Builder<'c> {
         for it in items {
             let c = match it {
                 InsideItem::Value(v) => {
-                    let v = self.scalar_of(v);
+                    let v = match v {
+                        Operand::Untyped(u) => build_untyped(&u, Some(x.ty())),
+                        v => self.scalar_of(v),
+                    };
                     Expr::bin(BinOp::Eq, x.clone(), v)
                 }
                 InsideItem::Range(lo, hi, inclusive) => {
@@ -600,6 +708,7 @@ impl<'c> Builder<'c> {
         for op in ops {
             match op {
                 Operand::Scalar(e) => es.push(e),
+                Operand::Untyped(e) => es.push(build_untyped(&e, None)),
                 other => match self.elements(other) {
                     Some(v) => es.extend(v),
                     None => return,

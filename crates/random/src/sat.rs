@@ -67,6 +67,8 @@ pub mod batsat_impl {
         solver: batsat::BasicSolver,
         model: Vec<bool>,
         core: Vec<u32>,
+        /// The clause being added, kept to reuse its allocation.
+        buf: Vec<batsat::Lit>,
     }
 
     impl Batsat {
@@ -81,6 +83,7 @@ pub mod batsat_impl {
                 solver: batsat::Solver::new(opts, BasicCallbacks::new()),
                 model: Vec::new(),
                 core: Vec::new(),
+                buf: Vec::new(),
             }
         }
 
@@ -108,8 +111,9 @@ pub mod batsat_impl {
         }
 
         fn add_clause(&mut self, lits: &[Lit]) {
-            let mut c: Vec<batsat::Lit> = lits.iter().map(|l| Self::lit(*l)).collect();
-            self.solver.add_clause_reuse(&mut c);
+            self.buf.clear();
+            self.buf.extend(lits.iter().map(|l| Self::lit(*l)));
+            self.solver.add_clause_reuse(&mut self.buf);
         }
 
         fn solve(&mut self, assumptions: &[Lit]) -> SolveResult {

@@ -12,6 +12,7 @@
 - [Arrays](#arrays)
 - [Seeds](#seeds)
 - [IR caching](#ir-caching)
+- [Fixed costs](#fixed-costs)
 - [Staged solver](#staged-solver)
 - [State changes are transactional](#state-changes-are-transactional)
 - [SAT solver](#sat-solver)
@@ -257,16 +258,97 @@ The rules as users see them are in
 
 ## IR caching
 
-The first implementation rebuilds the IR and the CNF on every
-`randomize()`. Caching the structure of the IR per type (inserting only
-the values of state fields and constants), and reusing the CNF across
-calls (by passing constants as assumptions instead of folding them),
-are decided later from measurements.
+The IR is built on every `randomize()`: building it runs the code the
+macros generate, which reads state fields, modes, constraint sets, the
+lengths and values fixed by earlier stages, inline constraints' captures
+and arbitrary Rust in the constraints (`if`, loops), any of which may
+change the problem.
+
+**Plan cache.** What the solver prepares from a problem alone is kept
+and reused while the same problem comes back (`solve.rs`, `Plan`): the
+optimized items and definitions, the variables alone with the domains
+they are drawn from (or the error that leaves one no value), the items
+and variables left to the later stages, the variables' own domains (for
+the draws all at once and `solve_before`) and the ranges they are
+declared with. The key is the problem as built (its variables, items,
+`solve_before` groups and length limits; not the names only the reports
+read): its hash finds a plan, and a full comparison confirms it, so
+that a collision cannot reuse a wrong one; what is prepared depends on
+the key alone, so a plan reused gives what preparing it again would.
+The plans are kept per thread, at most 64 (the oldest dropped), not per
+object: a testbench usually makes a new object for each transaction.
+req went from 76 µs to 25 µs a run, the patterns solved without SAT by
+half or more, req_before1 from 215 µs to 151 µs.
+
+Keying on the inputs of the IR's building instead, which would skip the
+building as well, was left out: the constraints may run any Rust, and
+an input missed would reuse a wrong problem. Reusing the CNF across
+calls (constants passed as assumptions instead of folded) is left for
+later: the SAT solver's state between calls would have to be managed.
+
+## Fixed costs
+
+What a call costs besides the SAT solver, from profiles (samply, of
+`examples/solver_bench.rs`). In req (about 85 µs a run, no SAT call in
+99 runs of 100) building the IR of the two phases takes about a quarter,
+the optimizer two fifths, the variables alone a sixth; `num_bigint`
+shows in at least a fifth of the time (domains and intervals), and the
+allocator (malloc, free, memcpy) in three tenths, spread over copying
+and dropping expressions, domains, and the SAT solver. In wide_alone,
+`num_bigint` shows in at least a quarter.
+
+- **The SAT solver is made when bit-blasting starts**, not for each
+  phase: most calls are solved before it (variables alone, the draw all
+  at once), and making and dropping one took 2.4% of req. Its seed is
+  still drawn per phase, so the values drawn do not change.
+- **Hash maps and sets use `rustc-hash`'s hasher** (`hash.rs`): the
+  keys are variable ids and paths of the constraints, never chosen by an
+  adversary, and std's SipHash took about 6% of req. Its key is fixed,
+  so the order of iteration is the same from run to run (where the
+  values drawn depend on an order, the keys are sorted anyway). Chosen
+  over foldhash and ahash (random keys by default) and over a hasher of
+  our own (the same speed, more to keep).
+- Together the two took 6 to 13% off the patterns solved without SAT
+  (req 83 µs to 78 µs, wide_alone 35 µs to 31 µs).
+- **A VIP's item** (axi4: tvip-axi's request constraints, bursts up to
+  256 beats of 256-bit data, delays by `dist`, the arrays after the
+  access type and the length) took 3.6 ms a run, none of it SAT: the
+  elements phase's IR 2.1 ms, and the optimizer and the preparation
+  0.8 ms where the plan cache misses (9 calls in 10: the lengths change
+  the problem). A third of the run went to copying operands: reading a
+  field copied the whole object (`this`), its arrays of hundreds of
+  elements with it, once per element read in a loop. The arrays of an
+  operand (a struct's fields, an array's or a `Vec`'s elements) are
+  shared now (`Rc`), so that reading one copies only it: the IR 2.1 ms
+  to 0.44 ms, the run 3.6 ms to 1.9 ms.
+- **The values' representation, tried and not taken:**
+  - two forms, an `i128` inline and a boxed `BigInt` beyond: 6 to 12%
+    off the narrow patterns, but 15 to 25% on the wide ones (a wide
+    value is allocated twice, the box and the digits, and an operation
+    with a narrow one converts it);
+  - three forms, with an `I1024` inline between: every value takes 144
+    bytes, and all patterns were slower (req by 34%); with the `I1024`
+    boxed, the narrow patterns were as with two forms and the wide ones
+    still slower than `BigInt` (an `I1024` operation works on all 16
+    words, whatever the value's size).
+
+  The gain is small beside the structure's costs, and caching the IR
+  and the optimizer's result would remove most of what the values cost.
+  Keeping wide values off the heap would take a type chosen per problem
+  (the solver generic over it, the IR converted from the one built with
+  `BigInt`), decided after the caching and the circuit's optimization
+  (both done; to be profiled again).
 
 ## Staged solver
 
 Solving is a sequence of stages over one incremental SAT instance;
-each stage adds assumptions to those of the stages before it:
+each stage adds assumptions to those of the stages before it. The
+problem is optimized first (`optimize.rs`, step 1 of
+[Choosing values](#choosing-values-planned)): the stages below see the
+optimized items, the defined variables are computed from the others'
+values at the end, and the solution is checked against the original
+items (in debug builds). For the tests of the circuit, a problem can be
+solved without optimizing it.
 
 1. **Unconstrained variables** (used by no constraint) are picked
    directly, without SAT: a random variant for an enum, random bits
@@ -275,10 +357,20 @@ each stage adds assumptions to those of the stages before it:
    is alone when every top-level item reading it reads no other
    variable and is a hard condition, a `soft` or a `dist` on it in a
    form held as intervals: comparisons with constants, `==`/`!=`,
-   `inside`, `!`, `&&`, `||`, a cast keeping every value, a right shift
-   by a constant (`x >> n op c`: the values of `x >> n`, each standing
-   for the 2^n values of `x` giving it); not under an
-   `if`, and not in `solve_before` or a length bound. Its domain (its
+   `inside`, `!`, `&&`, `||`, of a linear form of the variable (its
+   terms gathered: `k * x + m op 0`, which may read it several times),
+   or of the variable under monotonic
+   operations with constants (`g op c`: the values of `g` for which it
+   holds, from the range interval arithmetic gives `g`, then the values
+   of the variable giving them, back through each operation): a cast
+   keeping every value, adding or subtracting a constant, multiplying by
+   a positive constant, dividing an unsigned value by a positive
+   constant, a right shift by a constant (each value of `x >> n`
+   standing for the 2^n values of `x` giving it); not under an
+   `if`. A variable alone may be on the first side of a `solve_before`
+   (every value of its domain leaves a solution, so drawing from it is
+   the uniform choice `solve_before` asks for) or a `Vec` length (a
+   domain passing the limit is the error of stage 4). Its domain (its
    type's range, an enum's variants, each hard item and each `dist`'s
    ranges of nonzero weight) is a set of intervals; an empty one is
    UNSAT, naming the variable's items. The soft items narrow it,
@@ -291,18 +383,70 @@ each stage adds assumptions to those of the stages before it:
    `std_randomize!` under a `dist` takes 2–4 µs this way (release),
    against 30–200 µs through the stages below, nearly all of which went
    to bit-blasting and the SAT calls.
+   **All at once** (before the SAT instance is built): without a
+   `solve_before` or a `dist` left, the variables left are drawn
+   together, each uniformly from its own domain (the top-level hard
+   items on it alone and an enum's variants), and every item is checked
+   by the evaluator, a `soft` one included; up to 32 tries, at a few
+   microseconds each against hundreds for bit-blasting and solving. A
+   draw that holds is the solution, uniform over the solutions in the
+   box of the domains that keep every `soft`, and no SAT is run; else
+   the stages below run. Not tried where a length's own domain passes
+   its limit, which stage 4 checks.
+   **`solve_before` before the SAT instance** (no `dist` left): the
+   first sides not alone are drawn in order, each from its range
+   (`domain::before_dom`, given those drawn before it), then the rest
+   all at once, those drawn read as constants. A draw that holds is the
+   solution, and no SAT is run. Otherwise the choices are checked by a
+   circuit with them as constants (`solve_fixed`): much smaller than the
+   problem's with the choices assumed, since what reads them folds (a
+   division by a size chosen first becomes a constant division, a
+   shift or a mask for a power of two). The whole choice is checked
+   first, a solution with it holding every prefix; where there is none,
+   each choice in order with those before it, redrawn while it leaves
+   none (8 tries); the last check's model gives the rest (as stage 8's
+   would). Every `soft` item must hold there too: where they do not
+   all, but the hard items do, the `soft` items kept decide and the
+   call goes on to the stages below, as it does where the tries run
+   out, with the choices as stage 6's first candidates. Either way a
+   choice is dropped only where it leaves no solution. Dropping one because the rest was missed
+   would weigh each value by how much of the box its solutions fill
+   (with `x` in 0..4, and only `y == 1234` when `x == 0`, `x == 0`
+   would almost never come), and `tests/distribution.rs` checks that it
+   does not. The SAT check of stage 3 is not needed first: a draw that
+   holds shows the problem satisfiable, every `soft` kept, which is what
+   stages 3 and 5 would find; a problem without a solution, or with a
+   `soft` that does not fit, is never drawn and goes to the stages
+   below. req_before1 went from 152 µs to 47 µs a run, req_before2
+   from 111 µs to 34 µs, both drawn without SAT 92 times in 100 and
+   always. aligned_before (an address aligned to a size chosen first,
+   `addr % (1 << size) == 0`) misses the draw 22 times in 100, the
+   larger sizes; with the choice assumed, a call that reached SAT cost
+   about 14 ms (a 64-bit division by a shifted variable), with it as a
+   constant about 15 µs: 3.3 ms a run to 15 µs.
 3. **Hard constraints:** each top-level item gets a selector literal
    (`!sel | !guard | item`), and the instance is solved with all
    selectors assumed. On UNSAT, the selectors in the unsat core name the
    conflicting items for the report. Items under an `if` are guarded by
    its condition.
 4. **`Vec` lengths** (size phase only): a length that may exceed 65536
-   under the constraints is an `Invalid` error.
+   under the constraints is an `Invalid` error. A length alone is
+   checked by its domain; one whose own items bound it within the limit
+   needs no check; the others by a SAT call.
 5. **`soft`:** highest priority first (later blocks), each soft item's
    selector is added if the instance stays satisfiable.
 6. **`solve_before`:** the variables are fixed in order, each to a
-   random value checked under assumptions (8 tries), else to its value
-   in a model.
+   value drawn from its range (the choice made before the SAT instance
+   tried first, while the variables before it took theirs;
+   `domain::before_dom`, see
+   [Choosing values](#choosing-values-planned)) and checked under
+   assumptions (8 tries; none for a range of one value), else to its
+   value in a model; a variable in several groups
+   is fixed once, by the first, and a variable alone is already drawn.
+   Then the variables left are drawn all at once as before the SAT
+   instance, those fixed read as constants (not with a `dist`); a draw
+   that holds is the solution, uniform over the solutions given the
+   values fixed, and else the stages below run.
 7. **`dist`:** a range is picked by its weight and a value in it, and
    assumed if it fits (8 tries); otherwise the value is left to the
    solver.
@@ -310,11 +454,151 @@ each stage adds assumptions to those of the stages before it:
    random preferred polarity (batsat's user polarity) from the object's
    generator, which spreads the solutions; uniformity is not guaranteed.
 
-Planned refinements: propagating domains between variables (a
-relation of two variables, a variable under an `if` on constants of
-others), so that more are solved without SAT, and splitting `Vec`
-elements whose constraints refer only to themselves into independent
-sub-problems.
+Planned refinements: the way values are chosen (below), and splitting
+`Vec` elements whose constraints refer only to themselves into
+independent sub-problems.
+
+### Choosing values (planned)
+
+The final model and the candidates of `solve_before` are not uniform:
+a model's values follow the bits' polarities, so bounds off powers of
+two skew them (`len` in 1..=32 gives 32 about four times as often), an
+enum's variants too; and a `solve_before` candidate drawn from the whole
+type misses a narrow range eight times out of eight, then falls back to
+the model (`tests/distribution.rs`, `examples/solver_bench.rs`). The
+plan keeps two layers apart:
+
+- **The order** (`solve_before`): the first-side variables are fixed one
+  by one in their order, a variable in several groups once; each value
+  fixed is a premise of the next choices and of the rest. This layer
+  does not say how a value is chosen.
+- **The choice:** a value drawn uniformly from those that leave the
+  problem satisfiable, in steps from the cheapest:
+  1. **Defined variables substituted** (done, `optimize.rs`): a
+     variable defined by a top-level hard equation (`beats == (len + 3)
+     / 4`) is replaced by its expression in the other items, and
+     computed from it at the end instead of being drawn; the equation
+     becomes the condition that the expression fits the variable's
+     type. The equation's terms are gathered into a linear form
+     (`linear.rs`: through `+`, `-`, a negation, a product by a constant
+     and a cast keeping every value, which are exact here; any other
+     subexpression is a term kept whole), and a variable read only in
+     its linear part, with coefficient `k`, is isolated: `k * v + r ==
+     0` gives `v := -r / k`, with the condition that `k` divides `r`
+     unless `k` is 1 or -1 (`addr + size == limit` gives `addr := limit
+     - size`); a side that is a variable alone is tried first, then the
+     variables in the order they are read. A definition's value fits its
+     variable's type, so it is put in without a cast where the
+     operation reads only the operand's value, and cast to the
+     variable's type only where the width or signedness counts (`!`,
+     `&`, `|`, `^`, `<<`, a shift amount). An item left on one variable is that variable's bound,
+     solved backwards through monotonic operations (adding,
+     multiplying or dividing by a constant, a shift by a constant,
+     comparisons; not `%`, a product of variables, or a cast that
+     narrows); a top-level hard item on several variables that interval
+     arithmetic, with the bounds the items on one variable give, proves
+     always true is dropped (`beats <= 32` when `len` is in 1..=32). An
+     equation under an `if` defines nothing; definitions are
+     substituted into each other in order, so none reads a defined
+     variable, and an expression over 64 nodes is not substituted. Not
+     defined: the first side of a `solve_before` (its value is to be
+     chosen uniformly, not computed), the lengths checked against their
+     limit, enums, and the operands of a `dist`. Narrow (`len` in
+     1..=32 tied to `beats`) went from 138 µs to 14 µs a run, div
+     (`q == x / y`) from 9.3 ms to 12 µs, sum (`addr + size == limit`,
+     `size` in 1..=256) from 192 µs to 10 µs, all now uniform and
+     without SAT. Where a condition is left for SAT (`b + c == 100; b <
+     c` leaves `100 - c < c`), the smaller problem is no slower (67 µs
+     to 64 µs).
+  2. **Variables alone, extended:** the items that step 1 leaves on one
+     variable count as its own, so more variables are drawn from their
+     exact domains, without SAT. In steps:
+     1. `Vec` lengths and the first side of `solve_before` may be alone
+        (done): array's length went uniform, 790 µs to 479 µs a run.
+     2. Linear terms of one variable gathered (`100 - c < c` as `2c >
+        100`), for its domain and for moving terms across (done):
+        sum_tied went uniform, without SAT, 67 µs to 12 µs a run.
+     3. `if` simplified by intervals (done): a condition always true
+        or false leaves its branch; a branch with a hard item that cannot
+        hold makes the condition (or its negation) a hard item, named by
+        that item, and leaves the other branch; a variable defined in
+        both branches is defined by a value `if` (`data.len() == if c {
+        beats } else { 0 }`). A condition that may have no value (a
+        divisor that may be zero) is left alone: it takes the `else`
+        branch of an item `if`, but would fail as a hard item or a value
+        `if`. A `Vec` length may be defined where the range of its
+        expression is within the limit (by the bounds of the variables
+        it reads), so the limit's check is kept. req without
+        `solve_before` went from 640 µs to 140 µs a run and uniform: its
+        size phase is solved without SAT, as is its elements phase but
+        for a write (where `data.len() == beats` still ties `len` and
+        `addr`). The optimizer itself takes up to 35 µs a run (req's
+        two phases; 50 µs before items not rewritten were borrowed
+        rather than copied, the bounds for a length's definition found
+        only when needed, and the linear form made only for an equation
+        with a variable where it could be isolated); the rest goes to
+        `BigInt` arithmetic in intervals and domains, and to domains of
+        one variable found twice (for the bounds here and again for the
+        variables alone). Finding them once, in the optimizer, for both,
+        was tried: the two together went from 48 µs to 44 µs, which did
+        not pay for carrying the domains beside the items through the
+        optimizer and the solver; with the values' representation
+        changed, the domains cost less, and so would the repetition.
+     4. The optimization repeated while it changes something, up to a
+        bound: left until a pattern needs it (none of the benchmark's
+        does: the items on one variable an `if` leaves are read by the
+        variables alone without another round), and then repeated only
+        when a round made a change that may enable another (a new
+        definition, an `if` decided), so that it costs nothing where it
+        does not help (its result is kept per problem, see
+        [IR caching](#ir-caching), so a repeated problem would not pay
+        for it again).
+  3. **The rest, by rejection:** each variable gets a range: its own
+     bounds, ignoring the items it shares with others, or else its least
+     and greatest values searched by SAT. Values drawn uniformly in the
+     ranges and rejected when they fail are uniform over the values
+     allowed.
+     1. **All at once** (done, see the stages above; ranges from the
+        variables' own items only, not by SAT): an accepted assignment is
+        uniform over the solutions in the box. req went from 126 µs to
+        78 µs a run, a write's elements phase now drawn without SAT 99
+        times in 100; pair (`x < y`, both in 0..=7) uniform over its 28
+        pairs, at 10 µs. Where draws seldom hold, the tries are lost:
+        array's increasing elements hold for short lengths only, and
+        the 32 tries cost about 30 µs a run on top of the SAT path.
+     2. **One by one:** each variable's range found again with the
+        values fixed so far substituted, a value drawn and checked by
+        SAT (the others are still open); up to a number of tries. Done
+        for `solve_before` (`domain::before_dom`): a variable's own
+        domain, narrowed by each top-level hard item read with the
+        values fixed as constants, where it is then on the variable
+        alone, or compares the variable with an expression not reading
+        it (`beats == (len + offset + 3) / 4`), whose interval bounds
+        it, the others in the hulls of their own domains. A range of one
+        value needs no SAT check (it holds every value left a solution,
+        and one is). Then the variables left are drawn all at once. In
+        req_before1, `beats` is drawn in 1..=9 and no longer misses (its
+        `solve_before` calls 3.4 to 1); in req_before2, `beats` is
+        fixed by `addr` and `len` without a call (25 calls to 2, 650 µs
+        to 380 µs a run). Not done for the variables tied to others
+        without a `solve_before` when the draw all at once misses (an
+        array's increasing elements): a SAT call each would cost more
+        than the model, which they still take.
+     3. **The model:** a variable still missing takes its value in a
+        model, as now.
+
+  `solve_before` uses the one-by-one choice in its order; the rest is
+  solved by steps 1 to 3.
+
+One by one, each value is uniform given those fixed before it: the
+distribution of a `solve_before` over every variable in some order, not
+a uniform one over the solutions (with `x` in 0..=3, and `y` free only
+when `x == 0`, `x == 0` comes a quarter of the time, not 256 times in
+259). That is the uniformity looked for: the skews that matter in
+verification are values at an end of a range and bits set too often,
+and a uniform choice over the solutions would favour the branch with
+the most freedom. Steps 1 and 2 serve every step after them: the
+narrower the ranges, the more often a draw is accepted.
 
 ### Bit-blasting
 
@@ -324,14 +608,53 @@ literals. Notes:
 
 - `/` and `%` add a side condition (divisor non-zero) to the item that
   contains them; a side condition inside a branch of a value `if` holds
-  only when that branch is taken, matching the evaluator.
+  only when that branch is taken, matching the evaluator. Constant
+  folding keeps them: `false && x` and `true || x` are folded only when
+  `x` has no divisor that may be zero, and a product by zero keeps its
+  other side in a linear form. An item `if` whose condition has no value
+  takes its `else` branch.
 - Unsigned division by a constant power of two is a shift or a mask;
   other divisions use a restoring divider, signed ones on magnitudes.
 - Comparisons extend both operands to a common signed width when either
   is signed, so values compare as integers.
+- A variable is declared with the bits of its range only: the range the
+  top-level hard items on it alone give it (`optimize::bounds`, an
+  enum's variants too), whose values every solution keeps. Its low bits
+  that the range needs are SAT variables, the others constants (zero,
+  or copies of the sign bit for a range with negative values), and the
+  constant folding of the gates leaves out the adders', comparators' and
+  dividers' high parts over them. req_before1 went from 875 SAT
+  variables and 2093 clauses a run to 203 and 373, and from 545 µs to
+  220 µs; req_before2 from 375 µs to 155 µs; array from 535 µs to
+  370 µs. wide_mask is unchanged: its mask and data are unbounded.
+- The batsat adapter reuses one buffer for the clauses it adds (an
+  allocation each before).
+- A bit vector keeps only its low bits that vary (`Bv`): the bits above
+  copy the last one for a signed type and are zeros for an unsigned one.
+  An operation works on the bits its operands keep, at a width that
+  holds its exact result (an addition one bit above the wider operand, a
+  product the sum of both, a bitwise operation one bit above both where
+  either is signed, so that its top bit is the operation on their
+  extensions) and at most its type's, of which the result is taken
+  modulo; a result is extended where its type's extension differs from
+  its operands' (a cast, a signed value read as unsigned), and a shift
+  by a constant moves the bits. req_before1's circuit went from 66 µs
+  to 54 µs a run (4% of the run). Comparisons with a constant made
+  directly were weighed and left out: the ripple comparator already
+  takes one gate a bit where the constant has a one and two where it
+  has a zero, and an equality one a bit.
 
 The differential test (`random/tests.rs`) checks the circuit against the
-evaluator on random expressions of random types.
+evaluator on random expressions of random types, twice: with every
+variable declared whole (each is fixed by an item on it alone, which
+would leave no free bit), and with each narrowed to its fixed value, so
+that every operation works on constants of the fewest bits. Another
+checks that variables declared with the bits of their ranges (some
+negative) leave a problem satisfiable exactly when an assignment is,
+against all assignments of small variables. These tests send every
+problem to the SAT solver (a test-only switch turns off the variables
+alone and the draw all at once, which would otherwise solve the fixed
+variables without a circuit).
 
 `randc` (*later*) is added as a stage before stage 4: pick an unused
 value from the history, check it with SAT under assumptions, and record
@@ -367,9 +690,41 @@ the call and committed only on success.
 ## Testing
 
 - Differential tests: the bit-blasted circuit against an evaluator of
-  the IR, on random constraints and random values.
+  the IR, on random constraints and random values; interval arithmetic
+  and the domains of one variable against the evaluator; the optimized
+  items against the original ones over every assignment of small
+  variables.
 - Unsatisfiable constraints: error reporting and atomicity.
 - Porting the constraints of tvip-axi as a realistic workload.
+- Profiling: the `stats` feature records, per thread, the calls and
+  time of each stage (building the IR of each phase, the variables
+  alone, bit-blasting, and the SAT calls of each stage with how many
+  were unsatisfiable); without it the recording compiles to nothing.
+  `examples/solver_bench.rs` runs representative patterns (a narrow
+  range alone and tied to another variable, a division by a variable,
+  an array of increasing elements, a bus request in each `solve_before`
+  order, data of 512 bits alone, tied and under a mask, an address
+  aligned to a size, without an order and with the size first, and an
+  AXI4 request with tvip-axi's constraints) and prints the
+  time of a run and the table of stages. Profiles by function are taken
+  with samply on the benchmark built with debug information (see
+  [Fixed costs](#fixed-costs)).
+- Distribution: `tests/distribution.rs` randomizes the same patterns
+  (`tests/patterns/`) with fixed seeds and checks each variable against
+  a uniform distribution over its allowed values, by Pearson's
+  chi-squared statistic for a few values and by the share of ones in
+  each bit for a wide one, with limits of about five standard
+  deviations. In a `solve_before` order, the variables chosen first are
+  checked, and the others given their values (`len` is not uniform with
+  `beats` first, since a beat count stands for more lengths or fewer).
+  A first side whose values leave solutions of very different sizes
+  (one of them a single value the draw all at once always misses) is
+  checked uniform, so that a miss is not taken for no solution; and two
+  first sides some of whose choices leave no solution unseen by their
+  domains, with a rest the draw misses, so that the circuits with the
+  choices as constants drop those only (drawing the whole choice again
+  instead was seen to fail it).
+  Each check was seen to fail with the stage it tests turned off.
 
 ## References
 
@@ -385,21 +740,33 @@ the call and committed only on success.
   flatten the same way; nested variable sizes (`Vec<Vec<T>>`) would need
   sizes solved per row and are out of scope
 - `randsequence`
-- caching the IR per type, and reusing the CNF across calls
-- domains propagated between variables, and splitting independent `Vec`
-  elements
+- reusing the CNF across calls (see [IR caching](#ir-caching))
+- choosing values as planned in [Choosing values](#choosing-values-planned):
+  one by one for the variables tied to others without a `solve_before`
+  when the draw all at once misses, if cheaper than the model; ranges by
+  SAT; the optimization repeated where a pattern needs it
+- operations on a variable whose domain is a few values (all powers of
+  two, as a size an `inside` gives): a division, remainder or product
+  by it split by its values (a shift or a mask for a power of two),
+  `a % (1 << s)` written as a mask, and the variable declared by an
+  index into its values (6 bits for the 64 powers of two of a `u64`);
+  after the general optimizations, the same circuit with the size chosen
+  first being solved by its value as a constant already
+- gates shared by their inputs (structural hashing), if a pattern
+  repeats subexpressions: the variables' bits are those of their ranges
+  and bit vectors keep only the bits that vary (see
+  [Bit-blasting](#bit-blasting)); what req_before1's circuit still costs
+  (about 54 µs a run) is mostly batsat's adding of its clauses, three a
+  gate
+- splitting independent `Vec` elements
 - generic `#[randomize]` structs; a random index into an array of structs
 - a `sequential` mode for very large arrays (see the decisions below)
 - `#[rand_fn]` on a trait's methods (its struct put beside the trait)
 - `pre_randomize` / `post_randomize` in constraint sets (see the
   decisions below)
-- the solver's values: every value, a `u8`'s too, is a `BigInt`, an
-  allocation each; a value carrying its width at run time, inline up to
-  128 bits and on the heap beyond (as `SmallVec`), would solve the usual
-  widths without one. The expressions' widths are decided at run time,
-  results are wider than their operands (`hi - lo + 1`, the weights of
-  `dist`), and values are signed, so `bnum`'s fixed-width integers do
-  not serve here
+- the solver's values: a type chosen per problem, so that values up to
+  1024 bits are solved off the heap (see [Fixed costs](#fixed-costs)
+  for the representations tried)
 
 ## Differences from SV
 
@@ -414,6 +781,17 @@ SV's:
   ordered parts. Here plain functions run only inside `{ }`, as
   constants; `#[constraint_fn]` functions are expanded, so their
   arguments are solved together with the rest (stronger than SV).
+- **Integer literals:** typed as Rust infers them (the operand they
+  meet), not SV's 32-bit default nor the smallest width: the
+  constraints are written in Rust, so `bit_not(0)` beside a `u8` is
+  expected to be 255, and `1 << size` beside a `u64` to be a `u64`.
+  The smallest width, first taken, made `addr % (1 << size) == 0` hold
+  only for `size == 0` (`1 << size` was 0), and the suffix of `1u64`
+  was dropped. A fixed `u64` was weighed: simpler, but `1 << n` would
+  vanish past 63 in a wider value (a 128-bit strobe) and `bit_not(0)`
+  would differ from Rust's. The builder keeps an expression of literals
+  untyped and unfolded until it meets a type (`builder::Operand::
+  Untyped`), and the macro reads a literal's value at compile time.
 - **Out-of-range constant index:** an error, instead of a constraint
   that is silently not generated.
 - **Uniformity** over the whole solution space is not guaranteed.
@@ -491,6 +869,25 @@ SV's:
   (`fn name() { .. }`, as in `#[constraints]`): a function in a function
   captures nothing in Rust, so `self` and the arguments read there would
   not mean what Rust says; a closure captures both.
+- **Uniform values by rejection in ranges, not by hashing:** sampling
+  near-uniformly over the solutions with random XOR constraints
+  (UniGen and its kin) costs tens to hundreds of SAT calls for one value
+  (estimating the number of XORs, counting the solutions of a cell up
+  to a threshold), against two or three now, and the long XORs are slow
+  for a CDCL solver without Gaussian elimination, as batsat is. Exact
+  sampling by model counting costs more. Rejection in ranges is uniform
+  for each variable given those before it (see
+  [Choosing values](#choosing-values-planned)); hashing may come later
+  as an opt-in mode if a use needs uniformity over the solutions.
+- **No SMT solver:** a bit-vector SMT solver also bit-blasts to SAT
+  after word-level preprocessing, and returns one model, so it brings
+  no uniformity and adds a fixed cost per call where the problems are
+  small; Z3 or Bitwuzla are C++ libraries, heavy to build, and would
+  need a back end at the IR's level beside `SatSolver`. The
+  preprocessing that helps is done here: substitution of fixed and
+  defined variables and interval reasoning. A back end may be
+  reconsidered if heavy arithmetic (a division by a variable) proves a
+  problem in real workloads.
 - **Lightweight semantics over SV conformance:** exact SV rules are kept
   only where they are cheap; see [differences from SV](#differences-from-sv).
 - **No RNG argument to `randomize()`:** see [seeds](#seeds).

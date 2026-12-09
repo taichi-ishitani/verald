@@ -107,6 +107,34 @@ fn unsat_reports_and_keeps_the_object() {
 }
 
 #[test]
+fn a_kept_plan_follows_the_problem() {
+    // The same problem again reuses what was prepared for it, errors
+    // included; a changed constant makes another problem.
+    set_seed(20);
+    let mut cmd = AluCmd::default();
+    for limit in [0, 0, 200, 0, 200, 200] {
+        cmd.limit = limit;
+        let r = randomize_with!(cmd, {
+            op == Op::Mul;
+        });
+        if limit == 0 {
+            let e = r.unwrap_err();
+            assert_eq!(e.kind(), RandErrorKind::Unsatisfiable);
+            assert!(e.report().contains("b < limit"), "{e}");
+        } else {
+            r.unwrap();
+            assert!(cmd.a < 16 && cmd.a != 0);
+        }
+    }
+    let mut x = Arrays::default();
+    x.constraint_off(Arrays::SIZES);
+    for _ in 0..2 {
+        let e = x.randomize().unwrap_err();
+        assert!(e.report().contains("not bounded"), "{e}");
+    }
+}
+
+#[test]
 fn inline_constraints_and_locals() {
     set_seed(3);
     let mut cmd = AluCmd {
@@ -462,6 +490,44 @@ fn array_errors() {
     let e = x.randomize().unwrap_err();
     assert_eq!(e.kind(), RandErrorKind::Invalid);
     assert!(e.report().contains("not bounded"), "{e}");
+    // A length alone, bounded below only; a length tied to another
+    // variable that may pass the limit; one that may not.
+    let e = randomize_with!(x, {
+        list.len() >= 2;
+    })
+    .unwrap_err();
+    assert!(e.report().contains("not bounded"), "{e}");
+    let e = randomize_with!(x, {
+        list.len() <= idx * 1000;
+    })
+    .unwrap_err();
+    assert!(e.report().contains("not bounded"), "{e}");
+    randomize_with!(x, {
+        idx <= 2;
+        list.len() <= idx * 3;
+    })
+    .unwrap();
+    assert!(x.list.len() <= x.idx as usize * 3);
+    // A length defined in both branches of an `if`: by its values' range,
+    // within the limit or not.
+    let e = randomize_with!(x, {
+        if idx < 100 {
+            list.len() == 2;
+        } else {
+            list.len() == idx * 1000;
+        }
+    })
+    .unwrap_err();
+    assert!(e.report().contains("not bounded"), "{e}");
+    randomize_with!(x, {
+        if idx < 2 {
+            list.len() == idx + 2;
+        } else {
+            list.len() == 1;
+        }
+    })
+    .unwrap();
+    assert_eq!(x.list.len(), if x.idx < 2 { x.idx as usize + 2 } else { 1 });
     x.constraint_on(Arrays::SIZES);
     let e = randomize_with!(x, {
         fixed[4] == 0;
@@ -687,6 +753,24 @@ fn solve_before_spreads_the_first_variable() {
         (120..280).contains(&zeros),
         "x == 0 about half the time: {zeros}"
     );
+}
+
+#[test]
+fn solve_before_on_a_variable_alone() {
+    set_seed(15);
+    let mut d = Dist::default();
+    let mut xs = HashSet::new();
+    for _ in 0..100 {
+        randomize_with!(d, {
+            x < 4;
+            y > 10;
+            solve_before([x], [y]);
+        })
+        .unwrap();
+        assert!(d.x < 4 && d.y > 10);
+        xs.insert(d.x);
+    }
+    assert_eq!(xs.len(), 4, "every value of x: {xs:?}");
 }
 
 #[test]
@@ -1090,6 +1174,75 @@ struct TooWide {
 #[test]
 fn a_width_beyond_the_type_is_an_error() {
     assert!(TooWide::default().randomize().is_err());
+}
+
+// ---- literals ----
+
+#[randomize]
+#[derive(Clone, Debug, Default)]
+struct Lits {
+    #[rand]
+    a: u8,
+    #[rand]
+    b: u16,
+    #[rand]
+    size: u8,
+    #[rand]
+    addr: u64,
+    #[rand]
+    strb: u128,
+}
+
+#[constraints]
+impl Lits {
+    fn c() {
+        size <= 7;
+        addr >> 32 == 0;
+    }
+}
+
+#[test]
+fn literals_take_the_type_they_meet() {
+    // As Rust infers them: an unsuffixed literal takes the type of the
+    // operand it meets, a suffixed one is of its suffix's type.
+    set_seed(21);
+    let mut x = Lits::default();
+    randomize_with!(x, {
+        a == bit_not(0);
+        b == bit_not(0u8);
+    })
+    .unwrap();
+    assert_eq!((x.a, x.b), (255, 255));
+    randomize_with!(x, {
+        let m: u8 = bit_not(1);
+        a == m;
+        strb == 1 << 100;
+    })
+    .unwrap();
+    assert_eq!((x.a, x.strb), (254, 1 << 100));
+    // An address aligned to a size, the shifted literal of the address's
+    // type: every size has a solution.
+    for _ in 0..50 {
+        randomize_with!(x, {
+            addr % (1 << size) == 0;
+            addr & ((1 << size) - 1) == 0;
+        })
+        .unwrap();
+        assert_eq!(x.addr % (1 << x.size), 0);
+    }
+    randomize_with!(x, {
+        size == 3;
+        addr == 8;
+        addr % (1u64 << size) == 0;
+    })
+    .unwrap();
+    // Literals meeting no typed operand are `u64`s.
+    randomize_with!(x, {
+        (1 << 63) >> 63 == 1;
+        (1 << 64) >> 64 == 0;
+        bit_not(0) == 0xffff_ffff_ffff_ffff;
+    })
+    .unwrap();
 }
 
 // ---- other facilities ----

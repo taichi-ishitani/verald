@@ -100,17 +100,26 @@ From [random-design.md](random-design.md#deferred-items).
 - `randc`.
 - Multi-dimensional arrays (fixed-size only, if ever).
 - `randsequence`.
-- Caching the IR per type, reusing the CNF across calls.
-- Domains propagated between variables, splitting independent `Vec`
-  elements.
+- Reusing the CNF across calls.
+- Choosing values: one by one for the variables tied to others without
+  a `solve_before` when the draw all at once misses; ranges by SAT; the
+  optimization repeated where a pattern needs it.
+- Gates shared by their inputs (structural hashing), if a pattern
+  repeats subexpressions.
+- Operations on a variable whose domain is a few values (all powers of
+  two, as a size): a division, remainder or product by it split by its
+  values (a shift or a mask for a power of two), and the variable
+  declared by an index into its values; after the general
+  optimizations.
+- Splitting independent `Vec` elements.
 - Generic `#[randomize]` structs; a random index into an array of
   structs.
 - A `sequential` mode for very large arrays.
 - `#[rand_fn]` on a trait's methods.
 - `pre_randomize` / `post_randomize` hooks in constraint sets.
-- The solver's values: a value with its width, inline up to 128 bits, in
-  place of `BigInt`, so that values of the usual widths are solved
-  without an allocation.
+- The solver's values: a type chosen per problem, so that values up to
+  1024 bits are solved off the heap; to be decided after profiling
+  again.
 
 ## Assertions
 
