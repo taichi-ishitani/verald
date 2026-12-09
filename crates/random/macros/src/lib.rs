@@ -1,6 +1,6 @@
 //! Procedural macros of `verald_random`: `#[randomize]`, `#[constraints]`,
-//! `#[constraint_fn]`, `RandEnum`, `randomize_with!`, `std_randomize!` and
-//! `randcase!`.
+//! `#[constraint_fn]`, `RandEnum`, `randomize_with!`, `std_randomize!`,
+//! `randcase!`, `#[rand_fn]` and `with!`.
 //!
 //! The generated code names the crate through the one the user depends on:
 //! `verald` (as `verald::random`) or `verald-random`.
@@ -69,6 +69,21 @@ pub fn randomize_with(input: TokenStream) -> TokenStream {
 #[proc_macro]
 pub fn std_randomize(input: TokenStream) -> TokenStream {
     expand(random::std_randomize(input.into()))
+}
+
+/// A function whose `#[rand]` arguments are solved before its body runs,
+/// under its own constraints (`#[constraint] let name = || { .. };`) and the
+/// caller's: on a free function or an inherent `impl` block.
+#[proc_macro_attribute]
+pub fn rand_fn(attr: TokenStream, item: TokenStream) -> TokenStream {
+    expand(random::rand_fn(attr.into(), item.into()))
+}
+
+/// `with! { constraints }`: the caller's constraints for one call of a
+/// `#[rand_fn]` function.
+#[proc_macro]
+pub fn with(input: TokenStream) -> TokenStream {
+    expand(random::with(input.into()))
 }
 
 /// `randcase! { 3 => a(), 1 => b() }`: runs one branch, picked by weight.

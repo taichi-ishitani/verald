@@ -47,7 +47,8 @@ pub mod prelude {
     pub use verald_host::modport;
     #[cfg(feature = "random")]
     pub use verald_random::{
-        RandEnum, constraint_fn, constraints, randcase, randomize, randomize_with, std_randomize,
+        RandEnum, constraint_fn, constraints, rand_fn, randcase, randomize, randomize_with,
+        std_randomize, with,
     };
     #[cfg(feature = "tb")]
     pub use verald_tb_core::prelude::*;

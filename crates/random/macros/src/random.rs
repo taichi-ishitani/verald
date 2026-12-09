@@ -76,6 +76,13 @@ enum Mode {
     Inline,
     /// `std_randomize!`: the randomized locals.
     Std,
+    /// A `#[rand_fn]` function's own constraints: single identifiers are
+    /// its arguments, the `#[rand]` ones random, the others (`consts`) Rust
+    /// values; `self.x` is the value a method is called on.
+    RandFn {
+        rand: Vec<String>,
+        consts: Vec<String>,
+    },
 }
 
 struct Cg {
@@ -370,7 +377,7 @@ impl Cg {
                 if let Expr::Path(p) = &*f.base
                     && p.path.is_ident("self")
                 {
-                    if self.mode != Mode::Set {
+                    if !matches!(self.mode, Mode::Set | Mode::RandFn { .. }) {
                         return Err(err(
                             f.span(),
                             "`self.x` is only for the fields of a constraint set; write the field name alone",
@@ -452,6 +459,20 @@ impl Cg {
             }
             if name == "self" {
                 return Err(err(id.span(), "`self` alone is not a value"));
+            }
+            if let Mode::RandFn { rand, consts } = &self.mode {
+                if consts.contains(&name) {
+                    return Ok(quote!(#b.konst(&#id)));
+                }
+                if rand.contains(&name) {
+                    return Ok(quote!(#b.field(#name)));
+                }
+                return Err(err(
+                    id.span(),
+                    format!(
+                        "`{name}` is not an argument of the function; other Rust values go in `{{ }}`"
+                    ),
+                ));
             }
             if name == "context" && matches!(self.mode, Mode::Type | Mode::Set | Mode::Inline) {
                 return Err(err(
@@ -564,7 +585,12 @@ impl Cg {
                 && let Some(id) = p.path.get_ident()
                 && self.rust_value(a)?
             {
-                names.push(quote!(#rt::ConstArg(#id)));
+                // An argument of a `#[rand_fn]` function is a value.
+                if matches!(self.mode, Mode::RandFn { .. }) && id != "self" {
+                    names.push(quote!(#rt::ConstArg(&#id)));
+                } else {
+                    names.push(quote!(#rt::ConstArg(#id)));
+                }
                 continue;
             }
             if let Expr::Block(bl) = a {
@@ -615,6 +641,14 @@ impl Cg {
                 }
             }
             None
+        }
+        if let Mode::RandFn { rand, .. } = &self.mode
+            && let Some(s) = walk(quote!(#block), rand)
+        {
+            return Err(err(
+                s,
+                "a `#[rand]` argument cannot be used inside `{ }`: it is a random variable",
+            ));
         }
         if let Some(s) = walk(quote!(#block), &self.lets) {
             return Err(err(
@@ -669,6 +703,12 @@ impl Cg {
                 }
                 if let Mode::Fn { consts, .. } = &self.mode {
                     return Ok(consts.contains(&id.unraw().to_string()));
+                }
+                if let Mode::RandFn { consts, .. } = &self.mode {
+                    return Ok(id == "self" || consts.contains(&id.unraw().to_string()));
+                }
+                if id == "self" && self.mode == Mode::Set {
+                    return Ok(true);
                 }
                 if id == "context" {
                     self.context_used(id.span())?;
@@ -1235,6 +1275,16 @@ pub fn constraints(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenS
                     #replaces
                 }
             }
+
+            // Given to one call of a `#[rand_fn]` function.
+            impl #rt::FnConstraints<#t> for #self_ty {
+                fn __fn_blocks(&self, #b: &mut #rt::Builder) {
+                    <Self as #rt::Constraints<#t>>::__blocks(self, #b)
+                }
+                fn __fn_replaces(&self, __rv_out: &mut ::std::vec::Vec<#rt::ConstraintName>) {
+                    <Self as #rt::Constraints<#t>>::__replaces(self, __rv_out)
+                }
+            }
         },
     };
     Ok(quote! {
@@ -1634,4 +1684,281 @@ pub fn randcase(input: TokenStream2) -> syn::Result<TokenStream2> {
             _ => {}
         }
     })
+}
+
+// ===========================================================================
+// with!, #[rand_fn]
+// ===========================================================================
+
+/// `with! { constraints }`: inline constraints as a value, for one call of
+/// a `#[rand_fn]` function.
+pub fn with(input: TokenStream2) -> syn::Result<TokenStream2> {
+    let block: Block = syn::parse2(quote!({ #input }))?;
+    let rt = rt();
+    let b = bv();
+    let mut cg = Cg::new(Mode::Inline);
+    let body = cg.block(&block)?;
+    if cg.uses_context {
+        return Err(err(
+            block.span(),
+            "`with!` has no `context`: read the caller's values as `local::x` or `{ .. }`",
+        ));
+    }
+    Ok(quote! {
+        #rt::FnBlocks(|#b: &mut #rt::Builder| {
+            #b.inline_block(|#b| {
+                #[allow(unused_braces)]
+                { #body }
+            });
+        })
+    })
+}
+
+/// `#[rand_fn]` on a free function or an inherent `impl` block.
+pub fn rand_fn(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStream2> {
+    if !attr.is_empty() {
+        return Err(err(attr.span(), "`#[rand_fn]` takes no arguments"));
+    }
+    if let Ok(f) = syn::parse2::<ItemFn>(item.clone()) {
+        let Some((st, func)) = rand_fn_one(&f.attrs, &f.vis, &f.sig, &f.block, None)? else {
+            return Err(err(f.sig.span(), "`#[rand_fn]` needs a `#[rand]` argument"));
+        };
+        return Ok(quote!(#st #func));
+    }
+    let mut im: ItemImpl = syn::parse2(item)?;
+    if let Some((_, path, _)) = &im.trait_ {
+        return Err(err(
+            path.span(),
+            "`#[rand_fn]` is for an inherent `impl`: a trait fixes its methods' signatures",
+        ));
+    }
+    if !im.generics.params.is_empty() {
+        return Err(err(
+            im.generics.span(),
+            "generic `impl`s are not supported by `#[rand_fn]`",
+        ));
+    }
+    let owner = match &*im.self_ty {
+        Type::Path(p) if p.qself.is_none() => p.path.segments.last().map(|s| s.ident.clone()),
+        _ => None,
+    };
+    let Some(owner) = owner else {
+        return Err(err(im.self_ty.span(), "expected a type's name"));
+    };
+    let mut structs = TokenStream2::new();
+    for it in &mut im.items {
+        let ImplItem::Fn(f) = it else {
+            continue;
+        };
+        if let Some((st, func)) = rand_fn_one(&f.attrs, &f.vis, &f.sig, &f.block, Some(&owner))? {
+            structs.extend(st);
+            *it = ImplItem::Verbatim(func);
+        }
+    }
+    Ok(quote!(#structs #im))
+}
+
+/// `set_address` -> `SetAddress`.
+fn camel(name: &str) -> String {
+    name.split('_')
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut c = w.chars();
+            c.next()
+                .map(|f| f.to_uppercase().chain(c).collect::<String>())
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+fn is_constraint(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|a| a.path().is_ident("constraint"))
+}
+
+/// Rewrites one function with `#[rand]` arguments into the struct of its
+/// random arguments and the function that solves them before its body;
+/// `None` for a function without any.
+fn rand_fn_one(
+    attrs: &[syn::Attribute],
+    vis: &syn::Visibility,
+    sig: &syn::Signature,
+    block: &Block,
+    owner: Option<&Ident>,
+) -> syn::Result<Option<(TokenStream2, TokenStream2)>> {
+    let rt = rt();
+    let random = crate::random();
+    let b = bv();
+
+    // The arguments: the `#[rand]` ones leave the signature.
+    let mut rand = Vec::new();
+    let mut consts = Vec::new();
+    let mut inputs: Punctuated<FnArg, Token![,]> = Punctuated::new();
+    for input in &sig.inputs {
+        let FnArg::Typed(pt) = input else {
+            inputs.push(input.clone());
+            continue;
+        };
+        let (rand_attrs, others): (Vec<_>, Vec<_>) = pt
+            .attrs
+            .iter()
+            .cloned()
+            .partition(|a| a.path().is_ident("rand"));
+        let Some(rand_attr) = rand_attrs.first() else {
+            if let Pat::Ident(pi) = &*pt.pat {
+                consts.push(pi.ident.unraw().to_string());
+            }
+            inputs.push(input.clone());
+            continue;
+        };
+        let Pat::Ident(pi) = &*pt.pat else {
+            return Err(err(pt.pat.span(), "a `#[rand]` argument needs a name"));
+        };
+        if pi.by_ref.is_some() || pi.subpat.is_some() {
+            return Err(err(pi.span(), "a `#[rand]` argument needs a name"));
+        }
+        if !others.is_empty() {
+            return Err(err(
+                others[0].span(),
+                "a `#[rand]` argument takes no other attribute",
+            ));
+        }
+        rand.push((
+            pi.ident.clone(),
+            pi.mutability,
+            (*pt.ty).clone(),
+            rand_attr.clone(),
+        ));
+    }
+
+    // The function's constraints: `#[constraint] let name = || { .. };` at
+    // the start of its body.
+    let mut own = Vec::new();
+    let mut rest = Vec::new();
+    for s in &block.stmts {
+        let Stmt::Local(l) = s else {
+            rest.push(s.clone());
+            continue;
+        };
+        if !is_constraint(&l.attrs) {
+            rest.push(s.clone());
+            continue;
+        }
+        if !rest.is_empty() {
+            return Err(err(
+                l.span(),
+                "`#[constraint]` goes at the start of the function's body",
+            ));
+        }
+        let Pat::Ident(pi) = &l.pat else {
+            return Err(err(l.pat.span(), "expected `let name = || { .. };`"));
+        };
+        let body = match l.init.as_ref().map(|i| &*i.expr) {
+            Some(Expr::Closure(c)) if c.inputs.is_empty() => match &*c.body {
+                Expr::Block(bl) => bl.block.clone(),
+                other => return Err(err(other.span(), "expected a block: `|| { .. }`")),
+            },
+            _ => return Err(err(l.span(), "expected `let name = || { .. };`")),
+        };
+        own.push((pi.ident.unraw().to_string(), body));
+    }
+    if rand.is_empty() {
+        if let Some(Stmt::Local(l)) = block.stmts.iter().find(|s| match s {
+            Stmt::Local(l) => is_constraint(&l.attrs),
+            _ => false,
+        }) {
+            return Err(err(
+                l.span(),
+                "`#[constraint]` needs a `#[rand]` argument; a precondition is a plain `assert!`",
+            ));
+        }
+        return Ok(None);
+    }
+
+    // The struct of the random arguments.
+    let fname = sig.ident.unraw().to_string();
+    let args_name = format_ident!(
+        "{}{}Args",
+        owner.map(|o| o.to_string()).unwrap_or_default(),
+        camel(&fname),
+        span = sig.ident.span()
+    );
+    let owner_str = match owner {
+        Some(o) => format!("{o}::{fname}"),
+        None => fname.clone(),
+    };
+    let doc = format!("The random arguments of `{owner_str}`, for its constraints.");
+    let fields = rand.iter().map(|(id, _, ty, a)| quote!(#a #vis #id: #ty));
+    let st = randomize(
+        TokenStream2::new(),
+        quote! {
+            #[doc = #doc]
+            #vis struct #args_name { #(#fields),* }
+        },
+    )?;
+
+    // The function's own constraints, built where `self` and its other
+    // arguments are in scope.
+    let mut cg = Cg::new(Mode::RandFn {
+        rand: rand.iter().map(|r| r.0.unraw().to_string()).collect(),
+        consts,
+    });
+    let mut blocks = TokenStream2::new();
+    for (name, body) in &own {
+        let body = cg.block(body)?;
+        blocks.extend(quote! {
+            #b.block(#rt::ConstraintName::new(#owner_str, #name), |#b| { #body });
+        });
+    }
+
+    // The signature: the constraints in place of the random arguments.
+    let mut sig = sig.clone();
+    inputs.push(syn::parse_quote!(__rv_constraints: impl #rt::FnConstraints<#args_name>));
+    sig.inputs = inputs;
+    let returns_result = match &sig.output {
+        ReturnType::Type(_, ty) => matches!(&**ty, Type::Path(p)
+            if p.path.segments.last().is_some_and(|s| s.ident == "Result")),
+        ReturnType::Default => false,
+    };
+    // The body runs as a closure called at once (an `async move` block
+    // awaited at once), so that a `return` in it returns its value.
+    let stmts = quote!(#(#rest)*);
+    let run = if sig.asyncness.is_some() {
+        quote!(async move { #stmts }.await)
+    } else {
+        quote!((move || { #stmts })())
+    };
+    let body = if returns_result {
+        run
+    } else {
+        let ret = match &sig.output {
+            ReturnType::Type(_, ty) => quote!(#ty),
+            ReturnType::Default => quote!(()),
+        };
+        sig.output = syn::parse_quote!(-> ::core::result::Result<#ret, #random::RandError>);
+        quote!(::core::result::Result::Ok(#run))
+    };
+    let inits = rand
+        .iter()
+        .map(|(id, ..)| quote!(#id: ::core::default::Default::default()));
+    let binds = rand
+        .iter()
+        .map(|(id, m, ..)| quote!(let #m #id = __rv_args.#id;));
+    let func = quote! {
+        #(#attrs)*
+        #[allow(clippy::redundant_closure_call)]
+        #vis #sig {
+            let mut __rv_args = #args_name {
+                #(#inits,)*
+                __rand_state: ::core::default::Default::default(),
+            };
+            {
+                #[allow(unused_variables, unused_braces, clippy::all)]
+                let __rv_own = #rt::FnBlocks(|#b: &mut #rt::Builder| { #blocks });
+                #rt::__randomize_fn(&mut __rv_args, &(__rv_own, __rv_constraints))?;
+            }
+            #(#binds)*
+            #body
+        }
+    };
+    Ok(Some((st, func)))
 }

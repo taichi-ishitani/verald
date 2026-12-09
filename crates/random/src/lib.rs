@@ -55,7 +55,8 @@ use num_bigint::BigInt;
 pub use sat::{Lit, SatSolver, SolveResult, Var};
 pub use value::RandValue;
 pub use verald_random_macros::{
-    RandEnum, constraint_fn, constraints, randcase, randomize, randomize_with, std_randomize,
+    RandEnum, constraint_fn, constraints, rand_fn, randcase, randomize, randomize_with,
+    std_randomize, with,
 };
 
 use builder::{Builder, Operand, Phase, Solution};
@@ -490,6 +491,74 @@ macro_rules! tuple_constraints {
     };
 }
 
+/// The constraints a `#[rand_fn]` function is called with: `()`, a
+/// constraint set for its arguments, `with!`'s, or a tuple of them. Unlike
+/// [`Constraints`], they are not kept, so they may borrow (`with!` reads
+/// the caller's variables).
+pub trait FnConstraints<T: ?Sized> {
+    #[doc(hidden)]
+    fn __fn_blocks(&self, b: &mut Builder);
+    #[doc(hidden)]
+    fn __fn_replaces(&self, _out: &mut Vec<ConstraintName>) {}
+}
+
+impl<T: ?Sized> FnConstraints<T> for () {
+    fn __fn_blocks(&self, _b: &mut Builder) {}
+}
+
+impl<T: ?Sized + 'static> FnConstraints<T> for ConstraintSet<T> {
+    fn __fn_blocks(&self, b: &mut Builder) {
+        self.0.__blocks(b)
+    }
+    fn __fn_replaces(&self, out: &mut Vec<ConstraintName>) {
+        self.0.__replaces(out)
+    }
+}
+
+/// Blocks built by a closure: `with!`'s, and a `#[rand_fn]` function's own.
+#[doc(hidden)]
+pub struct FnBlocks<F>(pub F);
+
+impl<T: ?Sized, F: Fn(&mut Builder)> FnConstraints<T> for FnBlocks<F> {
+    fn __fn_blocks(&self, b: &mut Builder) {
+        (self.0)(b)
+    }
+}
+
+/// A constraint set seen as the constraints of one call.
+struct SetRef<'a, T: ?Sized>(&'a dyn Constraints<T>);
+
+impl<T: ?Sized + 'static> FnConstraints<T> for SetRef<'_, T> {
+    fn __fn_blocks(&self, b: &mut Builder) {
+        self.0.__blocks(b)
+    }
+    fn __fn_replaces(&self, out: &mut Vec<ConstraintName>) {
+        self.0.__replaces(out)
+    }
+}
+
+macro_rules! tuple_fn_constraints {
+    ($($n:ident),*) => {
+        impl<T: ?Sized, $($n: FnConstraints<T>),*> FnConstraints<T> for ($($n,)*) {
+            #[allow(non_snake_case)]
+            fn __fn_blocks(&self, b: &mut Builder) {
+                let ($($n,)*) = self;
+                $($n.__fn_blocks(b);)*
+            }
+            #[allow(non_snake_case)]
+            fn __fn_replaces(&self, out: &mut Vec<ConstraintName>) {
+                let ($($n,)*) = self;
+                $($n.__fn_replaces(out);)*
+            }
+        }
+    };
+}
+
+tuple_fn_constraints!(A);
+tuple_fn_constraints!(A, B);
+tuple_fn_constraints!(A, B, C);
+tuple_fn_constraints!(A, B, C, D);
+
 tuple_constraints!(A);
 tuple_constraints!(A, B);
 tuple_constraints!(A, B, C);
@@ -625,22 +694,22 @@ pub trait TypeConstraints {
 /// Runs an object's constraints: its type's, its attached sets' and
 /// `extra`, minus those turned off or replaced.
 #[doc(hidden)]
-pub fn __constraints<T: RandStruct>(o: &T, b: &mut Builder, extra: Option<&dyn Constraints<T>>) {
+pub fn __constraints<T: RandStruct>(o: &T, b: &mut Builder, extra: Option<&dyn FnConstraints<T>>) {
     let st = o.__state();
     let mut replaced = Vec::new();
     for s in &st.sets {
-        s.__replaces(&mut replaced);
+        Constraints::__replaces(s, &mut replaced);
     }
     if let Some(e) = extra {
-        e.__replaces(&mut replaced);
+        e.__fn_replaces(&mut replaced);
     }
     b.object(st.off.clone(), replaced, |b| {
         o.__type_blocks(b);
         for s in &st.sets {
-            s.__blocks(b);
+            Constraints::__blocks(s, b);
         }
         if let Some(e) = extra {
-            e.__blocks(b);
+            e.__fn_blocks(b);
         }
     });
 }
@@ -665,7 +734,7 @@ fn short_name(full: &str) -> &str {
 
 fn run<T: RandStruct>(
     obj: &mut T,
-    extra: Option<&dyn Constraints<T>>,
+    extra: Option<&dyn FnConstraints<T>>,
     inline: Option<&dyn Fn(&mut Builder)>,
     context: Option<&T::Context>,
 ) -> Result<(), RandError> {
@@ -747,7 +816,7 @@ pub trait Randomize: RandStruct {
 
     /// Like `randomize`, with a constraint set for this call only.
     fn randomize_with<C: Constraints<Self>>(&mut self, set: C) -> Result<(), RandError> {
-        run(self, Some(&set), None, None)
+        run(self, Some(&SetRef(&set)), None, None)
     }
 
     /// `randomize` under a context, for a type that declares one
@@ -762,7 +831,7 @@ pub trait Randomize: RandStruct {
         set: C,
         context: &Self::Context,
     ) -> Result<(), RandError> {
-        run(self, Some(&set), None, Some(context))
+        run(self, Some(&SetRef(&set)), None, Some(context))
     }
 
     #[doc(hidden)]
@@ -856,6 +925,16 @@ pub trait Randomize: RandStruct {
 
 impl<T: RandStruct> Randomize for T {}
 
+/// `#[rand_fn]`: solves a function's random arguments, under its own
+/// constraints and the caller's.
+#[doc(hidden)]
+pub fn __randomize_fn<T: RandStruct>(
+    args: &mut T,
+    constraints: &dyn FnConstraints<T>,
+) -> Result<(), RandError> {
+    run(args, Some(constraints), None, None)
+}
+
 /// `std_randomize!`: randomizes local variables.
 #[doc(hidden)]
 pub fn __std_randomize(
@@ -916,9 +995,9 @@ pub mod __rt {
     pub use super::ir::{BinOp, UnOp};
     pub use super::value::{RandValue, Ty};
     pub use super::{
-        __constraints, __declare_struct, __randcase_pick, __std_randomize, ConstraintName,
-        Constraints, FieldName, RandError, RandField, RandState, RandStruct, Randomize,
-        TypeConstraints,
+        __constraints, __declare_struct, __randcase_pick, __randomize_fn, __std_randomize,
+        ConstraintName, Constraints, FieldName, FnBlocks, FnConstraints, RandError, RandField,
+        RandState, RandStruct, Randomize, TypeConstraints,
     };
     pub use num_bigint::BigInt;
 }

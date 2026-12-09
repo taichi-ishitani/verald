@@ -24,6 +24,9 @@ From [design.md](design.md#todo) and [Taken from UVM](design.md#taken-from-uvm).
   ([Resets of components](design.md#resets-of-components)).
 - Drain time: a wait between the test's `run` returning and the end of
   the run phase (UVM's `set_drain_time`).
+- A sequencer's own methods sending items (a sequence id per call, as
+  UVM's `execute_item`), so that a VIP's API needs no proxy
+  ([TODO](design.md#verald)).
 - Ports put in by the attribute (a driver's `#[seq_item_port]`, a
   monitor's `#[analysis_port]`), once Rust's `default_field_values` is
   stable.
@@ -103,6 +106,7 @@ From [random-design.md](random-design.md#deferred-items).
 - Generic `#[randomize]` structs; a random index into an array of
   structs.
 - A `sequential` mode for very large arrays.
+- `#[rand_fn]` on a trait's methods.
 - The solver's values: a value with its width, inline up to 128 bits, in
   place of `BigInt`, so that values of the usual widths are solved
   without an allocation.

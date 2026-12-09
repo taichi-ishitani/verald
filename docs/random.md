@@ -28,6 +28,7 @@ few places (see [semantics](#semantics)).
 - [Controlling randomization](#controlling-randomization)
 - [Seeds and random stability](#seeds-and-random-stability)
 - [Use in sequences](#use-in-sequences)
+- [Random arguments: `#[rand_fn]`](#random-arguments-rand_fn)
 - [Other random facilities](#other-random-facilities)
 - [Errors and diagnostics](#errors-and-diagnostics)
 - [Semantics](#semantics)
@@ -653,6 +654,97 @@ randomize_with!(item, &self.config(), { len == context.max_len - 1; })?;
 
 `RandError` converts into `TestError`, so `?` works in a sequence body
 and in a component's `run`.
+
+## Random arguments: `#[rand_fn]`
+
+A function may have arguments that the solver chooses: the caller does
+not pass the arguments marked `#[rand]`, but gives constraints on them,
+and the function solves them before its body runs (SV's
+`std::randomize() with` and the call, in one step).
+
+```rust
+#[rand_fn]
+fn set_address(#[rand] addr: u32, len: u8) {
+    #[constraint]
+    let aligned = || { addr % 4 == 0; };
+    #[constraint]
+    let in_window = || { addr < len as u32 * 0x100; };
+
+    // the body, with `addr` solved
+}
+
+set_address(4, with! { addr.inside([0x0000..=0x10000]); })?;
+set_address(4, with! { addr == 0x100; })?;   // a fixed value
+set_address(4, SmallAddr)?;                  // a constraint set
+set_address(4, ())?;                         // the function's constraints only
+```
+
+A method's constraints read the value it is called on as `self`:
+
+```rust
+#[rand_fn]
+impl BusSequencer {
+    pub async fn write(&self, #[rand] addr: u8, #[rand] data: u16) -> Result<(), TestError> {
+        #[constraint]
+        let in_range = || { addr < self.config.regs; };
+        // ..
+    }
+}
+
+let seqr = test.sequencer.borrow();
+seqr.write(with! { addr.inside([0, 2]); }).await?;
+```
+
+- `#[rand_fn]` is put on a free function or on an inherent `impl` block.
+  On an `impl` block it rewrites the methods with a `#[rand]` argument
+  and leaves the others as they are. It is not put on one method of an
+  `impl` (the generated struct below cannot be put inside an `impl`),
+  nor on an `impl` of a trait (the trait fixes the signature).
+- **The signature.** The `#[rand]` arguments are removed; the others stay,
+  in their order; a last argument takes the constraints
+  (`constraints: impl FnConstraints<SetAddressArgs>`). The function is
+  called only this way: a fixed value is given as a constraint
+  (`addr == 0x100`).
+- **The arguments' struct.** The `#[rand]` arguments are gathered into a
+  `#[randomize]` struct, named `<Function>Args` (`SetAddressArgs`), or
+  `<Type><Method>Args` for a method (`BusSequencerWriteArgs`), with the
+  function's visibility, as its random fields (`#[rand(width = N)]` is
+  kept). Constraint sets are written for it as for any type
+  (`#[constraints(for SetAddressArgs)]`). The other arguments are not in
+  it, so that they may be of any type (a reference, `impl Trait`, a
+  generic one): the function's own constraints read them, and the caller
+  has them.
+- **The function's constraints** are closures marked `#[constraint]`
+  (`let name = || { .. };`), at the start of its body, their bodies
+  constraint items. As a closure captures, they read the function's
+  arguments by name, the `#[rand]` ones as random variables and the
+  others as constants (`len` above), and in a method `self`, the value it
+  is called on:
+  a path of fields from it (`self.config.regs`) is read as a constant
+  when solving, as a set's `self.x`, and any other Rust expression goes
+  in `{ }` (`{ self.context().config().regs }`). They are solved with
+  the caller's constraints and always hold: no name constants are
+  generated for them, so neither `constraint_off` nor a set's
+  `#[replaces]` reaches them; a failure names them by the function
+  (`BusSequencer::write::in_range`). One that reads only arguments that
+  are not `#[rand]` is a precondition of the call. `#[constraint]` in a
+  function with no `#[rand]` argument is a compile error; a precondition
+  there is a plain `assert!`.
+- **The caller's constraints**, `with!`, make inline constraints a value,
+  for the one call it is passed to, in the syntax of
+  [`randomize_with!`](#inline-constraints-randomize_with): they name the
+  `#[rand]` arguments, and read the caller's values as `local::x` and `{ expr }`,
+  where `self` is the caller's. They may borrow the caller's variables.
+  As there, a misspelled name is reported when solving (`Invalid`). `()`
+  gives none. The arguments' struct has no context; what the function
+  needs of the value it is called on, its own constraints read through
+  `self`.
+- **The result.** A function returning `Result<T, E>` keeps its type, and
+  a failed solve is returned as `E` (`E: From<RandError>`, as
+  `TestError`); any other function returns `Result<R, RandError>`. An
+  `async fn` stays `async`. On failure the body does not run.
+- Seeds are drawn from the entered seed source (the calling task's
+  within Verald), as `std_randomize!`'s.
 
 ## Other random facilities
 

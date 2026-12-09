@@ -1042,6 +1042,13 @@ apb.write(0x10, 0x1234).await?;             // ApbSequence's, through its blanke
 - The driver's transfer itself is best kept in plain `async` methods over
   its clocking block (the driver's loop calling them), so the protocol's
   behaviour is in one place; nothing here depends on it.
+- A method may take random arguments: with `#[rand_fn]` on its `impl`
+  (on a sequencer's, a proxy's, or any type's), the caller gives
+  constraints in place of the `#[rand]` arguments, and the method solves
+  them, under its own constraints, before its body runs
+  (`seqr.write(with! { addr < 4; }).await?`). Its own constraints read
+  the component as `self` (`self.config.regs`). See
+  [random.md](random.md#random-arguments-rand_fn).
 - Considered: a generic proxy type the framework gives (`BfmProxy<S, B>`),
   its base named on the sequencer or as a type argument. A type of the
   VIP's own names the BFM for its users, takes methods of its own, and
@@ -1869,6 +1876,14 @@ None at present; deferred work is under [TODO](#todo).
 - Settings taken as the structs the component SDK's `import!` generates
   ([veryl-lang/veryl#3772](https://github.com/veryl-lang/veryl/pull/3772))
   rather than sliced from a `Value`.
+
+- A sequencer's own methods sending items, so that a VIP's API can be
+  methods of its sequencer, with no proxy: each call takes a sequence id
+  of its own (`new_sequence_id`) and is arbitrated as a sequence, as UVM's
+  `execute_item` makes one for an item. Open: the priority, `lock` /
+  `grab` and the messages' path for such a call, and whether the methods
+  are reached through the sequencer's handle rather than its `borrow()`
+  held across an `.await`.
 
 - Drain time: a wait between the test's `run` returning and the end of the
   run phase (UVM's `set_drain_time`), in time or in clock edges. Not needed
