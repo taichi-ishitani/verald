@@ -92,7 +92,13 @@ The macros are in `crates/random/macros/src/random.rs`.
   what lets a guard like `if i + 1 < v.len()` prevent an out-of-range
   index.
 - **`#[constraints(for T)]`** does the same for a constraint set and
-  implements `Constraints<T>` for it. Attached sets are held as
+  implements `Constraints<T>` for it. `#[rand_off(a, ..)]` on the set's
+  impl becomes `__rand_off`, which matches a field against the target's
+  name constants (`<T>::A`), so a wrong name does not compile. A field
+  is declared random when the object has it on (`is_rand_on`), no
+  attached set turns it off, and it is not in the state's `call_off`:
+  the fields the call's constraints turn off, filled from `T::FIELDS`
+  at the start of `randomize()` and cleared at its end. Attached sets are held as
   `ConstraintSet<T>` (`Arc<dyn Constraints<T>>`), so the object's type
   does not change and `clone()` shares them.
 - **`let`** in constraints names an expression: the macro binds the
@@ -385,6 +391,8 @@ the call and committed only on success.
 - generic `#[randomize]` structs; a random index into an array of structs
 - a `sequential` mode for very large arrays (see the decisions below)
 - `#[rand_fn]` on a trait's methods (its struct put beside the trait)
+- `pre_randomize` / `post_randomize` in constraint sets (see the
+  decisions below)
 - the solver's values: every value, a `u8`'s too, is a `BigInt`, an
   allocation each; a value carrying its width at run time, inline up to
   128 bits and on the heap beyond (as `SmallVec`), would solve the usual
@@ -431,6 +439,13 @@ SV's:
   skews the distribution like an implicit `solve_before`. A `sequential`
   opt-in for very large arrays may be added later, with a feasibility
   check per element.
+- **A set's fields off by an attribute, not by a hook:** a set's
+  `pre_randomize` calling `rand_off` would also do it, and could decide
+  from the set's fields, but it changes the object's flags, which then
+  stay after the set is detached or after the one call it was given
+  to. `#[rand_off]` holds only while the set is applied, with nothing
+  to undo, and the set shows which fields it leaves alone. Hooks in sets
+  are left for when a use needs them.
 - **Variations by constraint sets, not inheritance:** most SV `extends`
   only adds or replaces constraints. An `inherit` attribute with `Deref`
   to the base was considered and rejected: `Deref` for inheritance is

@@ -386,6 +386,9 @@ pub struct RandState<T: ?Sized> {
     all_off: bool,
     off: Vec<ConstraintName>,
     sets: Vec<ConstraintSet<T>>,
+    /// The fields the constraints of the current call turn off
+    /// (`#[rand_off]` of a set given to `randomize_with`), during `run`.
+    call_off: Vec<&'static str>,
 }
 
 impl<T: ?Sized> Default for RandState<T> {
@@ -396,6 +399,7 @@ impl<T: ?Sized> Default for RandState<T> {
             all_off: false,
             off: Vec::new(),
             sets: Vec::new(),
+            call_off: Vec::new(),
         }
     }
 }
@@ -408,6 +412,7 @@ impl<T: ?Sized> Clone for RandState<T> {
             all_off: self.all_off,
             off: self.off.clone(),
             sets: self.sets.clone(),
+            call_off: self.call_off.clone(),
         }
     }
 }
@@ -438,12 +443,28 @@ impl<T: ?Sized> RandState<T> {
     }
 }
 
+impl<T: ?Sized + 'static> RandState<T> {
+    /// Whether the field is randomized: on in the object, and not turned
+    /// off by an attached set or by the constraints of the current call.
+    #[doc(hidden)]
+    pub fn is_rand(&self, name: &str) -> bool {
+        self.is_rand_on(name)
+            && !self.call_off.contains(&name)
+            && !self.sets.iter().any(|s| s.0.__rand_off(name))
+    }
+}
+
 /// A group of constraints for `T`, defined with `#[constraints(for T)]`.
 pub trait Constraints<T: ?Sized>: Send + Sync + 'static {
     #[doc(hidden)]
     fn __blocks(&self, b: &mut Builder);
     #[doc(hidden)]
     fn __replaces(&self, _out: &mut Vec<ConstraintName>) {}
+    /// Whether the set turns the field off (`#[rand_off]`).
+    #[doc(hidden)]
+    fn __rand_off(&self, _field: &str) -> bool {
+        false
+    }
 }
 
 /// A shared constraint set, as kept by an object.
@@ -468,6 +489,9 @@ impl<T: ?Sized + 'static> Constraints<T> for ConstraintSet<T> {
     fn __replaces(&self, out: &mut Vec<ConstraintName>) {
         self.0.__replaces(out)
     }
+    fn __rand_off(&self, field: &str) -> bool {
+        self.0.__rand_off(field)
+    }
 }
 
 impl<T: ?Sized> Constraints<T> for () {
@@ -487,6 +511,11 @@ macro_rules! tuple_constraints {
                 let ($($n,)*) = self;
                 $($n.__replaces(out);)*
             }
+            #[allow(non_snake_case)]
+            fn __rand_off(&self, field: &str) -> bool {
+                let ($($n,)*) = self;
+                false $(|| $n.__rand_off(field))*
+            }
         }
     };
 }
@@ -500,6 +529,10 @@ pub trait FnConstraints<T: ?Sized> {
     fn __fn_blocks(&self, b: &mut Builder);
     #[doc(hidden)]
     fn __fn_replaces(&self, _out: &mut Vec<ConstraintName>) {}
+    #[doc(hidden)]
+    fn __fn_rand_off(&self, _field: &str) -> bool {
+        false
+    }
 }
 
 impl<T: ?Sized> FnConstraints<T> for () {
@@ -512,6 +545,9 @@ impl<T: ?Sized + 'static> FnConstraints<T> for ConstraintSet<T> {
     }
     fn __fn_replaces(&self, out: &mut Vec<ConstraintName>) {
         self.0.__replaces(out)
+    }
+    fn __fn_rand_off(&self, field: &str) -> bool {
+        self.0.__rand_off(field)
     }
 }
 
@@ -535,6 +571,9 @@ impl<T: ?Sized + 'static> FnConstraints<T> for SetRef<'_, T> {
     fn __fn_replaces(&self, out: &mut Vec<ConstraintName>) {
         self.0.__replaces(out)
     }
+    fn __fn_rand_off(&self, field: &str) -> bool {
+        self.0.__rand_off(field)
+    }
 }
 
 macro_rules! tuple_fn_constraints {
@@ -549,6 +588,11 @@ macro_rules! tuple_fn_constraints {
             fn __fn_replaces(&self, out: &mut Vec<ConstraintName>) {
                 let ($($n,)*) = self;
                 $($n.__fn_replaces(out);)*
+            }
+            #[allow(non_snake_case)]
+            fn __fn_rand_off(&self, field: &str) -> bool {
+                let ($($n,)*) = self;
+                false $(|| $n.__fn_rand_off(field))*
             }
         }
     };
@@ -733,6 +777,22 @@ fn short_name(full: &str) -> &str {
 }
 
 fn run<T: RandStruct>(
+    obj: &mut T,
+    extra: Option<&dyn FnConstraints<T>>,
+    inline: Option<&dyn Fn(&mut Builder)>,
+    context: Option<&T::Context>,
+) -> Result<(), RandError> {
+    // The fields this call's constraints turn off, for this call only.
+    if let Some(e) = extra {
+        let off = T::FIELDS.iter().copied().filter(|f| e.__fn_rand_off(f));
+        obj.__state_mut().call_off.extend(off);
+    }
+    let r = solve_and_write(obj, extra, inline, context);
+    obj.__state_mut().call_off.clear();
+    r
+}
+
+fn solve_and_write<T: RandStruct>(
     obj: &mut T,
     extra: Option<&dyn FnConstraints<T>>,
     inline: Option<&dyn Fn(&mut Builder)>,

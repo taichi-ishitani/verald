@@ -107,6 +107,7 @@ From [random-design.md](random-design.md#deferred-items).
   structs.
 - A `sequential` mode for very large arrays.
 - `#[rand_fn]` on a trait's methods.
+- `pre_randomize` / `post_randomize` hooks in constraint sets.
 - The solver's values: a value with its width, inline up to 128 bits, in
   place of `BigInt`, so that values of the usual widths are solved
   without an allocation.

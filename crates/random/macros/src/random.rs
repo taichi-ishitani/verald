@@ -950,14 +950,14 @@ pub fn randomize(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStr
                 None => quote!(::core::option::Option::None),
             };
             declare.extend(quote! {
-                let __rv_on = __rv_rand && self.__rand_state.is_rand_on(#n);
+                let __rv_on = __rv_rand && self.__rand_state.is_rand(#n);
                 let __rv_p = #rt::join(__rv_path, #n);
                 if __rv_rand && !__rv_on { #b.note_rand_off(&__rv_p); }
                 let __rv_o = #rt::RandField::declare(&self.#id, #b, &__rv_p, __rv_on, #width);
                 __rv_m.push((#n, __rv_o));
             });
             write_back.extend(quote! {
-                let __rv_on = self.__rand_state.is_rand_on(#n);
+                let __rv_on = self.__rand_state.is_rand(#n);
                 #rt::RandField::write_back(&mut self.#id, __rv_sol, &#rt::join(__rv_path, #n), __rv_on);
             });
             pre.extend(quote!(#rt::RandField::pre(&mut self.#id);));
@@ -1186,6 +1186,35 @@ pub fn constraints(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenS
     let mut replaces = TokenStream2::new();
     let mut pre = TokenStream2::new();
     let mut post = TokenStream2::new();
+    // `#[rand_off(a, b)]` on a set's impl: the fields it turns off while
+    // applied, as the target's name constants (a wrong name does not
+    // compile).
+    let mut rand_off = Vec::new();
+    for a in &im.attrs {
+        if !a.path().is_ident("rand_off") {
+            continue;
+        }
+        let Some(t) = &target else {
+            return Err(err(
+                a.span(),
+                "`#[rand_off]` is for constraint sets; use `rand_off` on the object",
+            ));
+        };
+        let names = a.parse_args_with(Punctuated::<Ident, Token![,]>::parse_terminated)?;
+        for n in names {
+            let c = format_ident!("{}", upper(&n.unraw().to_string()), span = n.span());
+            rand_off.push(quote!(<#t>::#c));
+        }
+    }
+    let rand_off_fn = if rand_off.is_empty() {
+        TokenStream2::new()
+    } else {
+        quote! {
+            fn __rand_off(&self, __rv_f: &str) -> bool {
+                [#(#rand_off),*].iter().any(|c| c.name() == __rv_f)
+            }
+        }
+    };
     for it in &im.items {
         let ImplItem::Fn(f) = it else {
             return Err(err(it.span(), "only constraint functions"));
@@ -1274,6 +1303,7 @@ pub fn constraints(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenS
                 fn __replaces(&self, __rv_out: &mut ::std::vec::Vec<#rt::ConstraintName>) {
                     #replaces
                 }
+                #rand_off_fn
             }
 
             // Given to one call of a `#[rand_fn]` function.
@@ -1283,6 +1313,9 @@ pub fn constraints(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenS
                 }
                 fn __fn_replaces(&self, __rv_out: &mut ::std::vec::Vec<#rt::ConstraintName>) {
                     <Self as #rt::Constraints<#t>>::__replaces(self, __rv_out)
+                }
+                fn __fn_rand_off(&self, __rv_f: &str) -> bool {
+                    <Self as #rt::Constraints<#t>>::__rand_off(self, __rv_f)
                 }
             }
         },

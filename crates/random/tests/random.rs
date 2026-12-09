@@ -216,6 +216,64 @@ fn attached_sets_and_replaces() {
     assert!(cmd.b <= 2);
 }
 
+// A set that turns fields off while applied, with or without constraints.
+#[constraints(for AluCmd)]
+struct KeepOperands;
+
+#[constraints(for AluCmd)]
+#[rand_off(a, b)]
+impl KeepOperands {
+    fn not_mul() {
+        op != Op::Mul;
+    }
+}
+
+#[constraints(for AluCmd)]
+struct KeepOp;
+
+#[constraints(for AluCmd)]
+#[rand_off(op)]
+impl KeepOp {}
+
+#[test]
+fn sets_turn_fields_off() {
+    set_seed(6);
+    let mut cmd = AluCmd {
+        a: 3,
+        b: 4,
+        ..Default::default()
+    }
+    .with_constraints(KeepOperands);
+    for _ in 0..20 {
+        cmd.randomize().unwrap();
+        assert_eq!((cmd.a, cmd.b), (3, 4));
+        assert_ne!(cmd.op, Op::Mul);
+    }
+    // The object's flags are not changed.
+    assert!(cmd.is_rand_on(AluCmd::A));
+    cmd.clear_constraints();
+    let mut changed = false;
+    for _ in 0..20 {
+        cmd.randomize().unwrap();
+        changed |= cmd.a != 3;
+    }
+    assert!(changed, "a is random again once the set is detached");
+
+    // For one call only, and in a tuple.
+    let (a, b) = (cmd.a, cmd.b);
+    cmd.op = Op::Mul;
+    cmd.randomize_with((KeepOp, KeepOperands)).unwrap_err();
+    cmd.op = Op::Sub;
+    cmd.randomize_with((KeepOp, KeepOperands)).unwrap();
+    assert_eq!((cmd.op, cmd.a, cmd.b), (Op::Sub, a, b));
+    let mut changed = false;
+    for _ in 0..20 {
+        cmd.randomize().unwrap();
+        changed |= cmd.op != Op::Sub;
+    }
+    assert!(changed, "op is random again after the call");
+}
+
 // ---- semantics ----
 
 #[randomize]

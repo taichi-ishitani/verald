@@ -466,6 +466,33 @@ impl Corners {
   qualifies them.
 - A tuple of sets is a set: `(Corners, NoZero)`.
 
+### Fields a set leaves alone
+
+`#[rand_off(a, b)]` on a set's `impl` turns those fields off while the
+set is applied: they are read as constants, as after `rand_off`. A bus
+item shared by both sides is randomized for different fields by each,
+so each side's set names the fields the other side gives:
+
+```rust
+#[constraints(for AxiItem)]
+#[rand_off(resp, data)]                // given by the slave side
+impl MasterDefaults {
+    fn len() { len < 16; }
+}
+
+#[constraints(for AxiItem)]
+#[rand_off(addr, len)]                 // given by the master side
+impl SlaveDefaults {}
+```
+
+- The names are the target's random fields, checked at compile time.
+- An attached set turns them off on every call while it is attached; a
+  set given to `randomize_with` (or to a `#[rand_fn]` function) for that
+  call only.
+- The object's own flags are not changed: a field is randomized when it
+  is on in the object and no applied set turns it off, and `is_rand_on`
+  reports the object's flag.
+
 ### Parameterized sets
 
 A set is a struct, so it can have fields. In its constraints, `self.x`
