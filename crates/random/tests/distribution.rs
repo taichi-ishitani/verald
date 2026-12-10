@@ -17,7 +17,10 @@ use verald_random::randomize_with;
 
 use std::collections::BTreeMap;
 
-use patterns::{Aligned, Alone, Array, Cmd, Div, Narrow, Pair, Req, ReqOrder, Spans, Sum, SumTied};
+use patterns::{
+    Aligned, Alone, Array, Cmd, Div, MaskFixed, MaskTied, ModConst, ModOdd, Narrow, Pair, Req,
+    ReqOrder, Spans, Sum, SumTied,
+};
 
 /// Counts of the values seen.
 #[derive(Default)]
@@ -388,4 +391,70 @@ fn req_is_uniform_in_one_order() {
 #[test]
 fn req_is_uniform_in_two_orders() {
     req_is_uniform(ReqOrder::Before2);
+}
+
+/// The bits of `v` not in `fixed`, packed from the lowest.
+fn free_bits(v: u64, fixed: u64, width: u32) -> u64 {
+    let (mut out, mut k) = (0, 0);
+    for i in 0..width {
+        if fixed >> i & 1 == 0 {
+            out |= (v >> i & 1) << k;
+            k += 1;
+        }
+    }
+    out
+}
+
+#[test]
+fn mod_const_is_uniform() {
+    let mut o = ModConst::default();
+    o.srandom(1);
+    let mut q = Bits::new(20);
+    for _ in 0..2000 {
+        o.randomize().unwrap();
+        assert_eq!(o.addr % 4096, 0);
+        q.add(o.addr >> 12);
+    }
+    q.assert_uniform("addr / 4096");
+}
+
+#[test]
+fn mod_odd_is_uniform() {
+    let mut o = ModOdd::default();
+    o.srandom(1);
+    let mut c = Counts::default();
+    for _ in 0..2000 {
+        o.randomize().unwrap();
+        assert!(o.a % 3 == 1 && o.a >= 100, "{}", o.a);
+        c.add(o.a / 3 % 16);
+    }
+    c.assert_uniform("a / 3 % 16", 0..16);
+}
+
+#[test]
+fn mask_fixed_is_uniform() {
+    let mut o = MaskFixed::default();
+    o.srandom(1);
+    let fixed = 0x80f0_0f0f_u64;
+    let mut free = Bits::new(32 - fixed.count_ones() as usize);
+    for _ in 0..2000 {
+        o.randomize().unwrap();
+        assert_eq!(o.a & 0x80f0_0f0f, 0x8050_0101, "{:#x}", o.a);
+        free.add(free_bits(o.a as u64, fixed, 32));
+    }
+    free.assert_uniform("a's free bits");
+}
+
+#[test]
+fn mask_tied_is_uniform() {
+    let mut o = MaskTied::default();
+    o.srandom(1);
+    let mut pairs = Counts::default();
+    for _ in 0..5000 {
+        o.randomize().unwrap();
+        assert!(o.addr & 0xfff == 0 && o.addr + o.len as u32 * 256 <= 0x10000);
+        pairs.add((o.addr >> 12, o.len));
+    }
+    let all = (0..16u32).flat_map(|a| (1..=16u8).map(move |l| (a, l)));
+    pairs.assert_uniform("(addr >> 12, len)", all);
 }

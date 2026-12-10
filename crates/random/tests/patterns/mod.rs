@@ -198,6 +198,86 @@ impl WideMask {
     }
 }
 
+impl WideMask {
+    /// With the mask chosen first: a constant to the elements.
+    pub fn randomize_mask_first(&mut self) {
+        verald_random::randomize_with!(*self, {
+            solve_before([mask], [data]);
+        })
+        .unwrap();
+    }
+}
+
+/// An address aligned by a constant modulus (4 KB): one draw in 4096
+/// holds, if drawn from the whole range.
+#[randomize]
+#[derive(Clone, Debug, Default)]
+pub struct ModConst {
+    #[rand]
+    pub addr: u64,
+}
+
+#[constraints]
+impl ModConst {
+    fn c() {
+        addr >> 32 == 0;
+        addr % 4096 == 0;
+    }
+}
+
+/// A remainder by a modulus not a power of two.
+#[randomize]
+#[derive(Clone, Debug, Default)]
+pub struct ModOdd {
+    #[rand]
+    pub a: u16,
+}
+
+#[constraints]
+impl ModOdd {
+    fn c() {
+        a % 3 == 1;
+        a >= 100;
+    }
+}
+
+/// Bits fixed by constant masks: 9 bits fixed, by `&` and by `|`.
+#[randomize]
+#[derive(Clone, Debug, Default)]
+pub struct MaskFixed {
+    #[rand]
+    pub a: u32,
+}
+
+#[constraints]
+impl MaskFixed {
+    fn c() {
+        a & 0x00f0_0f0f == 0x0050_0101;
+        a | 0x8000_0000 == a;
+    }
+}
+
+/// An address aligned by a mask and tied to a length (a boundary it must
+/// not cross, as AXI's 4 KB one).
+#[randomize]
+#[derive(Clone, Debug, Default)]
+pub struct MaskTied {
+    #[rand]
+    pub addr: u32,
+    #[rand]
+    pub len: u8,
+}
+
+#[constraints]
+impl MaskTied {
+    fn c() {
+        addr & 0xfff == 0;
+        len >= 1;
+        len <= 16;
+        addr + len * 256 <= 0x10000;
+    }
+}
+
 /// An address aligned to a transfer size (as AXI's `AxSIZE`), the size
 /// usually chosen first: the share of addresses allowed halves with each
 /// size.

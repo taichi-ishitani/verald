@@ -110,6 +110,8 @@ From [random-design.md](random-design.md#deferred-items).
 - Choosing values: one by one for the variables tied to others without
   a `solve_before` when the draw all at once misses; ranges by SAT; the
   optimization repeated where a pattern needs it.
+- Lattices: their fixed bits declared as constants in the circuit; a
+  stride by a variable (`addr % (1 << size) == 0`) without `solve_before`.
 - Gates shared by their inputs (structural hashing), if a pattern
   repeats subexpressions.
 - Operations on a variable whose domain is a few values (all powers of

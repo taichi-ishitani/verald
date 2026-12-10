@@ -769,7 +769,7 @@ fn solve_items(
             let v = &p.vars[id];
             let dom = match own.get(&id) {
                 Some(d) => domain::before_dom(p, &items, id, d, own, &fixed_map),
-                None => Vec::new(),
+                None => domain::Dom::default(),
             };
             // The choice drawn before the SAT solver, while the variables
             // before it took theirs (the same domain, so the same draw).

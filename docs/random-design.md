@@ -493,8 +493,9 @@ solved without optimizing it.
    keeping every value, adding or subtracting a constant, multiplying by
    a positive constant, dividing an unsigned value by a positive
    constant, a right shift by a constant (each value of `x >> n`
-   standing for the 2^n values of `x` giving it); not under an
-   `if`. A variable alone may be on the first side of a `solve_before`
+   standing for the 2^n values of `x` giving it), or a lattice
+   (`x % m == r`, `x & M == C`, `x | M == x`, ...: see
+   [Lattices](#lattices)); not under an `if`. A variable alone may be on the first side of a `solve_before`
    (every value of its domain leaves a solution, so drawing from it is
    the uniform choice `solve_before` asks for) or a `Vec` length (a
    domain passing the limit is the error of stage 4). Its domain (its
@@ -624,6 +625,54 @@ per plan, in `Prep`):
 - `lo < hi; hi < 8` (the spans of the benchmark): 55 µs a run to 9 µs,
   no SAT call; the other patterns stay as they were (their misses are
   an increasing array's and a mask's, which ranges do not narrow).
+
+### Lattices
+
+An address aligned by a constant (`addr % 4096 == 0`, `addr & 0xfff ==
+0`) or with bits fixed by a mask held no interval form: its variable was
+not alone, its own domain was its whole range, and the draw all at once
+missed 4095 times in 4096, leaving it to the SAT solver, whose values
+are not uniform. A domain now holds a lattice besides its intervals: its
+values are those of the intervals the lattice allows.
+
+- **The lattices:** `Stride { m, r }`, the values `r + m * j` (`x % m
+  == r` with Euclid's remainder), and `Bits { mask, value }`, the
+  values with the bits of `mask` those of `value` and the others free,
+  of a value not negative. Both number their values by an index `j`,
+  increasing with it, so that the values of a range are a range of
+  indices: counting and drawing uniformly are a subtraction and the
+  value of an index (for `Bits`, the bits of `j` laid in the free bits
+  from the lowest).
+- **The forms** (`domain::cond_dom`): an `==` with one side `x % m` (`m`
+  a positive constant), `x & M` or `x | M` (`x` unsigned, `M` a
+  constant, on either side of the operator), and the other a constant or
+  `x` itself. `x % m == r` gives `Stride` (`r > 0` also `x >= 0`, `r <
+  0` also `x <= 0`, as Rust's remainder takes the dividend's sign; `|r|
+  >= m` no value), `x & M == C` the bits of `M` as `C`'s, `x & M == x`
+  the bits outside `M` as 0, `x | M == x` the bits of `M` as 1, `x | M
+  == C` the bits outside `M` as `C`'s (`M` within `C`, else no value).
+  With another variable on the other side, `b == x & M` is a definition
+  of `b` already (see [Choosing values](#choosing-values-planned)).
+- **Keeping the ends on the lattice:** each interval's ends are moved in
+  to the lattice's values (an interval holding none is dropped), so that
+  what reads only the intervals reads them as before: a domain's least
+  and greatest values (range propagation, the bits of a variable in the
+  circuit, the check of a `Vec` length) and whether it is empty.
+- **Two lattices** meet where both are `Bits` (the masks' union, if the
+  values agree on the bits both fix; else no value); two strides, or a
+  stride and bits, are not merged. Where a variable's domain must be
+  exact (a variable alone), such a pair leaves it to the stages tied to
+  others, which check its items; where a superset is enough (the own
+  domains of the draw all at once, the ranges of `solve_before`), the
+  first lattice is kept. `!`, `!=` and `||` of a lattice hold no
+  lattice, and leave the condition out of the forms.
+- `solve_before([mask], [data])` with `data & mask == data` (512 bits):
+  each element's own domain is `mask`'s bits once `mask` is fixed, and
+  the draw holds, so that the circuit with `mask` as a constant is not
+  built; 699 µs a run to 264 µs. `addr % 4096 == 0` (a 32-bit address):
+  33 µs to 3.7 µs, `addr & 0xfff == 0` with the address and a length
+  tied (`addr + len * 256 <= 0x10000`): 69 µs to 6.4 µs, both without
+  SAT, and their values are uniform now.
 
 ### Choosing values (planned)
 
@@ -872,8 +921,11 @@ the call and committed only on success.
   an array of increasing elements, spans bounded on one side through
   an order (`lo < hi; hi < 8`), a bus request in each `solve_before`
   order, data of 512 bits alone, tied and under a mask, an address
-  aligned to a size, without an order and with the size first, and an
-  AXI4 request with tvip-axi's constraints) and prints the
+  aligned to a size, without an order and with the size first, a mask
+  chosen first for the data under it, an address aligned by a constant
+  remainder, a remainder of an odd modulus, bits fixed by masks, an
+  aligned address tied to a length, and an AXI4 request with tvip-axi's
+  constraints) and prints the
   time of a run and the table of stages. The problems for which the
   plan cache missed are recorded too, their items as short text
   (`Stats::plan_misses`); `solver_bench --misses` groups them by owner
@@ -925,6 +977,10 @@ the call and committed only on success.
   index into its values (6 bits for the 64 powers of two of a `u64`);
   after the general optimizations, the same circuit with the size chosen
   first being solved by its value as a constant already
+- a lattice's fixed bits declared as constants in the circuit (with the
+  bits of a variable's range), where its variable reaches the SAT
+  solver; a stride by a variable (`addr % (1 << size) == 0`) without a
+  `solve_before` choosing the size first
 - gates shared by their inputs (structural hashing), if a pattern
   repeats subexpressions: the variables' bits are those of their ranges
   and bit vectors keep only the bits that vary (see

@@ -2,7 +2,7 @@
 
 use num_bigint::BigInt;
 
-use super::domain::{before_dom, cond_dom, own_doms, propagate};
+use super::domain::{before_dom, cond_dom, contains, norm, own_doms, propagate};
 use super::interval::range;
 use super::ir::{BinOp, Expr, Item, Origin, UnOp, eval};
 use super::optimize::{compute_defs, optimize};
@@ -264,9 +264,18 @@ fn linear_term(r: &mut SplitMix64, ty: Ty, depth: u32) -> Expr {
 fn domains_match_the_evaluator() {
     let mut r = SplitMix64::new(0xd0e5);
     let mut checked = 0;
-    for i in 0..6000 {
+    let mut lattices = 0;
+    for i in 0..9000 {
         let ty = random_ty(&mut r);
-        let e = if i % 2 == 0 {
+        let e = if i % 3 == 2 {
+            let a = lattice_cond(&mut r, ty);
+            match r.below(5) {
+                0 => Expr::bin(BinOp::LAnd, a, lattice_cond(&mut r, ty)),
+                1 => Expr::bin(BinOp::LOr, a, lattice_cond(&mut r, ty)),
+                2 => Expr::un(UnOp::LNot, a),
+                _ => a,
+            }
+        } else if i % 3 == 0 {
             monotonic_cond(&mut r, ty)
         } else {
             let ops = [
@@ -280,20 +289,49 @@ fn domains_match_the_evaluator() {
             let op = ops[r.below(6) as usize];
             Expr::bin(op, linear_term(&mut r, ty, 3), linear_term(&mut r, ty, 3))
         };
-        let full = vec![(ty.min(), ty.max())];
+        let full = norm(vec![(ty.min(), ty.max())]);
         let Some(d) = cond_dom(&e, 0, &full) else {
             continue;
         };
         let mut x = ty.min();
         while x <= ty.max() {
             let holds = eval(&e, &|_| x.clone()).is_some_and(|v| v != BigInt::from(0));
-            let inside = d.iter().any(|(lo, hi)| lo <= &x && &x <= hi);
-            assert_eq!(holds, inside, "{e:?} at {x}: domain {d:?}");
+            assert_eq!(holds, contains(&d, &x), "{e:?} at {x}: domain {d:?}");
             x += 1;
         }
         checked += 1;
+        lattices += (i % 3 == 2) as usize;
     }
-    assert!(checked > 3000, "{checked}");
+    assert!(checked > 4500 && lattices > 1000, "{checked} {lattices}");
+}
+
+/// A condition on variable 0 that makes a lattice: a remainder by a
+/// constant, or bits fixed by a mask (`&`, `|`), against a constant or the
+/// variable itself.
+fn lattice_cond(r: &mut SplitMix64, ty: Ty) -> Expr {
+    let x = Expr::Var(0, ty);
+    let k = |r: &mut SplitMix64| Expr::konst_ty(BigInt::from(r.next_u64() as i64), ty);
+    match r.below(4) {
+        0 => {
+            let m = Expr::konst_ty(BigInt::from(1 + r.below(9) as i64), ty);
+            let c = Expr::konst_ty(BigInt::from(r.below(9) as i64 - 4), ty);
+            Expr::bin(BinOp::Eq, Expr::bin(BinOp::Rem, x, m), c)
+        }
+        n => {
+            let op = if n == 1 { BinOp::Or } else { BinOp::And };
+            let masked = if r.below(2) == 0 {
+                Expr::bin(op, x.clone(), k(r))
+            } else {
+                Expr::bin(op, k(r), x.clone())
+            };
+            let other = if r.below(2) == 0 { x } else { k(r) };
+            if r.below(2) == 0 {
+                Expr::bin(BinOp::Eq, masked, other)
+            } else {
+                Expr::bin(BinOp::Eq, other, masked)
+            }
+        }
+    }
 }
 
 #[test]

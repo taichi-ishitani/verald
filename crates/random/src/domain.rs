@@ -18,12 +18,149 @@ use super::solve::Problem;
 use super::value::Ty;
 
 /// Sorted, disjoint, inclusive intervals.
-pub(crate) type Dom = Vec<(BigInt, BigInt)>;
+pub(crate) type Ivs = Vec<(BigInt, BigInt)>;
 
-fn norm(mut d: Dom) -> Dom {
+/// A set of values: the values of intervals that a lattice (if any)
+/// allows. The intervals' ends are always values of the lattice
+/// (`tighten`), so that their first and last values, and whether there is
+/// any, read as for intervals alone. See "Lattices" in `random-design.md`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Dom {
+    ivs: Ivs,
+    lat: Option<Lattice>,
+}
+
+impl std::ops::Deref for Dom {
+    type Target = Ivs;
+
+    fn deref(&self) -> &Ivs {
+        &self.ivs
+    }
+}
+
+/// Values spaced regularly: each the value of an index `j`, increasing
+/// with it, so that the values in a range are those of a range of
+/// indices.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Lattice {
+    /// `x % m == r` (Euclid's): `r + m * j`, `0 <= r < m`.
+    Stride { m: BigInt, r: BigInt },
+    /// `x & mask == value` of a value not negative: `value` with the bits
+    /// of `j` laid in the bits not in `mask`, from the lowest.
+    Bits { mask: BigInt, value: BigInt },
+}
+
+impl Lattice {
+    /// The greatest index whose value is at most `x` (`-1` below a
+    /// lattice of values not negative).
+    fn index(&self, x: &BigInt) -> BigInt {
+        match self {
+            Lattice::Stride { m, r } => floor_div(x - r, m),
+            Lattice::Bits { mask, value } => bits_count_le(mask, value, x) - 1,
+        }
+    }
+
+    /// The value of index `j`.
+    fn val(&self, j: &BigInt) -> BigInt {
+        match self {
+            Lattice::Stride { m, r } => r + m * j,
+            Lattice::Bits { mask, value } => {
+                let mut out = value.clone();
+                let (mut k, mut pos) = (0u64, 0u64);
+                while j.bits() > k {
+                    if !mask.bit(pos) {
+                        if j.bit(k) {
+                            out.set_bit(pos, true);
+                        }
+                        k += 1;
+                    }
+                    pos += 1;
+                }
+                out
+            }
+        }
+    }
+
+    /// The lattice of the values both allow: `None` where it is not a
+    /// lattice held here, `Some(None)` where there is none.
+    fn merge(&self, other: &Lattice) -> Option<Option<Lattice>> {
+        match (self, other) {
+            _ if self == other => Some(Some(self.clone())),
+            (
+                Lattice::Bits {
+                    mask: m1,
+                    value: v1,
+                },
+                Lattice::Bits {
+                    mask: m2,
+                    value: v2,
+                },
+            ) => {
+                let both = m1 & m2;
+                if (v1 & &both) != (v2 & &both) {
+                    return Some(None);
+                }
+                Some(Some(Lattice::Bits {
+                    mask: m1 | m2,
+                    value: v1 | v2,
+                }))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The values `y` in `0..=x` with `y & mask == value`, by the bits from
+/// the highest: where `y` takes a bit below `x`'s, every choice of the
+/// free bits below follows.
+fn bits_count_le(mask: &BigInt, value: &BigInt, x: &BigInt) -> BigInt {
+    if x.is_negative() {
+        return BigInt::zero();
+    }
+    let width = x.bits().max(mask.bits());
+    // The free bits (not in `mask`) below each position.
+    let mut free_below = vec![0u64; width as usize + 1];
+    for i in 0..width {
+        free_below[i as usize + 1] = free_below[i as usize] + u64::from(!mask.bit(i));
+    }
+    let mut count = BigInt::zero();
+    for i in (0..width).rev() {
+        let xb = x.bit(i);
+        if mask.bit(i) {
+            let vb = value.bit(i);
+            if vb != xb {
+                if xb {
+                    count += BigInt::from(1) << free_below[i as usize];
+                }
+                return count;
+            }
+        } else if xb {
+            count += BigInt::from(1) << free_below[i as usize];
+        }
+    }
+    count + 1
+}
+
+/// The intervals with their ends moved in to the lattice's values, those
+/// holding none dropped.
+fn tighten(ivs: Ivs, lat: &Option<Lattice>) -> Ivs {
+    let Some(l) = lat else {
+        return ivs;
+    };
+    ivs.into_iter()
+        .filter_map(|(lo, hi)| {
+            let a = l.index(&(lo - 1)) + 1;
+            let b = l.index(&hi);
+            (a <= b).then(|| (l.val(&a), l.val(&b)))
+        })
+        .collect()
+}
+
+/// The set of intervals alone.
+pub(crate) fn norm(mut d: Ivs) -> Dom {
     d.retain(|(lo, hi)| lo <= hi);
     d.sort();
-    let mut out: Dom = Vec::with_capacity(d.len());
+    let mut out: Ivs = Vec::with_capacity(d.len());
     for (lo, hi) in d {
         match out.last_mut() {
             Some((_, h)) if lo <= &*h + 1 => {
@@ -34,33 +171,92 @@ fn norm(mut d: Dom) -> Dom {
             _ => out.push((lo, hi)),
         }
     }
-    out
+    Dom {
+        ivs: out,
+        lat: None,
+    }
 }
 
-fn meet(a: &Dom, b: &Dom) -> Dom {
-    let mut out = Vec::new();
-    for (al, ah) in a {
-        for (bl, bh) in b {
-            let lo = al.max(bl);
-            let hi = ah.min(bh);
-            if lo <= hi {
-                out.push((lo.clone(), hi.clone()));
-            }
+/// The values of `lo..=hi`.
+fn range(lo: BigInt, hi: BigInt) -> Dom {
+    let ivs = if lo <= hi { vec![(lo, hi)] } else { Vec::new() };
+    Dom { ivs, lat: None }
+}
+
+/// The values of `full` a lattice allows.
+fn with_lattice(full: &Dom, l: Lattice) -> Option<Dom> {
+    meet_exact(
+        full,
+        &Dom {
+            ivs: tighten(full.ivs.clone(), &Some(l.clone())),
+            lat: Some(l),
+        },
+    )
+}
+
+/// The values of both, or `None` where their lattices make a set not held
+/// here (two strides, a stride and bits).
+fn meet_exact(a: &Dom, b: &Dom) -> Option<Dom> {
+    let lat = match (&a.lat, &b.lat) {
+        (None, l) | (l, None) => l.clone(),
+        (Some(x), Some(y)) => match x.merge(y)? {
+            Some(l) => Some(l),
+            None => return Some(Dom::default()),
+        },
+    };
+    // Both sorted and disjoint: their overlaps are, in order.
+    let mut ivs = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < a.ivs.len() && j < b.ivs.len() {
+        let ((al, ah), (bl, bh)) = (&a.ivs[i], &b.ivs[j]);
+        let lo = al.max(bl);
+        let hi = ah.min(bh);
+        if lo <= hi {
+            ivs.push((lo.clone(), hi.clone()));
+        }
+        if ah < bh {
+            i += 1;
+        } else {
+            j += 1;
         }
     }
-    norm(out)
+    Some(Dom {
+        ivs: tighten(ivs, &lat),
+        lat,
+    })
 }
 
-fn join(a: Dom, b: Dom) -> Dom {
-    norm(a.into_iter().chain(b).collect())
+/// The values of both, or more: where their lattices make a set not held
+/// here, `a`'s is kept (and the values `b`'s does not allow stay).
+fn meet(a: &Dom, b: &Dom) -> Dom {
+    meet_exact(a, b).unwrap_or_else(|| {
+        let b = Dom {
+            ivs: b.ivs.clone(),
+            lat: None,
+        };
+        meet_exact(a, &b).expect("one lattice")
+    })
 }
 
-/// The values of `full` not in `d`.
-fn complement(d: &Dom, full: &Dom) -> Dom {
+/// The values of either, where they are of one lattice.
+fn join(a: Dom, b: Dom) -> Option<Dom> {
+    if a.lat != b.lat {
+        return None;
+    }
+    let lat = a.lat.clone();
+    let ivs = norm(a.ivs.into_iter().chain(b.ivs).collect()).ivs;
+    Some(Dom { ivs, lat })
+}
+
+/// The values of `full` not in `d`, where neither has a lattice.
+fn complement(d: &Dom, full: &Dom) -> Option<Dom> {
+    if d.lat.is_some() || full.lat.is_some() {
+        return None;
+    }
     let (min, max) = (&full[0].0, &full[full.len() - 1].1);
     let mut out = Vec::new();
     let mut next = min.clone();
-    for (lo, hi) in d {
+    for (lo, hi) in d.iter() {
         if lo > &next {
             out.push((next.clone(), lo - 1));
         }
@@ -69,28 +265,54 @@ fn complement(d: &Dom, full: &Dom) -> Dom {
     if &next <= max {
         out.push((next, max.clone()));
     }
-    meet(&out, full)
+    Some(meet(&norm(out), full))
+}
+
+/// The number of values in `lo..=hi` (ends of `d`'s) that `d` allows.
+fn count(d: &Dom, lo: &BigInt, hi: &BigInt) -> BigInt {
+    match &d.lat {
+        None => hi - lo + 1,
+        Some(l) => l.index(hi) - l.index(&(lo - 1)),
+    }
 }
 
 fn size(d: &Dom) -> BigInt {
-    d.iter().map(|(lo, hi)| hi - lo + 1).sum()
+    d.iter().map(|(lo, hi)| count(d, lo, hi)).sum()
 }
 
 /// A value of `d` (not empty), uniformly.
 pub(crate) fn pick(d: &Dom, rng: &mut SplitMix64) -> BigInt {
+    let Some(l) = &d.lat else {
+        let mut k = rng.below_big(&size(d));
+        for (lo, hi) in &d.ivs {
+            let n = hi - lo + 1;
+            if k < n {
+                return lo + k;
+            }
+            k -= n;
+        }
+        unreachable!("the draw is below the size")
+    };
     let mut k = rng.below_big(&size(d));
-    for (lo, hi) in d {
-        let n = hi - lo + 1;
+    for (lo, hi) in &d.ivs {
+        let n = count(d, lo, hi);
         if k < n {
-            return lo + k;
+            return l.val(&(l.index(&(lo - 1)) + 1 + k));
         }
         k -= n;
     }
     unreachable!("the draw is below the size")
 }
 
+/// Whether `d` holds `x`.
+#[cfg(test)]
+pub(crate) fn contains(d: &Dom, x: &BigInt) -> bool {
+    d.iter().any(|(lo, hi)| lo <= x && x <= hi)
+        && d.lat.as_ref().is_none_or(|l| &l.val(&l.index(x)) == x)
+}
+
 fn full(ty: Ty) -> Dom {
-    vec![(ty.min(), ty.max())]
+    range(ty.min(), ty.max())
 }
 
 /// Whether `e` is variable `id` itself, or a cast of it keeping every value.
@@ -110,19 +332,25 @@ fn is_var(e: &Expr, id: VarId) -> bool {
 pub(crate) fn cond_dom(e: &Expr, id: VarId, full: &Dom) -> Option<Dom> {
     match e {
         Expr::Const(c, _) => Some(if c.is_zero() {
-            Vec::new()
+            Dom::default()
         } else {
             full.clone()
         }),
-        _ if is_var(e, id) => Some(complement(&vec![(BigInt::zero(), BigInt::zero())], full)),
-        Expr::Un(UnOp::LNot, a, _) => Some(complement(&cond_dom(a, id, full)?, full)),
+        _ if is_var(e, id) => complement(&range(BigInt::zero(), BigInt::zero()), full),
+        Expr::Un(UnOp::LNot, a, _) => complement(&cond_dom(a, id, full)?, full),
         Expr::Bin(BinOp::LAnd, a, b, _) => {
-            Some(meet(&cond_dom(a, id, full)?, &cond_dom(b, id, full)?))
+            meet_exact(&cond_dom(a, id, full)?, &cond_dom(b, id, full)?)
         }
-        Expr::Bin(BinOp::LOr, a, b, _) => {
-            Some(join(cond_dom(a, id, full)?, cond_dom(b, id, full)?))
-        }
+        Expr::Bin(BinOp::LOr, a, b, _) => join(cond_dom(a, id, full)?, cond_dom(b, id, full)?),
         Expr::Bin(op, a, b, _) if op.is_compare() => {
+            if *op == BinOp::Eq
+                && let Some((l, ivs)) = lattice(a, b, id, full)
+            {
+                return match l {
+                    Some(l) => with_lattice(&meet(full, &norm(ivs)), l),
+                    None => Some(Dom::default()),
+                };
+            }
             // A linear comparison, terms gathered: `k * x + m op 0`.
             let lin = linear(a).sub(linear(b));
             if lin.terms.is_empty() && lin.vars.keys().all(|v| *v == id) {
@@ -130,15 +358,16 @@ pub(crate) fn cond_dom(e: &Expr, id: VarId, full: &Dom) -> Option<Dom> {
                 let (min, max) = (&full[0].0, &full[full.len() - 1].1);
                 let (y0, y1) = (&k * min + &m, &k * max + &m);
                 let ys = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
-                let d = compare_dom(*op, &BigInt::zero(), &vec![ys])?;
+                let d = compare_dom(*op, &BigInt::zero(), &range(ys.0, ys.1))?;
                 if k.is_zero() {
                     return Some(if d.is_empty() {
-                        Vec::new()
+                        Dom::default()
                     } else {
                         full.clone()
                     });
                 }
                 let xs = d
+                    .ivs
                     .into_iter()
                     .map(|(lo, hi)| {
                         // `k * x + m` in lo..=hi.
@@ -160,9 +389,107 @@ pub(crate) fn cond_dom(e: &Expr, id: VarId, full: &Dom) -> Option<Dom> {
             };
             let (min, max) = (&full[0].0, &full[full.len() - 1].1);
             let gs = interval::range(g, &|_, _| (min.clone(), max.clone()))?;
-            let d = compare_dom(op, c, &vec![gs])?;
+            let d = compare_dom(op, c, &range(gs.0, gs.1))?;
             preimage(g, id, d, full)
         }
+        _ => None,
+    }
+}
+
+/// The lattice that `a == b` gives variable `id` (with the intervals its
+/// values are in), where one side is `id % m` (`m` a positive constant)
+/// or `id & M`, `id | M` (`id` unsigned, `M` a constant) and the other a
+/// constant or `id` itself: `Some(None)` where no value holds it.
+#[allow(clippy::type_complexity)]
+fn lattice(a: &Expr, b: &Expr, id: VarId, full: &Dom) -> Option<(Option<Lattice>, Ivs)> {
+    let (min, max) = (&full[0].0, &full[full.len() - 1].1);
+    let any = || vec![(min.clone(), max.clone())];
+    let one_side = |x: &Expr, other: &Expr| -> Option<(Option<Lattice>, Ivs)> {
+        let Expr::Bin(op @ (BinOp::Rem | BinOp::And | BinOp::Or), v, k, _) = x else {
+            return None;
+        };
+        // The variable's side and the constant, whichever their order.
+        let (v, k) = match (v.as_const(), k.as_const()) {
+            (None, Some(c)) => (&**v, c.clone()),
+            (Some(c), None) if *op != BinOp::Rem => (&**k, c.clone()),
+            _ => return None,
+        };
+        if !is_var(v, id) {
+            return None;
+        }
+        match op {
+            BinOp::Rem => {
+                if !k.is_positive() {
+                    return None;
+                }
+                let r = other.as_const()?;
+                // Rust's remainder takes the dividend's sign.
+                let ivs = if r.is_positive() {
+                    vec![(BigInt::zero(), max.clone())]
+                } else if r.is_negative() {
+                    vec![(min.clone(), BigInt::zero())]
+                } else {
+                    any()
+                };
+                if r.abs() >= k {
+                    return Some((None, ivs));
+                }
+                let r = ((r % &k) + &k) % &k;
+                Some((Some(Lattice::Stride { m: k, r }), ivs))
+            }
+            BinOp::And | BinOp::Or => {
+                let width = unsigned_width(v)?;
+                if k.is_negative() {
+                    return None;
+                }
+                let all = (BigInt::from(1) << width) - 1;
+                let k = &k & &all;
+                // `id & M == id` and `id | M == id`, or with a constant.
+                let c = if is_var(other, id) {
+                    None
+                } else {
+                    Some(other.as_const()?.clone())
+                };
+                let l = match (op, c) {
+                    (BinOp::And, None) => Lattice::Bits {
+                        mask: &all ^ &k,
+                        value: BigInt::zero(),
+                    },
+                    (_, None) => Lattice::Bits {
+                        mask: k.clone(),
+                        value: k,
+                    },
+                    (BinOp::And, Some(c)) => {
+                        if c.is_negative() || (&c & !&k) != BigInt::zero() {
+                            return Some((None, any()));
+                        }
+                        Lattice::Bits { mask: k, value: c }
+                    }
+                    (_, Some(c)) => {
+                        if c.is_negative() || (&k & !&c) != BigInt::zero() || c > all {
+                            return Some((None, any()));
+                        }
+                        let mask = &all ^ &k;
+                        Lattice::Bits {
+                            value: &c & &mask,
+                            mask,
+                        }
+                    }
+                };
+                Some((Some(l), any()))
+            }
+            _ => None,
+        }
+    };
+    one_side(a, b).or_else(|| one_side(b, a))
+}
+
+/// The width of variable expression `e` (a variable, or a cast of one
+/// keeping every value) where its values are unsigned.
+fn unsigned_width(e: &Expr) -> Option<u32> {
+    match e {
+        Expr::Var(_, t) if !t.signed => Some(t.width),
+        Expr::Un(UnOp::Cast, a, ty) if !ty.signed => unsigned_width(a),
         _ => None,
     }
 }
@@ -171,7 +498,7 @@ pub(crate) fn cond_dom(e: &Expr, id: VarId, full: &Dom) -> Option<Dom> {
 /// which condition `e` holds, when `e` is on it alone in a form held here
 /// and leaves it a value.
 pub fn hull(e: &Expr, id: VarId, cur: &(BigInt, BigInt)) -> Option<(BigInt, BigInt)> {
-    let d = cond_dom(e, id, &vec![cur.clone()])?;
+    let d = cond_dom(e, id, &range(cur.0.clone(), cur.1.clone()))?;
     match (d.first(), d.last()) {
         (Some(f), Some(l)) => Some((f.0.clone(), l.1.clone())),
         _ => None,
@@ -185,7 +512,7 @@ pub fn hull(e: &Expr, id: VarId, cur: &(BigInt, BigInt)) -> Option<(BigInt, BigI
 /// value by a positive constant, a right shift by a constant.
 fn preimage(e: &Expr, id: VarId, d: Dom, full: &Dom) -> Option<Dom> {
     let map = |d: Dom, f: &dyn Fn(BigInt, BigInt) -> (BigInt, BigInt)| -> Dom {
-        norm(d.into_iter().map(|(lo, hi)| f(lo, hi)).collect())
+        norm(d.ivs.into_iter().map(|(lo, hi)| f(lo, hi)).collect())
     };
     let konst = |e: &Expr| e.as_const().cloned();
     match e {
@@ -261,7 +588,7 @@ fn compare_dom(op: BinOp, c: &BigInt, full: &Dom) -> Option<Dom> {
     let (min, max) = (&full[0].0, &full[full.len() - 1].1);
     let d = match op {
         BinOp::Eq => vec![(c.clone(), c.clone())],
-        BinOp::Ne => return Some(complement(&vec![(c.clone(), c.clone())], full)),
+        BinOp::Ne => return complement(&range(c.clone(), c.clone()), full),
         BinOp::Lt => vec![(min.clone(), c - 1)],
         BinOp::Le => vec![(min.clone(), c.clone())],
         BinOp::Gt => vec![(c + 1, max.clone())],
@@ -440,7 +767,7 @@ pub fn propagate(p: &Problem, items: &[&Item], doms: &mut HashMap<VarId, Dom>) {
                 } else {
                     (-floor_div(-bound, k), d[d.len() - 1].1.clone())
                 };
-                let next = meet(d, &vec![narrowed]);
+                let next = meet(d, &range(narrowed.0, narrowed.1));
                 if next != *d {
                     *d = next;
                     changed = true;
@@ -651,7 +978,7 @@ pub fn prepare_alone(
     }
 
     let mut vars = Vec::new();
-    for &id in used.iter().filter(|v| !out.contains(v)) {
+    'vars: for &id in used.iter().filter(|v| !out.contains(v)) {
         let v = &p.vars[id];
         let b = bounds.remove(&id).unwrap_or_default();
         let mut dom = full(v.ty);
@@ -661,8 +988,13 @@ pub fn prepare_alone(
                 &norm(points.iter().map(|x| (x.clone(), x.clone())).collect()),
             );
         }
+        // A set of values not held here (two lattices) leaves the
+        // variable to the stages tied to others, which check its items.
         for (d, _) in &b.hard {
-            dom = meet(&dom, d);
+            match meet_exact(&dom, d) {
+                Some(m) => dom = m,
+                None => continue 'vars,
+            }
         }
         for (ranges, _) in &b.dists {
             let any = norm(
@@ -693,7 +1025,9 @@ pub fn prepare_alone(
         let mut soft = b.soft;
         soft.sort_by_key(|(_, prio)| std::cmp::Reverse(*prio));
         for (d, _) in &soft {
-            let m = meet(&dom, d);
+            let Some(m) = meet_exact(&dom, d) else {
+                continue 'vars;
+            };
             if !m.is_empty() {
                 dom = m;
             }
@@ -726,7 +1060,7 @@ fn pick_dist(ranges: &[DistRange], dom: &Dom, rng: &mut SplitMix64) -> BigInt {
         .filter(|r| !r.weight.is_zero())
         .map(|r| {
             let span = &r.hi - &r.lo + 1;
-            (r, meet(dom, &vec![(r.lo.clone(), r.hi.clone())]), span)
+            (r, meet(dom, &range(r.lo.clone(), r.hi.clone())), span)
         })
         .collect();
     // weight * |range ∩ dom| / |range|, over a common denominator.
