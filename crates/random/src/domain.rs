@@ -413,6 +413,10 @@ pub(crate) fn fix_item(it: &Item, fixed: &HashMap<VarId, BigInt>) -> Item {
             a.iter().map(|i| fix_item(i, fixed)).collect(),
             b.iter().map(|i| fix_item(i, fixed)).collect(),
         ),
+        Item::Each(passes, body) => Item::Each(
+            passes.clone(),
+            body.iter().map(|i| fix_item(i, fixed)).collect(),
+        ),
     }
 }
 
@@ -423,7 +427,7 @@ fn fix(e: &Expr, fixed: &HashMap<VarId, BigInt>) -> Expr {
             Some(x) => Expr::konst_ty(x.clone(), *ty),
             None => e.clone(),
         },
-        Expr::Const(..) | Expr::Skip => e.clone(),
+        Expr::Const(..) | Expr::Skip | Expr::Elem(..) | Expr::Index => e.clone(),
         Expr::Un(UnOp::Cast, a, ty) => Expr::cast(fix(a, fixed), *ty),
         Expr::Un(op, a, _) => Expr::un(*op, fix(a, fixed)),
         Expr::Bin(op, a, b, _) => Expr::bin(*op, fix(a, fixed), fix(b, fixed)),
@@ -611,6 +615,14 @@ pub fn item_vars(it: &Item, out: &mut Vec<VarId>) {
         Item::If(c, a, b) => {
             c.vars(out);
             for i in a.iter().chain(b) {
+                item_vars(i, out);
+            }
+        }
+        Item::Each(passes, body) => {
+            for pass in passes {
+                out.extend(&pass.leaves);
+            }
+            for i in body {
                 item_vars(i, out);
             }
         }

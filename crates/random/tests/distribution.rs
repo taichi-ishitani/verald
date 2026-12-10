@@ -17,7 +17,7 @@ use verald_random::randomize_with;
 
 use std::collections::BTreeMap;
 
-use patterns::{Aligned, Alone, Array, Cmd, Div, Narrow, Pair, Req, ReqOrder, Sum, SumTied};
+use patterns::{Aligned, Alone, Array, Cmd, Div, Narrow, Pair, Req, ReqOrder, Spans, Sum, SumTied};
 
 /// Counts of the values seen.
 #[derive(Default)]
@@ -170,6 +170,25 @@ fn pair_is_uniform() {
     }
     let all = (0..8u8).flat_map(|x| (x + 1..8).map(move |y| (x, y)));
     pairs.assert_uniform("(x, y)", all);
+}
+
+/// The elements of a loop solved one by one, by its template: each
+/// element's pair uniform, and the length too.
+#[test]
+fn loop_elements_are_uniform() {
+    let mut o = Spans::default();
+    o.srandom(1);
+    let (mut pairs, mut lens) = (Counts::default(), Counts::default());
+    for _ in 0..800 {
+        o.randomize().unwrap();
+        lens.add(o.spans.len());
+        for s in &o.spans {
+            pairs.add((s.lo, s.hi));
+        }
+    }
+    let all = (0..8u8).flat_map(|lo| (lo + 1..8).map(move |hi| (lo, hi)));
+    pairs.assert_uniform("(lo, hi)", all);
+    lens.assert_uniform("len", 1..=4);
 }
 
 #[test]

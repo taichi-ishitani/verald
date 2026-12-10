@@ -215,7 +215,7 @@ fn linear_var(e: &Expr) -> bool {
 fn reads(e: &Expr, f: &dyn Fn(VarId) -> bool) -> bool {
     match e {
         Expr::Var(v, _) => f(*v),
-        Expr::Const(..) | Expr::Skip => false,
+        Expr::Const(..) | Expr::Skip | Expr::Elem(..) | Expr::Index => false,
         Expr::Un(_, a, _) => reads(a, f),
         Expr::Bin(_, a, b, _) => reads(a, f) || reads(b, f),
         Expr::Ite(c, a, b, _) => reads(c, f) || reads(a, f) || reads(b, f),
@@ -228,6 +228,7 @@ fn item_reads(it: &Item, f: &dyn Fn(VarId) -> bool) -> bool {
         Item::If(c, a, b) => {
             reads(c, f) || a.iter().any(|i| item_reads(i, f)) || b.iter().any(|i| item_reads(i, f))
         }
+        Item::Each(..) => unreachable!("loops are unrolled before solving"),
     }
 }
 
@@ -466,12 +467,13 @@ fn dist_vars(it: &Item, out: &mut HashSet<VarId>) {
             }
         }
         Item::Hard(..) | Item::Soft(..) => {}
+        Item::Each(..) => unreachable!("loops are unrolled before solving"),
     }
 }
 
 fn size(e: &Expr) -> usize {
     match e {
-        Expr::Const(..) | Expr::Var(..) | Expr::Skip => 1,
+        Expr::Const(..) | Expr::Var(..) | Expr::Skip | Expr::Elem(..) | Expr::Index => 1,
         Expr::Un(_, a, _) => 1 + size(a),
         Expr::Bin(_, a, b, _) => 1 + size(a) + size(b),
         Expr::Ite(c, a, b, _) => 1 + size(c) + size(a) + size(b),
@@ -502,7 +504,7 @@ fn subst(e: &Expr, defs: &[(VarId, Expr)], at: &HashMap<VarId, usize>, keep_ty: 
             Some(&i) => defs[i].1.clone(),
             None => e.clone(),
         },
-        Expr::Const(..) | Expr::Skip => e.clone(),
+        Expr::Const(..) | Expr::Skip | Expr::Elem(..) | Expr::Index => e.clone(),
         Expr::Un(UnOp::Cast, a, ty) => Expr::cast(go(a, false), *ty),
         Expr::Un(UnOp::LNot, a, _) => Expr::un(UnOp::LNot, go(a, false)),
         Expr::Un(UnOp::BitNot, a, _) => Expr::un(UnOp::BitNot, go(a, true)),
@@ -533,6 +535,7 @@ fn substitute_item(it: &Item, defs: &[(VarId, Expr)], at: &HashMap<VarId, usize>
             a.iter().map(|i| substitute_item(i, defs, at)).collect(),
             b.iter().map(|i| substitute_item(i, defs, at)).collect(),
         ),
+        Item::Each(..) => unreachable!("loops are unrolled before solving"),
     }
 }
 

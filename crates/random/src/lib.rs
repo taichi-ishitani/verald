@@ -166,7 +166,11 @@ impl RandError {
                 continue;
             }
             seen.push(*o);
-            let o = &p.origins[*o];
+            // A loop's element, solved apart, has no origins: its failure
+            // is reported by the whole problem.
+            let Some(o) = p.origins.get(*o) else {
+                continue;
+            };
             if o.loc.is_empty() {
                 s += &format!("    {}: {}\n", o.block, o.text);
             } else {
@@ -845,7 +849,7 @@ fn solve_and_write<T: RandStruct>(
             p.bounded.push((*id, limit.clone(), path.clone()));
         }
         let seed = rng.next_u64();
-        let values = solve::solve(&p, &mut rng, &mut || new_solver(seed), timeout)?;
+        let values = solve::solve(&mut p, &mut rng, &mut || new_solver(seed), timeout)?;
         for (path, id) in &lens {
             let n = values[*id].clone();
             sizes.insert(path.clone(), usize::try_from(n).unwrap_or(0));
@@ -858,11 +862,11 @@ fn solve_and_write<T: RandStruct>(
         }
     }
 
-    let (p, _, by_path) = stats::time("ir elements", || {
+    let (mut p, _, by_path) = stats::time("ir elements", || {
         build(obj, Phase::Elements, sizes.clone(), fixed.clone())
     })?;
     let seed = rng.next_u64();
-    let values = solve::solve(&p, &mut rng, &mut || new_solver(seed), timeout)?;
+    let values = solve::solve(&mut p, &mut rng, &mut || new_solver(seed), timeout)?;
     let sol = Solution {
         values,
         by_path,
@@ -1016,10 +1020,10 @@ pub fn __std_randomize(
     let root = declare(&mut b);
     b.with_this(root, |b| b.inline_block(|b| constraints(b)));
     let by_path = b.by_path.clone();
-    let p = b.finish("std_randomize")?;
+    let mut p = b.finish("std_randomize")?;
     let seed = rng.next_u64();
     let values = solve::solve(
-        &p,
+        &mut p,
         &mut rng,
         &mut || new_solver(seed),
         TIMEOUT.with(Cell::get),
@@ -1064,8 +1068,8 @@ pub use rand_enum::__rand;
 pub mod __rt {
     pub use super::builder::{
         Builder, ConstArg, ConstParam, ConstraintItems, ConstraintStmt, InsideItem, InsideSource,
-        IntoOperand, Operand, Probe, Solution, TcNone, TcProbe, TcReal, ViaField, ViaOther, elem,
-        has_field, join, value,
+        IntoOperand, Iter, Operand, PassVal, Probe, Solution, TcNone, TcProbe, TcReal, ViaField,
+        ViaOther, elem, has_field, join, value,
     };
     pub use super::ir::{BinOp, UnOp};
     pub use super::value::{RandValue, Ty};

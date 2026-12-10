@@ -24,7 +24,7 @@ pub struct VarInfo {
     pub domain: Option<Vec<BigInt>>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Problem {
     pub owner: String,
     pub vars: Vec<VarInfo>,
@@ -87,6 +87,52 @@ fn sat_only() -> bool {
 
 /// Solves `p`; `sat` makes the SAT solver, only when one is needed.
 pub fn solve(
+    p: &mut Problem,
+    rng: &mut SplitMix64,
+    sat: &mut dyn FnMut() -> Box<dyn SatSolver>,
+    timeout: Option<Duration>,
+) -> Result<Vec<BigInt>, RandError> {
+    if !p.items.iter().any(|i| matches!(i, Item::Each(..))) {
+        return solve_plain(p, rng, sat, timeout);
+    }
+    let loops = independent_loops(p);
+    let solved = if loops.iter().any(|l| *l) {
+        solve_rest(p, &loops, rng, sat, timeout).and_then(|mut values| {
+            for (i, it) in p.items.iter().enumerate() {
+                if let (Item::Each(passes, body), true) = (it, loops[i]) {
+                    solve_each(p, passes, body, &mut values, rng, sat, timeout)?;
+                }
+            }
+            Ok(values)
+        })
+    } else {
+        let items = std::mem::take(&mut p.items);
+        p.items = crate::ir::unroll(&items);
+        let r = solve_plain(p, rng, sat, timeout);
+        p.items = items;
+        r
+    };
+    match solved {
+        Ok(values) => {
+            debug_assert!(
+                check_unrolled(p, &values),
+                "the solution satisfies the constraints"
+            );
+            Ok(values)
+        }
+        // A loop's elements failed: the whole problem, unrolled, for the
+        // report.
+        Err(_) => {
+            let items = std::mem::take(&mut p.items);
+            p.items = crate::ir::unroll(&items);
+            let r = solve_plain(p, rng, sat, timeout);
+            p.items = items;
+            r
+        }
+    }
+}
+
+fn solve_plain(
     p: &Problem,
     rng: &mut SplitMix64,
     sat: &mut dyn FnMut() -> Box<dyn SatSolver>,
@@ -95,8 +141,238 @@ pub fn solve(
     let plan = plan(p);
     let mut values = solve_items(p, &plan.items, &plan.defs, &plan.prep, rng, sat, timeout)?;
     optimize::compute_defs(&plan.defs, &mut values);
-    debug_assert!(check(p, &values), "the solution satisfies the constraints");
+    debug_assert!(
+        p.items.iter().any(|i| matches!(i, Item::Each(..))) || check(p, &values),
+        "the solution satisfies the constraints"
+    );
     Ok(values)
+}
+
+/// Solves the problem but for its independent loops (`loops`), the loops
+/// tied to the rest unrolled: without the loops' leaves, its variables
+/// numbered again, so that its plan is one whatever the loops' lengths.
+/// The leaves are left zero.
+fn solve_rest(
+    p: &Problem,
+    loops: &[bool],
+    rng: &mut SplitMix64,
+    sat: &mut dyn FnMut() -> Box<dyn SatSolver>,
+    timeout: Option<Duration>,
+) -> Result<Vec<BigInt>, RandError> {
+    const LEAF: usize = usize::MAX;
+    let mut map = vec![0; p.vars.len()];
+    for (i, it) in p.items.iter().enumerate() {
+        if let (Item::Each(passes, _), true) = (it, loops[i]) {
+            for pass in passes {
+                for &id in &pass.leaves {
+                    map[id] = LEAF;
+                }
+            }
+        }
+    }
+    let mut kept = Vec::new();
+    for (id, m) in map.iter_mut().enumerate() {
+        if *m != LEAF {
+            *m = kept.len();
+            kept.push(id);
+        }
+    }
+    let mut items = Vec::with_capacity(p.items.len());
+    for (i, it) in p.items.iter().enumerate() {
+        match it {
+            Item::Each(..) if loops[i] => {}
+            Item::Each(..) => items.extend(
+                crate::ir::unroll(std::slice::from_ref(it))
+                    .iter()
+                    .map(|it| renumber(it, &map)),
+            ),
+            other => items.push(renumber(other, &map)),
+        }
+    }
+    let rest = Problem {
+        owner: p.owner.clone(),
+        vars: kept.iter().map(|&id| p.vars[id].clone()).collect(),
+        items,
+        before: p
+            .before
+            .iter()
+            .map(|s| s.iter().map(|&id| map[id]).collect())
+            .collect(),
+        bounded: p
+            .bounded
+            .iter()
+            .map(|(id, n, path)| (map[*id], n.clone(), path.clone()))
+            .collect(),
+        ..Problem::default()
+    };
+    let v = solve_plain(&rest, rng, sat, timeout)?;
+    let mut values = vec![BigInt::zero(); p.vars.len()];
+    for (x, &id) in v.into_iter().zip(&kept) {
+        values[id] = x;
+    }
+    Ok(values)
+}
+
+/// `it` with its variables numbered by `map`.
+fn renumber(it: &Item, map: &[usize]) -> Item {
+    fn expr(e: &Expr, map: &[usize]) -> Expr {
+        match e {
+            Expr::Var(id, ty) => Expr::Var(map[*id], *ty),
+            Expr::Un(op, a, ty) => Expr::Un(*op, Box::new(expr(a, map)), *ty),
+            Expr::Bin(op, a, b, ty) => {
+                Expr::Bin(*op, Box::new(expr(a, map)), Box::new(expr(b, map)), *ty)
+            }
+            Expr::Ite(c, a, b, ty) => Expr::Ite(
+                Box::new(expr(c, map)),
+                Box::new(expr(a, map)),
+                Box::new(expr(b, map)),
+                *ty,
+            ),
+            other => other.clone(),
+        }
+    }
+    match it {
+        Item::Hard(e, o) => Item::Hard(expr(e, map), *o),
+        Item::Soft(e, prio) => Item::Soft(expr(e, map), *prio),
+        Item::Dist(e, r, o) => Item::Dist(expr(e, map), r.clone(), *o),
+        Item::If(c, a, b) => Item::If(
+            expr(c, map),
+            a.iter().map(|i| renumber(i, map)).collect(),
+            b.iter().map(|i| renumber(i, map)).collect(),
+        ),
+        Item::Each(..) => unreachable!("loops are unrolled before"),
+    }
+}
+
+/// For each item, whether it is a loop solved by its template, element by
+/// element (see "Loops in the IR" in `random-design.md`): its body reads
+/// its pass's leaves and constants only (not the index, for now), each of
+/// its leaves is read once in the problem (by it: no other item, other
+/// loop, other pass or `solve_before` reads it), and its passes' leaves
+/// are alike (one type and domain at each position).
+fn independent_loops(p: &Problem) -> Vec<bool> {
+    let mut reads: HashMap<VarId, usize> = HashMap::default();
+    let mut vs = Vec::new();
+    for it in &p.items {
+        domain::item_vars(it, &mut vs);
+    }
+    vs.extend(p.before.iter().flatten());
+    for id in vs {
+        *reads.entry(id).or_default() += 1;
+    }
+    p.items
+        .iter()
+        .map(|it| {
+            let Item::Each(passes, body) = it else {
+                return false;
+            };
+            let Some(first) = passes.first() else {
+                return false;
+            };
+            body.iter().all(reads_pass_only)
+                && passes.iter().all(|pass| {
+                    pass.leaves.len() == first.leaves.len()
+                        && pass.leaves.iter().zip(&first.leaves).all(|(&id, &f)| {
+                            let (a, b) = (&p.vars[f], &p.vars[id]);
+                            reads[&id] == 1 && a.ty == b.ty && a.domain == b.domain
+                        })
+                })
+        })
+        .collect()
+}
+
+fn reads_pass_only(it: &Item) -> bool {
+    fn expr(e: &Expr) -> bool {
+        match e {
+            Expr::Var(..) | Expr::Index | Expr::Skip => false,
+            Expr::Const(..) | Expr::Elem(..) => true,
+            Expr::Un(_, a, _) => expr(a),
+            Expr::Bin(_, a, b, _) => expr(a) && expr(b),
+            Expr::Ite(c, a, b, _) => expr(c) && expr(a) && expr(b),
+        }
+    }
+    match it {
+        Item::Hard(e, _) | Item::Soft(e, _) | Item::Dist(e, _, _) => expr(e),
+        Item::If(c, a, b) => expr(c) && a.iter().chain(b).all(reads_pass_only),
+        Item::Each(..) => false,
+    }
+}
+
+/// Solves an independent loop's elements, each a small problem of the
+/// template's shape (its leaves the variables), by one plan; their values
+/// written to `values`.
+fn solve_each(
+    p: &Problem,
+    passes: &[crate::ir::Pass],
+    body: &[Item],
+    values: &mut [BigInt],
+    rng: &mut SplitMix64,
+    sat: &mut dyn FnMut() -> Box<dyn SatSolver>,
+    timeout: Option<Duration>,
+) -> Result<(), RandError> {
+    let Some(first) = passes.first() else {
+        return Ok(());
+    };
+    let small = Problem {
+        owner: p.owner.clone(),
+        vars: first.leaves.iter().map(|&id| p.vars[id].clone()).collect(),
+        items: body.iter().map(elems_as_vars).collect(),
+        ..Problem::default()
+    };
+    let plan = plan(&small);
+    stats::time("loop elements", || {
+        for pass in passes {
+            let mut v = solve_items(
+                &small,
+                &plan.items,
+                &plan.defs,
+                &plan.prep,
+                rng,
+                sat,
+                timeout,
+            )?;
+            optimize::compute_defs(&plan.defs, &mut v);
+            for (&id, x) in pass.leaves.iter().zip(v) {
+                values[id] = x;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// A template's item with its leaves as the variables of a small problem
+/// (`Elem(k)` as `Var(k)`).
+fn elems_as_vars(it: &Item) -> Item {
+    fn expr(e: &Expr) -> Expr {
+        match e {
+            Expr::Elem(k, ty) => Expr::Var(*k, *ty),
+            Expr::Un(op, a, ty) => Expr::Un(*op, Box::new(expr(a)), *ty),
+            Expr::Bin(op, a, b, ty) => Expr::Bin(*op, Box::new(expr(a)), Box::new(expr(b)), *ty),
+            Expr::Ite(c, a, b, ty) => {
+                Expr::Ite(Box::new(expr(c)), Box::new(expr(a)), Box::new(expr(b)), *ty)
+            }
+            other => other.clone(),
+        }
+    }
+    match it {
+        Item::Hard(e, o) => Item::Hard(expr(e), *o),
+        Item::Soft(e, prio) => Item::Soft(expr(e), *prio),
+        Item::Dist(e, r, o) => Item::Dist(expr(e), r.clone(), *o),
+        Item::If(c, a, b) => Item::If(
+            expr(c),
+            a.iter().map(elems_as_vars).collect(),
+            b.iter().map(elems_as_vars).collect(),
+        ),
+        Item::Each(..) => unreachable!("a loop's body holds no loop"),
+    }
+}
+
+/// `check` on `p` with its loops unrolled.
+fn check_unrolled(p: &Problem, values: &[BigInt]) -> bool {
+    let var = |id: VarId| values[id].clone();
+    crate::ir::unroll(&p.items)
+        .iter()
+        .all(|i| holds(i, &var, false))
 }
 
 /// What `solve` prepares from a problem alone, kept to reuse while the
@@ -215,7 +491,8 @@ impl Key {
     }
 }
 
-/// The plans kept on a thread, the oldest dropped beyond `PLANS`.
+/// The plans kept on a thread, the least recently used dropped beyond
+/// `PLANS`.
 #[derive(Default)]
 struct PlanCache {
     map: HashMap<u64, (Key, std::rc::Rc<Plan>)>,
@@ -241,7 +518,19 @@ fn plan(p: &Problem) -> std::rc::Rc<Plan> {
             .map(|(_, plan)| plan.clone())
     });
     stats::mark("plan cached", hit.is_none());
+    #[cfg(feature = "stats")]
+    if hit.is_none() {
+        stats::plan_missed(p);
+    }
     if let Some(plan) = hit {
+        // The least recently used goes first.
+        PLAN_CACHE.with(|c| {
+            let mut c = c.borrow_mut();
+            if let Some(i) = c.order.iter().position(|k| *k == h) {
+                c.order.remove(i);
+                c.order.push_back(h);
+            }
+        });
         return plan;
     }
     let opt = stats::time("optimize", || optimize(p));
@@ -888,6 +1177,7 @@ fn has_dist(it: &Item) -> bool {
         Item::Dist(..) => true,
         Item::If(_, a, b) => a.iter().chain(b).any(has_dist),
         Item::Hard(..) | Item::Soft(..) => false,
+        Item::Each(..) => unreachable!("loops are unrolled before solving"),
     }
 }
 
@@ -909,6 +1199,7 @@ fn holds(it: &Item, var: &dyn Fn(VarId) -> BigInt, soft: bool) -> bool {
                 b.iter().all(|i| holds(i, var, soft))
             }
         }
+        Item::Each(..) => unreachable!("loops are unrolled before solving"),
     }
 }
 
@@ -1007,6 +1298,7 @@ fn encode_item(
                 encode_item(bl, i, gb, hard, soft, dists);
             }
         }
+        Item::Each(..) => unreachable!("loops are unrolled before solving"),
     }
 }
 

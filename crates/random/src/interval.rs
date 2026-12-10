@@ -51,6 +51,7 @@ pub fn range(e: &Expr, var: &dyn Fn(VarId, Ty) -> Range) -> Option<Range> {
         Expr::Const(v, _) => (v.clone(), v.clone()),
         Expr::Var(id, ty) => var(*id, *ty),
         Expr::Skip => return None,
+        Expr::Elem(..) | Expr::Index => unreachable!("loops are unrolled before solving"),
         Expr::Ite(c, a, b, ty) => {
             let c = range(c, var)?;
             let a = range(a, var)?;

@@ -225,13 +225,37 @@ are:
 | `soft x == 3;` | `soft(x == 3);` |
 | `unique {a, b, c};` | `unique([a, b, c]);` or `unique(arr);` |
 | `let total = a + b;` (SV's `let` declaration) | `let total = a + b;` or `let total: u16 = a + b;` |
-| `foreach (arr[i]) arr[i] < 10;` | `for i in 0..arr.len() { arr[i] < 10; }` |
+| `foreach (arr[i]) arr[i] < 10;` | `for x in arr { x < 10; }` (see [loops](#loops) for the forms) |
 | `solve a before b;` | `solve_before([a], [b]);` |
 | `arr.size()` | `arr.len()` |
 | `arr.sum()`, `product()`, `and()`, `or()`, `xor()` | the same names |
 
 Notes:
 
+- <a id="loops"></a>**Loops** take Rust's forms:
+
+  | Form | Each pass |
+  |---|---|
+  | `for x in arr` or `for x in arr.iter()` | an element |
+  | `for (x, y) in a.iter().zip(b.iter())` | the elements of two arrays at one position (`zip`'s argument may be `b`) |
+  | `for (i, x) in arr.iter().enumerate()` | the index and the element |
+  | `for i in lo..hi` | an index (`lo` and `hi` constants or lengths) |
+
+  The iterator methods are `zip`, `enumerate` and `rev`, in any order,
+  meaning what they do in Rust (`a.iter().rev().enumerate()` gives
+  `(0, a[n - 1])` first); another method is a compile error. An element
+  of a struct array has its fields (`for b in beats { b.len <= 4; }`).
+  Arrays zipped must have one length: where they do not, `randomize()`
+  fails and names them (Rust's `zip` would stop at the shorter). There
+  is no `&`: an array is not borrowed in a constraint.
+
+  A loop over the elements is built once, for all of them, and where
+  each element's constraints read only that element and constants, the
+  elements are solved one by one by the same plan, much faster than a
+  loop over indices, which is unrolled into one constraint per index.
+  Write `foreach (arr[i])` over the elements where `i` only picks the
+  element; a loop over indices is for constraints between elements
+  (`v[i] < v[i + 1]`).
 - **`let`** names an expression, as SV's `let` declaration does: the
   name stands for the expression wherever it is used after it, to the
   end of its block; it is no variable of its own and is never assigned.

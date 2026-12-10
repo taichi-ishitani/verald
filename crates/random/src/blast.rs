@@ -451,6 +451,7 @@ impl<'s> Blaster<'s> {
                 self.fit(bits, signed, *ty)
             }
             Expr::Skip => unreachable!("items with Skip are dropped"),
+            Expr::Elem(..) | Expr::Index => unreachable!("loops are unrolled before solving"),
             Expr::Ite(c, a, b, ty) => {
                 let c = self.expr(c);
                 let s = self.truth(&c);

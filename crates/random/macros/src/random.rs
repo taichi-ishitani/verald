@@ -92,6 +92,11 @@ struct Cg {
     loop_vars: Vec<String>,
     /// Names given by `let`, in scope: each an expression (an `Operand`).
     lets: Vec<String>,
+    /// The indices of loops over elements (`for (i, x) in a.iter().enumerate()`)
+    /// in scope, bound as expressions (and in `lets`), and whether one is
+    /// read in `{ }` (as a Rust value, which unrolls the loop).
+    each_index: Vec<String>,
+    each_index_read: bool,
     /// Field names used, for the compile-time check.
     fields: Vec<(String, Span)>,
     tmp: usize,
@@ -104,6 +109,8 @@ impl Cg {
             uses_context: false,
             loop_vars: Vec::new(),
             lets: Vec::new(),
+            each_index: Vec::new(),
+            each_index_read: false,
             fields: Vec::new(),
             tmp: 0,
         }
@@ -258,13 +265,13 @@ impl Cg {
 
     fn stmt_for(&mut self, f: &syn::ExprForLoop) -> syn::Result<TokenStream2> {
         let b = bv();
+        let Expr::Range(r) = &*f.expr else {
+            return self.stmt_each(f);
+        };
         let Pat::Ident(pi) = &*f.pat else {
             return Err(err(f.pat.span(), "expected a loop variable"));
         };
         let var = pi.ident.clone();
-        let Expr::Range(r) = &*f.expr else {
-            return Err(err(f.expr.span(), "expected a range `lo..hi`"));
-        };
         let (Some(lo), Some(hi)) = (&r.start, &r.end) else {
             return Err(err(r.span(), "the range needs both bounds"));
         };
@@ -282,6 +289,125 @@ impl Cg {
                 #body
             }
         } })
+    }
+
+    /// `for x in a.iter()..`: a loop over arrays' elements (see "Loops in
+    /// the IR" in `random-design.md`).
+    fn stmt_each(&mut self, f: &syn::ExprForLoop) -> syn::Result<TokenStream2> {
+        let b = bv();
+        let rt = rt();
+        let (iter, shape) = self.each_iter(&f.expr, true)?;
+        let mut binds = Vec::new();
+        bind_pattern(&f.pat, &shape, quote!(__rv_p), &mut binds)?;
+        let gen_body = |cg: &mut Cg, rust_index: bool| -> syn::Result<TokenStream2> {
+            let (lets, loops, idx) = (cg.lets.len(), cg.loop_vars.len(), cg.each_index.len());
+            let mut out = TokenStream2::new();
+            for (id, path, is_index) in &binds {
+                let name = id.unraw().to_string();
+                if *is_index && rust_index {
+                    out.extend(quote!(let #id: usize = #path.index();));
+                    cg.loop_vars.push(name);
+                } else {
+                    out.extend(quote!(let #id: #rt::Operand = #path.operand();));
+                    if *is_index {
+                        cg.each_index.push(name.clone());
+                    }
+                    cg.lets.push(name);
+                }
+            }
+            let body = cg.block(&f.body);
+            cg.lets.truncate(lets);
+            cg.loop_vars.truncate(loops);
+            cg.each_index.truncate(idx);
+            let body = body?;
+            Ok(quote! { #out #body })
+        };
+        let read = std::mem::replace(&mut self.each_index_read, false);
+        let mut body = gen_body(self, false)?;
+        let rust_index = self.each_index_read;
+        self.each_index_read = read;
+        if rust_index {
+            body = gen_body(self, true)?;
+        }
+        let template = !rust_index;
+        Ok(quote! { {
+            let __rv_it = #iter;
+            #b.each(__rv_it, #template, &|#b: &mut #rt::Builder, __rv_p: &#rt::PassVal| {
+                let _ = __rv_p;
+                #body
+            });
+        } })
+    }
+
+    /// The iterator of a loop over elements and the shape of its passes.
+    /// `top` is where an array alone may stand for its `.iter()` (`for x in
+    /// a`, `a.zip(b)`'s argument).
+    fn each_iter(&mut self, e: &Expr, top: bool) -> syn::Result<(TokenStream2, Shape)> {
+        let b = bv();
+        const METHODS: &str = "the iterator methods supported are `zip`, `enumerate` and `rev`";
+        match e {
+            Expr::Reference(r) => Err(err(
+                r.span(),
+                "no `&` in constraints: an array is not borrowed there (`for x in a`)",
+            )),
+            Expr::Paren(p) => self.each_iter(&p.expr, top),
+            Expr::MethodCall(m) if is_iterator(&m.receiver) || m.method == "iter" => {
+                let name = m.method.to_string();
+                let nargs = m.args.len();
+                match (name.as_str(), nargs) {
+                    ("iter", 0) => {
+                        let a = &m.receiver;
+                        let text = quote!(#a).to_string().replace(' ', "");
+                        let a = self.expr(a)?;
+                        Ok((
+                            quote!({ let __rv_a = #a; #b.iter(__rv_a, #text) }),
+                            Shape::Elem,
+                        ))
+                    }
+                    ("zip", 1) => {
+                        let (x, xs) = self.each_iter(&m.receiver, false)?;
+                        let (y, ys) = self.each_iter(&m.args[0], true)?;
+                        Ok((
+                            quote!({ let __rv_x = #x; let __rv_y = #y; #b.iter_zip(__rv_x, __rv_y) }),
+                            Shape::Pair(Box::new(xs), Box::new(ys)),
+                        ))
+                    }
+                    ("enumerate", 0) => {
+                        let (x, xs) = self.each_iter(&m.receiver, false)?;
+                        Ok((
+                            quote!({ let __rv_x = #x; #b.iter_enumerate(__rv_x) }),
+                            Shape::Pair(Box::new(Shape::Index), Box::new(xs)),
+                        ))
+                    }
+                    ("rev", 0) => {
+                        let (x, xs) = self.each_iter(&m.receiver, false)?;
+                        Ok((quote!({ let __rv_x = #x; #b.iter_rev(__rv_x) }), xs))
+                    }
+                    ("iter" | "zip" | "enumerate" | "rev", _) => Err(err(
+                        m.span(),
+                        format!("wrong number of arguments to `{name}`"),
+                    )),
+                    _ => Err(err(m.method.span(), METHODS)),
+                }
+            }
+            Expr::MethodCall(m)
+                if matches!(m.method.to_string().as_str(), "zip" | "enumerate" | "rev") =>
+            {
+                Err(err(
+                    m.method.span(),
+                    format!("call `.iter()` before `.{}()`", m.method),
+                ))
+            }
+            _ if top => {
+                let text = quote!(#e).to_string().replace(' ', "");
+                let a = self.expr(e)?;
+                Ok((
+                    quote!({ let __rv_a = #a; #b.iter(__rv_a, #text) }),
+                    Shape::Elem,
+                ))
+            }
+            _ => Err(err(e.span(), "expected an iterator: `a.iter()`")),
+        }
     }
 
     fn stmt_macro(&mut self, m: &syn::Macro) -> syn::Result<TokenStream2> {
@@ -663,7 +789,16 @@ impl Cg {
                 "a `#[rand]` argument cannot be used inside `{ }`: it is a random variable",
             ));
         }
-        if let Some(s) = walk(quote!(#block), &self.lets) {
+        if walk(quote!(#block), &self.each_index).is_some() {
+            self.each_index_read = true;
+        }
+        let lets: Vec<String> = self
+            .lets
+            .iter()
+            .filter(|l| !self.each_index.contains(l))
+            .cloned()
+            .collect();
+        if let Some(s) = walk(quote!(#block), &lets) {
             return Err(err(
                 s,
                 "a name given by `let` cannot be used inside `{ }`: it is an expression of the constraints",
@@ -2007,4 +2142,54 @@ fn rand_fn_one(
         }
     };
     Ok(Some((st, func)))
+}
+
+/// The shape of a loop's passes over elements: what its pattern takes
+/// apart.
+enum Shape {
+    Elem,
+    Index,
+    Pair(Box<Shape>, Box<Shape>),
+}
+
+/// Whether `e` is an iterator of arrays' elements: `a.iter()`, or `zip`,
+/// `enumerate` or `rev` of one.
+fn is_iterator(e: &Expr) -> bool {
+    match e {
+        Expr::Paren(p) => is_iterator(&p.expr),
+        Expr::MethodCall(m) => match m.method.to_string().as_str() {
+            "iter" => m.args.is_empty(),
+            _ => is_iterator(&m.receiver),
+        },
+        _ => false,
+    }
+}
+
+/// The names a loop's pattern binds: each with the path to its value in
+/// the pass (`__rv_p.fst()`), and whether it is the index.
+fn bind_pattern(
+    pat: &Pat,
+    shape: &Shape,
+    path: TokenStream2,
+    out: &mut Vec<(Ident, TokenStream2, bool)>,
+) -> syn::Result<()> {
+    match (pat, shape) {
+        (Pat::Wild(_), _) => Ok(()),
+        (Pat::Paren(p), _) => bind_pattern(&p.pat, shape, path, out),
+        (Pat::Ident(pi), Shape::Elem | Shape::Index)
+            if pi.by_ref.is_none() && pi.mutability.is_none() && pi.subpat.is_none() =>
+        {
+            out.push((pi.ident.clone(), path, matches!(shape, Shape::Index)));
+            Ok(())
+        }
+        (Pat::Tuple(t), Shape::Pair(a, b)) if t.elems.len() == 2 => {
+            bind_pattern(&t.elems[0], a, quote!(#path.fst()), out)?;
+            bind_pattern(&t.elems[1], b, quote!(#path.snd()), out)
+        }
+        (Pat::Tuple(_), _) | (Pat::Ident(_), Shape::Pair(..)) => Err(err(
+            pat.span(),
+            "the pattern does not match the iterator: `zip` and `enumerate` give pairs",
+        )),
+        _ => Err(err(pat.span(), "expected a name, `_` or a pair `(a, b)`")),
+    }
 }

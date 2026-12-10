@@ -10,7 +10,7 @@ use std::rc::Rc;
 use num_bigint::BigInt;
 use num_traits::{ToPrimitive, Zero};
 
-use super::ir::{BinOp, DistRange, Expr, Item, Origin, UnOp, VarId};
+use super::ir::{BinOp, DistRange, Expr, Item, Origin, Pass, UnOp, VarId};
 use super::solve::{Problem, VarInfo};
 use super::value::{RandValue, Ty};
 use super::{ConstraintName, RandError};
@@ -138,6 +138,9 @@ pub struct Builder<'c> {
     constraints: Vec<String>,
     constraints_off: Vec<String>,
     rand_off: Vec<String>,
+    /// While a loop's body is built as a template: whether it took a form
+    /// a template cannot hold (see `each`).
+    template: Option<bool>,
 }
 
 /// The deepest nesting of `#[constraint_fn]` calls.
@@ -173,6 +176,7 @@ impl<'c> Builder<'c> {
             constraints: Vec::new(),
             constraints_off: Vec::new(),
             rand_off: Vec::new(),
+            template: None,
         }
     }
 
@@ -421,6 +425,132 @@ impl<'c> Builder<'c> {
         Operand::Scalar(Expr::bool(b))
     }
 
+    // ---- loops over elements ----
+
+    /// `a.iter()` (or `a` in `for x in a`); `text` is `a` as written, for
+    /// the errors.
+    pub fn iter(&mut self, a: Operand, text: &str) -> Iter {
+        let passes = match a {
+            Operand::Array(e) => Some(e.iter().cloned().map(PassVal::Elem).collect()),
+            Operand::List {
+                elems, sized: true, ..
+            } => Some(elems.iter().cloned().map(PassVal::Elem).collect()),
+            Operand::List { sized: false, .. } => None,
+            _ => {
+                self.fail(format!("`{text}` is not an array, to iterate over"));
+                Some(Vec::new())
+            }
+        };
+        Iter {
+            passes,
+            text: text.to_string(),
+        }
+    }
+
+    /// `a.zip(b)`: the arrays must have one length.
+    pub fn iter_zip(&mut self, a: Iter, b: Iter) -> Iter {
+        let text = format!("{}.zip({})", a.text, b.text);
+        let passes = match (a.passes, b.passes) {
+            (Some(x), Some(y)) if x.len() != y.len() => {
+                self.fail(format!(
+                    "`{}` (length {}) and `{}` (length {}) are zipped: they must have one length",
+                    a.text,
+                    x.len(),
+                    b.text,
+                    y.len()
+                ));
+                Some(Vec::new())
+            }
+            (Some(x), Some(y)) => Some(
+                x.into_iter()
+                    .zip(y)
+                    .map(|(x, y)| PassVal::Pair(Box::new(x), Box::new(y)))
+                    .collect(),
+            ),
+            _ => None,
+        };
+        Iter { passes, text }
+    }
+
+    /// `a.enumerate()`.
+    pub fn iter_enumerate(&mut self, a: Iter) -> Iter {
+        let passes = a.passes.map(|ps| {
+            ps.into_iter()
+                .enumerate()
+                .map(|(i, x)| PassVal::Pair(Box::new(PassVal::Index(Some(i))), Box::new(x)))
+                .collect()
+        });
+        Iter {
+            passes,
+            text: format!("{}.enumerate()", a.text),
+        }
+    }
+
+    /// `a.rev()`.
+    pub fn iter_rev(&mut self, a: Iter) -> Iter {
+        let passes = a.passes.map(|mut ps| {
+            ps.reverse();
+            ps
+        });
+        Iter {
+            passes,
+            text: format!("{}.rev()", a.text),
+        }
+    }
+
+    /// `for pattern in it { body }`: the body built once as a template
+    /// (an `Item::Each`) where it can be, else for each pass (see "Loops in
+    /// the IR" in `random-design.md`). `template` is false where the body
+    /// reads the index as a Rust value (in `{ }`). Nothing is added while
+    /// an array's length is not known.
+    pub fn each(&mut self, it: Iter, template: bool, body: &dyn Fn(&mut Builder<'_>, &PassVal)) {
+        let Some(passes) = it.passes else {
+            return;
+        };
+        if self.template.is_some() {
+            // A loop in a loop's body: the outer loop is unrolled.
+            self.no_template();
+            return;
+        }
+        let shaped = (template
+            && self.phase == Phase::Elements
+            && !self.frames.iter().any(|f| f.cond.is_some()))
+        .then(|| template_of(&passes))
+        .flatten();
+        if let Some((sym, ir_passes)) = shaped {
+            let (error, origins) = (self.error.clone(), self.origins.len());
+            self.frames.push(Frame {
+                items: Vec::new(),
+                cond: None,
+                then: Vec::new(),
+            });
+            self.template = Some(false);
+            body(self, &sym);
+            let frame = self.frames.pop().expect("loop frame");
+            let dropped = self.template.take().expect("in a template");
+            crate::stats::mark("loop template", dropped);
+            if !dropped {
+                if !frame.items.is_empty() {
+                    self.push(Item::Each(ir_passes, frame.items));
+                }
+                return;
+            }
+            self.error = error;
+            self.origins.truncate(origins);
+        }
+        for pass in &passes {
+            body(self, pass);
+        }
+    }
+
+    /// Notes, while a loop's body is built as a template, a form it cannot
+    /// hold: the loop is unrolled.
+    fn no_template(&mut self) {
+        if let Some(t) = &mut self.template {
+            *t = true;
+        }
+    }
+
     pub fn index_var(&mut self, i: usize) -> Operand {
         Operand::Scalar(Expr::konst(BigInt::from(i)))
     }
@@ -513,6 +643,11 @@ impl<'c> Builder<'c> {
         let idx = self.scalar_of(idx);
         if idx.has_skip() {
             return Operand::skip();
+        }
+        if reads_index(&idx) {
+            // Another position than the pass's own ties the elements.
+            self.no_template();
+            return Operand::Scalar(Expr::bool(false));
         }
         let elems = match op {
             Operand::Array(e) => e,
@@ -801,6 +936,11 @@ impl<'c> Builder<'c> {
 
     /// The bounds of `for i in lo..hi`; empty when they are not known yet.
     pub fn range(&mut self, lo: Operand, hi: Operand, inclusive: bool) -> std::ops::Range<usize> {
+        if self.template.is_some() {
+            // A loop in a loop's body: the outer loop is unrolled.
+            self.no_template();
+            return 0..0;
+        }
         let (lo, hi) = (self.scalar_of(lo), self.scalar_of(hi));
         let (Some(lo), Some(hi)) = (lo.as_const(), hi.as_const()) else {
             if self.phase == Phase::Elements {
@@ -1110,4 +1250,179 @@ const fn str_eq(a: &str, b: &str) -> bool {
         i += 1;
     }
     true
+}
+
+/// The value a loop's pass binds: its element, index or a pair of them
+/// (`zip`, `enumerate`), as the loop's pattern takes it apart.
+#[derive(Clone, Debug)]
+pub enum PassVal {
+    Elem(Operand),
+    /// The pass's index; `None` in a template (`Expr::Index`).
+    Index(Option<usize>),
+    Pair(Box<PassVal>, Box<PassVal>),
+}
+
+impl PassVal {
+    pub fn fst(&self) -> &PassVal {
+        match self {
+            PassVal::Pair(a, _) => a,
+            _ => unreachable!("the pattern follows the iterator"),
+        }
+    }
+
+    pub fn snd(&self) -> &PassVal {
+        match self {
+            PassVal::Pair(_, b) => b,
+            _ => unreachable!("the pattern follows the iterator"),
+        }
+    }
+
+    /// The element, or the index as a value of the constraints.
+    pub fn operand(&self) -> Operand {
+        match self {
+            PassVal::Elem(op) => op.clone(),
+            PassVal::Index(Some(i)) => {
+                Operand::Scalar(Expr::konst_ty(BigInt::from(*i), super::ir::INDEX_TY))
+            }
+            PassVal::Index(None) => Operand::Scalar(Expr::Index),
+            PassVal::Pair(..) => unreachable!("the pattern follows the iterator"),
+        }
+    }
+
+    /// The index as a Rust value (read in `{ }`; never in a template).
+    pub fn index(&self) -> usize {
+        match self {
+            PassVal::Index(Some(i)) => *i,
+            _ => unreachable!("an index read in `{{ }}` unrolls the loop"),
+        }
+    }
+}
+
+/// An iterator over arrays' elements, of a loop (`for x in a.iter()..`):
+/// its passes, `None` while a length is not known.
+pub struct Iter {
+    passes: Option<Vec<PassVal>>,
+    text: String,
+}
+
+fn reads_index(e: &Expr) -> bool {
+    match e {
+        Expr::Index => true,
+        Expr::Const(..) | Expr::Var(..) | Expr::Skip | Expr::Elem(..) => false,
+        Expr::Un(_, a, _) => reads_index(a),
+        Expr::Bin(_, a, b, _) => reads_index(a) || reads_index(b),
+        Expr::Ite(c, a, b, _) => reads_index(c) || reads_index(a) || reads_index(b),
+    }
+}
+
+/// The template of a loop's passes: the value the body is built on once
+/// (each leaf an `Expr::Elem`, the index `Index(None)`), and the IR's
+/// passes; `None` where the passes differ in shape, a leaf is no variable
+/// (a constant element), or a pass has more than one index.
+fn template_of(passes: &[PassVal]) -> Option<(PassVal, Vec<Pass>)> {
+    let first = passes.first()?;
+    let mut sig0 = Vec::new();
+    let mut ir = Vec::with_capacity(passes.len());
+    for (n, pass) in passes.iter().enumerate() {
+        let (mut sig, mut leaves, mut index) = (Vec::new(), Vec::new(), Vec::new());
+        pass_shape(pass, &mut sig, &mut leaves, &mut index)?;
+        if index.len() > 1 {
+            return None;
+        }
+        if n == 0 {
+            sig0 = sig;
+        } else if sig != sig0 {
+            return None;
+        }
+        ir.push(Pass {
+            index: index.first().copied().unwrap_or(0) as u64,
+            leaves,
+        });
+    }
+    let mut k = 0;
+    Some((symbolic_pass(first, &mut k), ir))
+}
+
+fn pass_shape(
+    v: &PassVal,
+    sig: &mut Vec<u64>,
+    leaves: &mut Vec<VarId>,
+    index: &mut Vec<usize>,
+) -> Option<()> {
+    match v {
+        PassVal::Elem(op) => op_shape(op, sig, leaves),
+        PassVal::Index(i) => {
+            sig.push(1);
+            index.push((*i)?);
+            Some(())
+        }
+        PassVal::Pair(a, b) => {
+            sig.push(2);
+            pass_shape(a, sig, leaves, index)?;
+            pass_shape(b, sig, leaves, index)
+        }
+    }
+}
+
+fn op_shape(op: &Operand, sig: &mut Vec<u64>, leaves: &mut Vec<VarId>) -> Option<()> {
+    match op {
+        Operand::Scalar(Expr::Var(id, ty)) => {
+            sig.extend([3, ty.width as u64, ty.signed as u64]);
+            leaves.push(*id);
+        }
+        Operand::Array(e) => {
+            sig.extend([4, e.len() as u64]);
+            for x in e.iter() {
+                op_shape(x, sig, leaves)?;
+            }
+        }
+        Operand::List {
+            len: Expr::Const(..),
+            elems,
+            sized: true,
+        } => {
+            sig.extend([5, elems.len() as u64]);
+            for x in elems.iter() {
+                op_shape(x, sig, leaves)?;
+            }
+        }
+        Operand::Struct(fs) => {
+            sig.extend([6, fs.len() as u64]);
+            for (_, x) in fs.iter() {
+                op_shape(x, sig, leaves)?;
+            }
+        }
+        Operand::Opaque(_) => sig.push(7),
+        _ => return None,
+    }
+    Some(())
+}
+
+fn symbolic_pass(v: &PassVal, k: &mut usize) -> PassVal {
+    match v {
+        PassVal::Elem(op) => PassVal::Elem(symbolic_op(op, k)),
+        PassVal::Index(_) => PassVal::Index(None),
+        PassVal::Pair(a, b) => {
+            PassVal::Pair(Box::new(symbolic_pass(a, k)), Box::new(symbolic_pass(b, k)))
+        }
+    }
+}
+
+fn symbolic_op(op: &Operand, k: &mut usize) -> Operand {
+    match op {
+        Operand::Scalar(Expr::Var(_, ty)) => {
+            *k += 1;
+            Operand::Scalar(Expr::Elem(*k - 1, *ty))
+        }
+        Operand::Array(e) => Operand::Array(Rc::new(e.iter().map(|x| symbolic_op(x, k)).collect())),
+        Operand::List { len, elems, sized } => Operand::List {
+            len: len.clone(),
+            elems: Rc::new(elems.iter().map(|x| symbolic_op(x, k)).collect()),
+            sized: *sized,
+        },
+        Operand::Struct(fs) => Operand::Struct(Rc::new(
+            fs.iter().map(|(n, x)| (*n, symbolic_op(x, k))).collect(),
+        )),
+        other => other.clone(),
+    }
 }

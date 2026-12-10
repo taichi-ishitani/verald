@@ -12,6 +12,7 @@
 - [Arrays](#arrays)
 - [Seeds](#seeds)
 - [IR caching](#ir-caching)
+- [Loops in the IR](#loops-in-the-ir)
 - [Fixed costs](#fixed-costs)
 - [Staged solver](#staged-solver)
 - [State changes are transactional](#state-changes-are-transactional)
@@ -285,6 +286,132 @@ building as well, was left out: the constraints may run any Rust, and
 an input missed would reuse a wrong problem. Reusing the CNF across
 calls (constants passed as assumptions instead of folded) is left for
 later: the SAT solver's state between calls would have to be managed.
+
+## Loops in the IR
+
+A VIP's item spends most of its time on its arrays' elements, none of
+it in SAT: tvip-axi's request (axi4 in the benchmark) builds, optimizes
+and prepares the items of hundreds of elements on each call, and its
+elements phase is a new problem whenever the burst's length changes, so
+that the plan cache misses 9 calls in 10. A loop over the elements is
+kept in the IR as one item instead of unrolled: its body is built,
+optimized and prepared once, as a template, and applied to each
+element when the values are drawn.
+
+- **One item per loop:** a loop is one item, its body a template on
+  the element. The variables stay one per element (`data[3]` and
+  `data[4]` are two); the template is the shape the elements' items
+  share.
+- **Which loops:** Rust's form over the elements,
+  `for d in data { d >> 256 == 0; }`, whose body reads the element (and its fields, for
+  an array of structs), constants (`context` among them) and variables
+  outside the loop (`d < address`; where the stages need the elements'
+  items, such as the draw all at once, the loop is read as unrolled).
+  Each pass reads its own element only, by the form itself: no index to
+  check for use as a value, and no other array's length to compare. A
+  loop over indices (`for i in 0..list.len()`) is unrolled, as now: it
+  is how elements are tied to each other (`list[i] < list[i + 1]`). An
+  SV `foreach (data[i])` not using `i` as a value is written over the
+  elements.
+- **The forms:** Rust's, over an iterator of the array:
+
+  | Form | Passes |
+  |---|---|
+  | `for d in data`, `for d in data.iter()` | the elements |
+  | `for (d, s) in data.iter().zip(strobe.iter())` | the elements of two arrays at one position (`zip`'s argument `strobe.iter()` or `strobe`); `.zip(b).zip(c)` gives `((a, b), c)` |
+  | `for (i, d) in data.iter().enumerate()` | the index and the element: `i` may be a value (`d == i * 4`, `if i == 0`) |
+  | `for (i, d) in data.iter().rev().enumerate()` | `(0, data[n - 1])`, `(1, data[n - 2])`, .. |
+  | `for i in lo..hi` | the indices, as now |
+
+  The iterator's methods supported are `zip`, `enumerate` and `rev`,
+  for now, in any order, meaning what they do in Rust; another is a
+  compile error naming those. The passes' elements and indices are laid
+  out when the loop is built, so the order changes neither the IR nor
+  the solving: each pass still reads elements of its own. `rev` alone
+  changes nothing (the constraints have no order); with `enumerate` or
+  `zip` it changes which index or element a pass takes. Methods called
+  on the array itself (`data.zip(strobe)`) were weighed and left out:
+  they read oddly as Rust. `&data` is not taken: the constraints are
+  not run as Rust, an array is no value to borrow, and a `&` would hint
+  at a difference there is not.
+- Arrays zipped must have one length: where they do not (their lengths
+  solved apart), `randomize()` fails with `Invalid`, naming them, where
+  Rust's `zip` would stop at the shorter silently.
+- A body using `i` as a value is still built once, `i` read as a
+  constant in each pass (its items then prepared per element); a body
+  reading another position (`data[i + 1]`) ties the elements, and the
+  loop is unrolled.
+- **In the IR:** `Item::Each { elems, body }`: `elems` holds each
+  pass's leaves (the scalar variables of its element, of each array
+  zipped, of each field of a struct, side by side), `body` the template,
+  in which `Expr::Elem(k, ty)` reads the pass's leaf `k` and
+  `Expr::Index` its index (`enumerate`'s `i`). A plan's key holds the
+  body, not `elems`: a loop of another length is the same shape.
+- **Solving:** a loop whose body reads only its pass's leaves and
+  constants is independent: each element is a small problem of its own
+  (its leaves the variables, the body the items), of one shape for
+  every element, so that its plan (optimized items, the domains of the
+  variables alone and of the draw all at once) is made once and kept,
+  and each element is drawn by it, its leaves' values written to
+  `elems`. The elements share no item, so drawing them apart keeps the
+  distribution; ties within an element (a struct's fields), `soft` and
+  `dist` are the small problem's, solved by the stages as any. A loop
+  reading a variable outside it, or with an element on the first side
+  of a `solve_before`, is unrolled into the problem, as now; so is one
+  using `i` as a value, at first (each element would be a shape of its
+  own), the IR still built once. A failure names the body's items,
+  built once, so one origin each.
+- **Building:** the macro hands the body to the builder as a closure it
+  may call more than once (`b.each(arrays, enumerate, &|b, elems,
+  index| ..)`), binding the loop's pattern (`d`, `(d, s)`, `(i, (d,
+  s))`) inside. The builder calls it once with symbolic elements (a
+  scalar's `Elem(k)`, a struct of its fields' `Elem`s) and `Index`, and
+  gathers its items into an `Each`. Where the body takes a form a
+  template cannot hold (an index reading `Index`, as `data[i + 1]`; a
+  loop in the body; the loop under an `if` whose condition reads a
+  variable) it drops what it built and calls the body for each element,
+  unrolled as now. Whether a template that was built reads a variable
+  outside or uses `i` as a value is the solver's to see, in the body.
+  In the size phase a loop over an array of unknown length adds
+  nothing, as now; arrays zipped are checked for one length first.
+  The builder also unrolls where the passes differ in shape (elements
+  of `Vec`s of other lengths), an element's leaf is no variable (a
+  constant element), or a pass has two indices (two `enumerate`s); and
+  in the size phase. An index read in `{ }` is a Rust value there: the
+  macro sees it and has the loop unrolled at once. The `stats` feature
+  counts the templates as the `loop template` stage, those dropped for
+  unrolling as its `unsat`.
+- **In the solver:** a loop is independent where its body reads its
+  pass's leaves and constants only and each of its leaves is read once
+  in the problem (by it; not by another item, another loop, another
+  pass or a `solve_before`), its passes' leaves of one type and domain
+  at each position. The rest of the problem (its other items, the
+  loops tied to it unrolled) is solved first, without the independent
+  loops' leaves and its variables numbered again, so that its plan
+  does not change with the loops' lengths; then each independent loop,
+  its template made a small problem (`Elem(k)` as variable `k`) whose
+  plan is made once, by which each element is drawn (the `loop
+  elements` stage). Where something fails, the whole problem, unrolled,
+  is solved again for the report (the small problems have no origins).
+  The tvip-axi request went from 1.8 ms to 0.4 ms a run.
+- **Not yet independent:** a loop over nested objects whose own
+  constraints read the elements (`Delay`'s `min <= max` is an item
+  outside the loop), a loop reading the index as a value, and one
+  reading a variable outside. The plan of the rest still changes with
+  the values `solve_before` fixes in the size phase, folded as
+  constants into the items (the AXI4 request's `burst_length`, 1 to
+  256, in its 4 KB boundary item: a new problem 9 calls in 10, about
+  40 µs of its 400 to optimize and prepare).
+- An index loop was weighed first, made a template where `i` is used
+  only as an index of arrays of the loop's length: the macro would
+  check the use of `i` and the run the lengths; the form over the
+  elements needs neither, and reads as Rust.
+- Splitting a problem into its independent parts, each with a plan of
+  its own, was tried first: axi4 went from 1.9 ms to 1.0 ms a run, but
+  where the whole problem's plan hits (bursts up to 16 beats: 32
+  shapes) it cost 5 to 30%, and whether to split hung on a threshold
+  (the items) that did not tell the two apart; the loops remove the
+  repetition the split worked around.
 
 ## Fixed costs
 
@@ -706,7 +833,12 @@ the call and committed only on success.
   order, data of 512 bits alone, tied and under a mask, an address
   aligned to a size, without an order and with the size first, and an
   AXI4 request with tvip-axi's constraints) and prints the
-  time of a run and the table of stages. Profiles by function are taken
+  time of a run and the table of stages. The problems for which the
+  plan cache missed are recorded too, their items as short text
+  (`Stats::plan_misses`); `solver_bench --misses` groups them by owner
+  and variables and shows the items in which they differ (for the AXI4
+  request, the 4 KB boundary item with each `burst_length` the size
+  phase fixed). Profiles by function are taken
   with samply on the benchmark built with debug information (see
   [Fixed costs](#fixed-costs)).
 - Distribution: `tests/distribution.rs` randomizes the same patterns

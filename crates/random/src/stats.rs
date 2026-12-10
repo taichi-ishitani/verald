@@ -3,7 +3,9 @@
 //! unsatisfiable. Without the feature, recording compiles to nothing.
 //!
 //! The statistics are per thread; [`reset`] clears them and [`take`]
-//! returns and clears them.
+//! returns and clears them. The problems for which the plan cache missed
+//! are kept too ([`Stats::plan_misses`]), to see why a problem does not
+//! come back.
 
 #[cfg(feature = "stats")]
 mod imp {
@@ -24,12 +26,31 @@ mod imp {
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub struct Stats {
         pub stages: BTreeMap<&'static str, Entry>,
+        /// The problems for which the plan cache missed, and how often.
+        pub misses: BTreeMap<Miss, u64>,
+    }
+
+    /// A problem for which the plan cache missed: its owner, its
+    /// variables' names and its items, as text.
+    #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+    pub struct Miss {
+        pub owner: String,
+        pub vars: Vec<String>,
+        pub items: Vec<String>,
     }
 
     impl Stats {
         /// The entry of a stage (a default one if it never ran).
         pub fn get(&self, stage: &str) -> Entry {
             self.stages.get(stage).copied().unwrap_or_default()
+        }
+
+        /// The problems for which the plan cache missed, the most often
+        /// first.
+        pub fn plan_misses(&self) -> Vec<(&Miss, u64)> {
+            let mut v: Vec<_> = self.misses.iter().map(|(m, n)| (m, *n)).collect();
+            v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+            v
         }
     }
 
@@ -81,6 +102,21 @@ mod imp {
         });
     }
 
+    /// Notes a problem for which the plan cache missed.
+    pub(crate) fn plan_missed(p: &crate::solve::Problem) {
+        let name = |id: usize| p.vars[id].name.clone();
+        let m = Miss {
+            owner: p.owner.clone(),
+            vars: p.vars.iter().map(|v| v.name.clone()).collect(),
+            items: p
+                .items
+                .iter()
+                .map(|i| super::text::item(i, &name))
+                .collect(),
+        };
+        STATS.with(|s| *s.borrow_mut().misses.entry(m).or_default() += 1);
+    }
+
     /// Counts a call of a stage with no time of its own, unsatisfiable
     /// (missed) or not.
     pub(crate) fn mark(stage: &'static str, unsat: bool) {
@@ -101,10 +137,89 @@ mod imp {
 }
 
 #[cfg(feature = "stats")]
-pub use imp::{Entry, Stats, reset, take};
+pub use imp::{Entry, Miss, Stats, reset, take};
 
 #[cfg(feature = "stats")]
-pub(crate) use imp::{Timer, add, mark};
+pub(crate) use imp::{Timer, add, mark, plan_missed};
+
+/// The IR as short text, for [`Miss`]: variables by name, constants with
+/// their type as a suffix (`4u32`).
+#[cfg(feature = "stats")]
+mod text {
+    use crate::ir::{BinOp, Expr, Item, UnOp, VarId};
+
+    pub(super) fn item(it: &Item, name: &dyn Fn(VarId) -> String) -> String {
+        let e = |x: &Expr| expr(x, name);
+        let items = |v: &[Item]| {
+            v.iter()
+                .map(|i| item(i, name))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        match it {
+            Item::Hard(x, _) => format!("{};", e(x)),
+            Item::Soft(x, _) => format!("soft({});", e(x)),
+            Item::Dist(x, ranges, _) => {
+                let rs: Vec<String> = ranges
+                    .iter()
+                    .map(|r| format!("{}..={} => {}", r.lo, r.hi, r.weight))
+                    .collect();
+                format!("dist!({}, {});", e(x), rs.join(", "))
+            }
+            Item::If(c, a, b) if b.is_empty() => format!("if {} {{ {} }}", e(c), items(a)),
+            Item::If(c, a, b) => format!("if {} {{ {} }} else {{ {} }}", e(c), items(a), items(b)),
+            Item::Each(passes, body) => {
+                format!("for ({} passes) {{ {} }}", passes.len(), items(body))
+            }
+        }
+    }
+
+    fn expr(e: &Expr, name: &dyn Fn(VarId) -> String) -> String {
+        let x = |e: &Expr| expr(e, name);
+        match e {
+            Expr::Const(v, ty) => format!("{v}{}{}", if ty.signed { "i" } else { "u" }, ty.width),
+            Expr::Var(id, _) => name(*id),
+            Expr::Un(UnOp::Neg, a, _) => format!("-{}", x(a)),
+            Expr::Un(UnOp::LNot, a, _) => format!("!{}", x(a)),
+            Expr::Un(UnOp::BitNot, a, _) => format!("bit_not({})", x(a)),
+            Expr::Un(UnOp::Cast, a, ty) => {
+                format!(
+                    "({} as {}{})",
+                    x(a),
+                    if ty.signed { "i" } else { "u" },
+                    ty.width
+                )
+            }
+            Expr::Bin(op, a, b, _) => {
+                let op = match op {
+                    BinOp::Add => "+",
+                    BinOp::Sub => "-",
+                    BinOp::Mul => "*",
+                    BinOp::Div => "/",
+                    BinOp::Rem => "%",
+                    BinOp::And => "&",
+                    BinOp::Or => "|",
+                    BinOp::Xor => "^",
+                    BinOp::Shl => "<<",
+                    BinOp::Shr => ">>",
+                    BinOp::Eq => "==",
+                    BinOp::Ne => "!=",
+                    BinOp::Lt => "<",
+                    BinOp::Le => "<=",
+                    BinOp::Gt => ">",
+                    BinOp::Ge => ">=",
+                    BinOp::LAnd => "&&",
+                    BinOp::LOr => "||",
+                };
+                format!("({} {op} {})", x(a), x(b))
+            }
+            Expr::Ite(c, a, b, _) => format!("if {} {{ {} }} else {{ {} }}", x(c), x(a), x(b)),
+            Expr::Skip => "_".to_string(),
+            Expr::Elem(k, _) => format!("elem{k}"),
+            Expr::Index => "index".to_string(),
+        }
+    }
+}
 
 #[cfg(not(feature = "stats"))]
 mod off {

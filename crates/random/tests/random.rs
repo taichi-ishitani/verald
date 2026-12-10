@@ -482,6 +482,276 @@ fn fixed_and_dynamic_arrays() {
     assert_eq!(x.list, vec![0, 10, 20, 30]);
 }
 
+#[randomize]
+#[derive(Default, Debug, Clone)]
+struct Lanes {
+    #[rand]
+    data: Vec<u8>,
+    #[rand]
+    strobe: Vec<u8>,
+    #[rand]
+    beats: Vec<Delay>,
+    #[rand]
+    limit: u8,
+}
+
+#[constraints]
+impl Lanes {
+    fn sizes() {
+        data.len() <= 8;
+        strobe.len() == data.len();
+        beats.len() <= 4;
+    }
+}
+
+#[test]
+fn loops_over_elements() {
+    set_seed(31);
+    let mut x = Lanes::default();
+    for _ in 0..20 {
+        randomize_with!(x, {
+            data.len() == 5;
+            for d in data {
+                d < 10;
+            }
+            for (d, s) in data.iter().zip(strobe.iter()) {
+                s == d + 1;
+            }
+            for (i, d) in data.iter().rev().enumerate() {
+                if i == 0 {
+                    d == 3;
+                }
+            }
+            for b in beats.iter() {
+                b.max == limit;
+            }
+            limit > 2;
+            beats.len() == 3;
+        })
+        .unwrap();
+        assert_eq!(x.data.len(), 5);
+        assert!(x.data.iter().all(|d| *d < 10), "{:?}", x.data);
+        assert!(x.data.iter().zip(&x.strobe).all(|(d, s)| *s == d + 1));
+        assert_eq!(x.data[4], 3, "the last, first reversed");
+        assert!(x.beats.iter().all(|b| b.max == x.limit && b.min <= b.max));
+    }
+    // The index as a value, in constraints and in `{ }`; a pattern of
+    // zip and enumerate.
+    randomize_with!(x, {
+        data.len() == 4;
+        for (i, d) in data.iter().enumerate() {
+            d == i * 2;
+        }
+        for (i, (s, d)) in strobe.iter().zip(data).enumerate() {
+            s == d + { i as u8 };
+        }
+    })
+    .unwrap();
+    assert_eq!(x.data, vec![0, 2, 4, 6]);
+    assert_eq!(x.strobe, vec![0, 3, 6, 9]);
+    // Another position, and a loop in the body: unrolled.
+    randomize_with!(x, {
+        data.len() == 4;
+        for (i, d) in data.iter().enumerate() {
+            if i + 1 < data.len() {
+                d < data[i + 1];
+            }
+            for s in strobe {
+                s == 1;
+            }
+        }
+    })
+    .unwrap();
+    assert!(x.data.windows(2).all(|w| w[0] < w[1]), "{:?}", x.data);
+    assert_eq!(x.strobe, vec![1; 4]);
+    // A loop under a random condition, and over an array the size phase
+    // does not know.
+    for _ in 0..20 {
+        randomize_with!(x, {
+            if limit > 5 {
+                for d in data {
+                    d == limit;
+                }
+            }
+        })
+        .unwrap();
+        if x.limit > 5 {
+            assert!(x.data.iter().all(|d| *d == x.limit), "{x:?}");
+        }
+    }
+}
+
+/// Which loops are built once, as templates (the `loop template` stage:
+/// its calls, and the loops unrolled after all as its `unsat`).
+#[cfg(feature = "stats")]
+#[test]
+fn loops_built_as_templates() {
+    use verald_random::stats;
+    set_seed(33);
+    let mut x = Lanes::default();
+    let mut templates = |f: &dyn Fn(&mut Lanes)| {
+        stats::reset();
+        f(&mut x);
+        let e = stats::take().get("loop template");
+        (e.calls, e.unsat)
+    };
+    let built = templates(&|x| {
+        randomize_with!(*x, {
+            data.len() == 3;
+            for (i, (d, s)) in data.iter().zip(strobe.iter()).enumerate() {
+                d < 10 + i;
+                s == d;
+            }
+            for b in beats {
+                b.max == limit;
+            }
+        })
+        .unwrap();
+    });
+    assert_eq!(built, (2, 0), "both loops are templates");
+    let unrolled = templates(&|x| {
+        randomize_with!(*x, {
+            data.len() == 3;
+            for (i, d) in data.iter().enumerate() {
+                if i + 1 < data.len() {
+                    d < data[i + 1];
+                }
+            }
+        })
+        .unwrap();
+    });
+    assert_eq!(unrolled, (1, 1), "another position unrolls the loop");
+    let rust_index = templates(&|x| {
+        randomize_with!(*x, {
+            data.len() == 3;
+            for (i, d) in data.iter().enumerate() {
+                d == { i as u8 };
+            }
+        })
+        .unwrap();
+    });
+    assert_eq!(rust_index, (0, 0), "an index in `{{ }}` unrolls it at once");
+}
+
+/// Which loops the solver solves element by element, by their template
+/// (the `loop elements` stage), and which it unrolls.
+#[cfg(feature = "stats")]
+#[test]
+fn independent_loops_are_solved_by_element() {
+    use verald_random::stats;
+    set_seed(34);
+    let mut x = Lanes::default();
+    let mut by_element = |f: &dyn Fn(&mut Lanes)| {
+        stats::reset();
+        f(&mut x);
+        stats::take().get("loop elements").calls
+    };
+    let n = by_element(&|x| {
+        randomize_with!(*x, {
+            data.len() == 3;
+            for (d, s) in data.iter().zip(strobe.iter()) {
+                d < s;
+            }
+            for b in beats {
+                b.max == 4;
+            }
+        })
+        .unwrap();
+    });
+    // `Delay`'s own constraints read `beats`' elements, outside the loop.
+    assert_eq!(n, 1, "the zipped loop by element");
+    let n = by_element(&|x| {
+        randomize_with!(*x, {
+            data.len() == 3;
+            for d in data {
+                d < limit;
+            }
+            for s in strobe {
+                s < 4;
+            }
+            strobe.sum() == 5;
+        })
+        .unwrap();
+    });
+    assert_eq!(
+        n, 0,
+        "a variable outside, an element read outside: unrolled"
+    );
+    assert!(x.data.iter().all(|d| *d < x.limit));
+    assert_eq!(x.strobe.iter().map(|s| *s as u32).sum::<u32>(), 5);
+}
+
+/// The problems for which the plan cache missed are kept, as text.
+#[cfg(feature = "stats")]
+#[test]
+fn plan_misses_are_kept() {
+    use verald_random::stats;
+    set_seed(36);
+    let mut x = Lanes::default();
+    stats::reset();
+    for k in [3u8, 3, 5] {
+        randomize_with!(x, {
+            data.len() == 0;
+            beats.len() == 0;
+            limit < { k };
+        })
+        .unwrap();
+    }
+    let st = stats::take();
+    let misses: Vec<_> = st
+        .plan_misses()
+        .into_iter()
+        // The elements phase's (the size phase's are kept too).
+        .filter(|(m, _)| m.vars == ["limit"])
+        .collect();
+    assert_eq!(misses.len(), 2, "one shape for each bound: {misses:?}");
+    assert!(misses.iter().all(|(m, n)| m.owner == "Lanes" && *n == 1));
+    assert!(
+        misses
+            .iter()
+            .any(|(m, _)| m.items.iter().any(|i| i == "(limit < 5u8);")),
+        "{misses:?}"
+    );
+}
+
+#[test]
+fn a_loop_without_a_solution_is_reported() {
+    set_seed(35);
+    let mut x = Lanes::default();
+    let e = randomize_with!(x, {
+        data.len() == 2;
+        for d in data {
+            d > 3;
+            d < 2;
+        }
+    })
+    .unwrap_err();
+    assert_eq!(e.kind(), RandErrorKind::Unsatisfiable);
+    assert!(e.report().contains("d < 2"), "{e}");
+}
+
+#[test]
+fn zipped_arrays_must_have_one_length() {
+    set_seed(32);
+    let mut x = Lanes::default();
+    x.constraint_off(Lanes::SIZES);
+    let e = randomize_with!(x, {
+        data.len() == 2;
+        strobe.len() == 3;
+        beats.len() == 0;
+        for (d, s) in data.iter().zip(strobe.iter()) {
+            d == s;
+        }
+    })
+    .unwrap_err();
+    assert_eq!(e.kind(), RandErrorKind::Invalid);
+    assert!(
+        e.report()
+            .contains("`data` (length 2) and `strobe` (length 3) are zipped"),
+        "{e}"
+    );
+}
+
 #[test]
 fn array_errors() {
     set_seed(9);

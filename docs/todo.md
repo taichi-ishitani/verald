@@ -100,6 +100,13 @@ From [random-design.md](random-design.md#deferred-items).
 - `randc`.
 - Multi-dimensional arrays (fixed-size only, if ever).
 - `randsequence`.
+- The values `solve_before` fixes in the size phase kept as given
+  variables instead of constants folded into the items, so that the
+  elements phase's plan does not change with them (weighed against the
+  folding they allow, such as an `if` decided while building).
+- Loops in the IR: loops over nested objects with constraints of their
+  own, loops reading the index as a value, made independent; the
+  user-facing forms in `random.md`.
 - Reusing the CNF across calls.
 - Choosing values: one by one for the variables tied to others without
   a `solve_before` when the draw all at once misses; ranges by SAT; the

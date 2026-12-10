@@ -229,6 +229,40 @@ impl Aligned {
     }
 }
 
+/// A pair of a span, tied to each other.
+#[randomize]
+#[derive(Clone, Debug, Default)]
+pub struct Span {
+    #[rand]
+    pub lo: u8,
+    #[rand]
+    pub hi: u8,
+}
+
+/// Spans, each constrained by a loop over the elements: the elements are
+/// independent, each a small problem of one shape.
+#[randomize]
+#[derive(Clone, Debug, Default)]
+pub struct Spans {
+    #[rand]
+    pub spans: Vec<Span>,
+}
+
+#[constraints]
+impl Spans {
+    fn size() {
+        spans.len() >= 1;
+        spans.len() <= 4;
+    }
+    fn order() {
+        for s in spans {
+            s.lo < 8;
+            s.hi < 8;
+            s.lo < s.hi;
+        }
+    }
+}
+
 /// A `Vec` of increasing elements: a size phase and an elements phase
 /// where the elements depend on each other.
 #[randomize]
@@ -490,11 +524,11 @@ impl AxiRequest {
             data.len() == 0;
             strobe.len() == 0;
         }
-        for i in 0..data.len() {
-            data[i] >> context.data_width == 0;
+        for d in data {
+            d >> context.data_width == 0;
         }
-        for i in 0..strobe.len() {
-            strobe[i] >> context.strobe_width == 0;
+        for s in strobe {
+            s >> context.strobe_width == 0;
         }
     }
     fn c_address_start_delay() {
@@ -507,8 +541,8 @@ impl AxiRequest {
         } else {
             write_data_delay.len() == 0;
         }
-        for i in 0..write_data_delay.len() {
-            delay(write_data_delay[i], context.write_data_delay);
+        for d in write_data_delay {
+            delay(d, context.write_data_delay);
         }
     }
     fn c_response_ready_delay() {
@@ -518,11 +552,11 @@ impl AxiRequest {
         } else {
             response_ready_delay.len() == burst_length;
         }
-        for i in 0..response_ready_delay.len() {
+        for d in response_ready_delay {
             if access_type == AccessType::Write {
-                delay(response_ready_delay[i], context.bready_delay);
+                delay(d, context.bready_delay);
             } else {
-                delay(response_ready_delay[i], context.rready_delay);
+                delay(d, context.rready_delay);
             }
         }
     }

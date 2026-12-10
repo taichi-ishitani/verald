@@ -131,7 +131,8 @@ The [walkthrough](docs/walkthrough.md) reads a whole testbench,
 ## Constrained random
 
 SystemVerilog's random model on plain Rust structs, solved with a SAT
-solver: `#[rand]` fields, constraints written as functions in Rust syntax,
+solver: `#[rand]` fields, constraints written as functions in Rust syntax
+(loops over arrays' elements included: `for (d, s) in data.iter().zip(strobe.iter())`),
 `randomize()` and `randomize_with!`, constraint sets, `randcase!` and
 `std_randomize!`. Constraints may read a configuration
 (`#[randomize(context = ..)]`). Within a testbench, seeds follow UVM's

@@ -65,7 +65,15 @@ pub enum Expr {
     /// A value not known in this phase (an element of a `Vec` while its
     /// size is being solved). An item containing it is dropped.
     Skip,
+    /// In a loop's body: the leaf `k` of the pass's element (see
+    /// `Item::Each`).
+    Elem(usize, Ty),
+    /// In a loop's body: the pass's index (`enumerate`'s), a `usize`.
+    Index,
 }
+
+/// The type of a loop's index: Rust's `usize`, taken as 64 bits.
+pub const INDEX_TY: Ty = Ty::unsigned(64);
 
 impl Expr {
     pub fn ty(&self) -> Ty {
@@ -73,6 +81,8 @@ impl Expr {
             Expr::Const(_, t) | Expr::Var(_, t) | Expr::Un(_, _, t) => *t,
             Expr::Bin(_, _, _, t) | Expr::Ite(_, _, _, t) => *t,
             Expr::Skip => Ty::BOOL,
+            Expr::Elem(_, t) => *t,
+            Expr::Index => INDEX_TY,
         }
     }
 
@@ -99,7 +109,7 @@ impl Expr {
     pub fn has_skip(&self) -> bool {
         match self {
             Expr::Skip => true,
-            Expr::Const(..) | Expr::Var(..) => false,
+            Expr::Const(..) | Expr::Var(..) | Expr::Elem(..) | Expr::Index => false,
             Expr::Un(_, a, _) => a.has_skip(),
             Expr::Bin(_, a, b, _) => a.has_skip() || b.has_skip(),
             Expr::Ite(c, a, b, _) => c.has_skip() || a.has_skip() || b.has_skip(),
@@ -110,7 +120,7 @@ impl Expr {
     /// non-zero constant.
     pub fn may_fail(&self) -> bool {
         match self {
-            Expr::Const(..) | Expr::Var(..) | Expr::Skip => false,
+            Expr::Const(..) | Expr::Var(..) | Expr::Skip | Expr::Elem(..) | Expr::Index => false,
             Expr::Un(_, a, _) => a.may_fail(),
             Expr::Bin(op, a, b, _) => {
                 let divisor = matches!(op, BinOp::Div | BinOp::Rem)
@@ -124,7 +134,7 @@ impl Expr {
     pub fn vars(&self, out: &mut Vec<VarId>) {
         match self {
             Expr::Var(v, _) => out.push(*v),
-            Expr::Const(..) | Expr::Skip => {}
+            Expr::Const(..) | Expr::Skip | Expr::Elem(..) | Expr::Index => {}
             Expr::Un(_, a, _) => a.vars(out),
             Expr::Bin(_, a, b, _) => {
                 a.vars(out);
@@ -135,6 +145,35 @@ impl Expr {
                 a.vars(out);
                 b.vars(out);
             }
+        }
+    }
+
+    /// Whether the expression reads a loop's pass (`Elem` or `Index`).
+    pub fn reads_pass(&self) -> bool {
+        match self {
+            Expr::Elem(..) | Expr::Index => true,
+            Expr::Const(..) | Expr::Var(..) | Expr::Skip => false,
+            Expr::Un(_, a, _) => a.reads_pass(),
+            Expr::Bin(_, a, b, _) => a.reads_pass() || b.reads_pass(),
+            Expr::Ite(c, a, b, _) => c.reads_pass() || a.reads_pass() || b.reads_pass(),
+        }
+    }
+
+    /// The expression for `pass`, in a loop's body: its leaves and index
+    /// in place of `Elem` and `Index`, folded again.
+    pub fn instantiate(&self, pass: &Pass) -> Expr {
+        match self {
+            Expr::Elem(k, ty) => Expr::Var(pass.leaves[*k], *ty),
+            Expr::Index => Expr::Const(BigInt::from(pass.index), INDEX_TY),
+            Expr::Const(..) | Expr::Var(..) | Expr::Skip => self.clone(),
+            Expr::Un(UnOp::Cast, a, ty) => Expr::cast(a.instantiate(pass), *ty),
+            Expr::Un(op, a, _) => Expr::un(*op, a.instantiate(pass)),
+            Expr::Bin(op, a, b, _) => Expr::bin(*op, a.instantiate(pass), b.instantiate(pass)),
+            Expr::Ite(c, a, b, _) => Expr::ite(
+                c.instantiate(pass),
+                a.instantiate(pass),
+                b.instantiate(pass),
+            ),
         }
     }
 
@@ -265,6 +304,7 @@ pub fn eval(e: &Expr, var: &dyn Fn(VarId) -> BigInt) -> Option<BigInt> {
         Expr::Const(v, _) => v.clone(),
         Expr::Var(id, _) => var(*id),
         Expr::Skip => BigInt::zero(),
+        Expr::Elem(..) | Expr::Index => unreachable!("a loop's body is evaluated by its passes"),
         Expr::Ite(c, a, b, ty) => {
             let v = if eval(c, var)?.is_zero() {
                 eval(b, var)?
@@ -394,6 +434,19 @@ pub enum Item {
     /// `expr` is in one of the ranges with a non-zero weight, and its
     /// value is picked by the weights where the other constraints allow.
     Dist(Expr, Vec<DistRange>, OriginId),
+    /// A loop over an array's elements (`for d in data`): `body` holds for
+    /// each pass, its `Expr::Elem(k)` read as the pass's leaf `k` and its
+    /// `Expr::Index` as the pass's index. See "Loops in the IR" in
+    /// `random-design.md`.
+    Each(Vec<Pass>, Vec<Item>),
+}
+
+/// A pass of a loop: its index and the variables of its element's leaves
+/// (the scalars of its element, of each array zipped, side by side).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Pass {
+    pub index: u64,
+    pub leaves: Vec<VarId>,
 }
 
 impl Item {
@@ -403,6 +456,39 @@ impl Item {
             Item::If(c, a, b) => {
                 c.has_skip() || a.iter().any(Item::has_skip) || b.iter().any(Item::has_skip)
             }
+            Item::Each(_, body) => body.iter().any(Item::has_skip),
         }
     }
+
+    /// The item for `pass`, where it is in a loop's body.
+    pub fn instantiate(&self, pass: &Pass) -> Item {
+        match self {
+            Item::Hard(e, o) => Item::Hard(e.instantiate(pass), *o),
+            Item::Soft(e, prio) => Item::Soft(e.instantiate(pass), *prio),
+            Item::Dist(e, ranges, o) => Item::Dist(e.instantiate(pass), ranges.clone(), *o),
+            Item::If(c, a, b) => Item::If(
+                c.instantiate(pass),
+                a.iter().map(|i| i.instantiate(pass)).collect(),
+                b.iter().map(|i| i.instantiate(pass)).collect(),
+            ),
+            Item::Each(..) => unreachable!("a loop's body holds no loop"),
+        }
+    }
+}
+
+/// `items` with each loop unrolled: its body for each pass.
+pub fn unroll(items: &[Item]) -> Vec<Item> {
+    let mut out = Vec::with_capacity(items.len());
+    for it in items {
+        match it {
+            Item::Each(passes, body) => {
+                for pass in passes {
+                    out.extend(body.iter().map(|i| i.instantiate(pass)));
+                }
+            }
+            Item::If(c, a, b) => out.push(Item::If(c.clone(), unroll(a), unroll(b))),
+            other => out.push(other.clone()),
+        }
+    }
+    out
 }
