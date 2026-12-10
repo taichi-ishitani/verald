@@ -71,6 +71,9 @@ struct SequencerArgs {
     request: Option<Type>,
     /// The configuration's field holding a `DefaultSequence`.
     default_sequence: Option<Ident>,
+    /// `default_build`: the `Component` generated too, its context the
+    /// fields.
+    default_build: bool,
 }
 
 struct AgentArgs {
@@ -78,7 +81,9 @@ struct AgentArgs {
     sequencer: Type,
     driver: Type,
     reactive: bool,
-    post_build: bool,
+    /// `default_build`: the `Component` generated too, the struct's own
+    /// fields at their defaults.
+    default_build: bool,
 }
 
 impl Parse for Args {
@@ -111,8 +116,11 @@ impl Parse for Args {
                     let mut response = None;
                     let mut request = None;
                     let mut default_sequence = None;
+                    let mut default_build = false;
                     list.parse_nested_meta(|nested| {
-                        if nested.path.is_ident("item") {
+                        if nested.path.is_ident("default_build") {
+                            default_build = true;
+                        } else if nested.path.is_ident("item") {
                             item = Some(nested.value()?.parse::<Type>()?);
                         } else if nested.path.is_ident("response") {
                             response = Some(nested.value()?.parse::<Type>()?);
@@ -122,8 +130,8 @@ impl Parse for Args {
                             default_sequence = Some(nested.value()?.parse::<Ident>()?);
                         } else {
                             return Err(nested.error(
-                                "expected `item = ..`, `response = ..`, `request = ..` \
-                                 or `default_sequence = ..`",
+                                "expected `item = ..`, `response = ..`, `request = ..`, \
+                                 `default_sequence = ..` or `default_build`",
                             ));
                         }
                         Ok(())
@@ -136,12 +144,13 @@ impl Parse for Args {
                         response,
                         request,
                         default_sequence,
+                        default_build,
                     });
                 }
                 Meta::List(list) if list.path.is_ident("agent") => {
                     let (mut monitor, mut sequencer, mut driver) = (None, None, None);
                     let mut reactive = false;
-                    let mut post_build = false;
+                    let mut default_build = false;
                     list.parse_nested_meta(|nested| {
                         if nested.path.is_ident("monitor") {
                             monitor = Some(nested.value()?.parse::<Type>()?);
@@ -151,12 +160,12 @@ impl Parse for Args {
                             driver = Some(nested.value()?.parse::<Type>()?);
                         } else if nested.path.is_ident("reactive") {
                             reactive = true;
-                        } else if nested.path.is_ident("post_build") {
-                            post_build = true;
+                        } else if nested.path.is_ident("default_build") {
+                            default_build = true;
                         } else {
                             return Err(nested.error(
                                 "expected `monitor = ..`, `sequencer = ..`, `driver = ..`, \
-                                 `reactive` or `post_build`",
+                                 `reactive` or `default_build`",
                             ));
                         }
                         Ok(())
@@ -172,7 +181,7 @@ impl Parse for Args {
                         sequencer: need(sequencer, "sequencer")?,
                         driver: need(driver, "driver")?,
                         reactive,
-                        post_build,
+                        default_build,
                     });
                 }
                 Meta::List(list) if list.path.is_ident("test") => {
@@ -289,6 +298,12 @@ fn on_struct(args: Args, mut item: ItemStruct) -> syn::Result<TokenStream2> {
         return Err(syn::Error::new(
             kind.span(),
             "`base` marks a base test: `#[component(test, base)]`",
+        ));
+    }
+    if kind == "sequencer" && args.sequencer.is_none() {
+        return Err(syn::Error::new(
+            kind.span(),
+            "a sequencer's struct takes its items: `#[component(sequencer(item = ..))]`",
         ));
     }
     let core = core();
@@ -452,11 +467,12 @@ fn port_impls(
     Ok(out)
 }
 
-/// An agent, whole: its parts, its `Component` (making the driver when
-/// active, the sequencer when active or asked for when passive, and the
-/// connections), and accessors. The struct's own fields start at their
-/// defaults; `post_build` calls the agent's `post_build(&mut self, scope)`
-/// to make more.
+/// An agent's parts and accessors: its fields `monitor`, `sequencer` and
+/// `driver`, its `context`, and `create_agent_components`, which makes the
+/// driver when active, the sequencer when active or asked for when passive,
+/// and the connections. Its `build` is the author's (`#[component(agent)]`
+/// on the impl), or with `default_build` generated: the parts and the
+/// struct's own fields at their defaults.
 fn agent_struct(
     mut item: ItemStruct,
     args: AgentArgs,
@@ -471,7 +487,7 @@ fn agent_struct(
         sequencer,
         driver,
         reactive,
-        post_build,
+        default_build,
     } = args;
     let Fields::Named(fields) = &mut item.fields else {
         return Err(syn::Error::new(
@@ -497,8 +513,8 @@ fn agent_struct(
         pub driver: #core::OptInstance<#driver>
     });
     fields.named.push(syn::parse_quote! {
-        #[doc(hidden)]
-        __verald_context: <#monitor as #core::Component>::Context
+        /// The agent's context, which its parts share.
+        context: <#monitor as #core::Component>::Context
     });
     let reactive_connect = reactive.then(|| {
         quote! {
@@ -510,21 +526,51 @@ fn agent_struct(
             }
         }
     });
-    let post_build = post_build.then(|| quote!(agent.post_build(scope)?;));
+    let component = default_build.then(|| {
+        quote! {
+            impl #core::Component for #name {
+                type Context = <#monitor as #core::Component>::Context;
+                const KIND: #core::Kind = #core::Kind::Agent;
+                const PASSIVE: bool = true;
+
+                fn build(
+                    scope: &#core::Scope,
+                    context: Self::Context,
+                ) -> ::core::result::Result<Self, #core::__private::TestError> {
+                    let (monitor, sequencer, driver) =
+                        Self::create_agent_components(scope, &context)?;
+                    ::core::result::Result::Ok(#name {
+                        #(#user: ::core::default::Default::default(),)*
+                        monitor,
+                        sequencer,
+                        driver,
+                        context,
+                    })
+                }
+            }
+        }
+    });
     Ok(quote! {
         #item
         #declared
         #extra
+        #component
 
-        impl #core::Component for #name {
-            type Context = <#monitor as #core::Component>::Context;
-            const KIND: #core::Kind = #core::Kind::Agent;
-            const PASSIVE: bool = true;
-
-            fn build(
+        impl #name {
+            /// Makes the agent's monitor, sequencer and driver from its
+            /// context, and connects them: the driver when active, the
+            /// sequencer when active or kept when passive.
+            #vis fn create_agent_components(
                 scope: &#core::Scope,
-                context: Self::Context,
-            ) -> ::core::result::Result<Self, #core::__private::TestError> {
+                context: &<#monitor as #core::Component>::Context,
+            ) -> ::core::result::Result<
+                (
+                    #core::Instance<#monitor>,
+                    #core::OptInstance<#sequencer>,
+                    #core::OptInstance<#driver>,
+                ),
+                #core::__private::TestError,
+            > {
                 use #core::__private::AgentContext as _;
                 let active = context.active();
                 let monitor = scope.create_instance::<#monitor>("monitor", context.clone())?;
@@ -543,20 +589,9 @@ fn agent_struct(
                     #core::DriverPort::seq_item_port(&mut **driver).connect(&sequencer.handle());
                 }
                 #reactive_connect
-                #[allow(unused_mut)]
-                let mut agent = #name {
-                    #(#user: ::core::default::Default::default(),)*
-                    monitor,
-                    sequencer,
-                    driver,
-                    __verald_context: context,
-                };
-                #post_build
-                ::core::result::Result::Ok(agent)
+                ::core::result::Result::Ok((monitor, sequencer, driver))
             }
-        }
 
-        impl #name {
             /// The sequencer's handle, for sequences to start on. Panics on a
             /// passive agent with no sequencer.
             #vis fn sequencer_handle(&self) -> #core::SequencerHandle<#sequencer> {
@@ -575,14 +610,21 @@ fn agent_struct(
 
             /// The agent's context, which its parts share.
             #vis fn context(&self) -> &<#monitor as #core::Component>::Context {
-                &self.__verald_context
+                &self.context
             }
         }
     })
 }
 
-/// A sequencer, whole: its core, `Sequencer`, and its `Component`, built
-/// from its fields (one field: that field; several: a tuple, in order).
+/// The hidden field of a sequencer: its core, and a reactive one's
+/// requests.
+const SEQUENCER_FIELD: &str = "__verald_sequencer";
+
+/// A sequencer: its core, `Sequencer`, and what its `Component` forwards to
+/// (`__verald_attach`, `__verald_default_task`, `__verald_unbound`). Its
+/// `build` is the author's (`#[component(sequencer)]` on the impl), or
+/// with `default_build` generated from its fields (one field: that field;
+/// several: a tuple, in order).
 fn sequencer_struct(
     mut item: ItemStruct,
     args: SequencerArgs,
@@ -591,11 +633,13 @@ fn sequencer_struct(
 ) -> syn::Result<TokenStream2> {
     let core = core();
     let name = item.ident.clone();
+    let hidden = format_ident!("{SEQUENCER_FIELD}");
     let SequencerArgs {
         item: req,
         response,
         request,
         default_sequence,
+        default_build,
     } = args;
     // The default sequence its configuration carries, read through its
     // `#[context]`.
@@ -615,40 +659,31 @@ fn sequencer_struct(
         ));
     };
     let user: Vec<Field> = fields.named.iter().cloned().collect();
+    // One field, so that an author's `build` needs one initializer, which
+    // `#[component(sequencer)]` on the impl adds.
+    let (hidden_ty, reactive) = match &request {
+        Some(request) => (
+            quote!((#core::__private::SequencerCore<#req, #rsp>, #core::AnalysisFifo<#request>)),
+            quote! {
+                impl #core::ReactiveSequencer for #name {
+                    type Request = #request;
+                    fn __requests(&self) -> &#core::AnalysisFifo<#request> {
+                        &self.#hidden.1
+                    }
+                }
+            },
+        ),
+        None => (
+            quote!((#core::__private::SequencerCore<#req, #rsp>,)),
+            quote!(),
+        ),
+    };
     fields.named.push(syn::parse_quote! {
         #[doc(hidden)]
-        __verald_sequencer: #core::__private::SequencerCore<#req, #rsp>
+        #hidden: #hidden_ty
     });
-    let (request_init, reactive) = match &request {
-        Some(request) => {
-            fields.named.push(syn::parse_quote! {
-                #[doc(hidden)]
-                __verald_requests: #core::AnalysisFifo<#request>
-            });
-            (
-                quote!(__verald_requests: #core::AnalysisFifo::new(),),
-                quote! {
-                    impl #core::ReactiveSequencer for #name {
-                        type Request = #request;
-                        fn __requests(&self) -> &#core::AnalysisFifo<#request> {
-                            &self.__verald_requests
-                        }
-                    }
-                },
-            )
-        }
-        None => (quote!(), quote!()),
-    };
     let idents: Vec<&Ident> = user.iter().map(|f| f.ident.as_ref().unwrap()).collect();
     let types: Vec<&Type> = user.iter().map(|f| &f.ty).collect();
-    let (context_ty, pattern) = match idents.len() {
-        0 => (quote!(()), quote!(())),
-        1 => {
-            let (t, i) = (types[0], idents[0]);
-            (quote!(#t), quote!(#i))
-        }
-        _ => (quote!((#(#types,)*)), quote!((#(#idents,)*))),
-    };
     let unbound = user.iter().filter_map(|f| {
         let ident = f.ident.as_ref().unwrap();
         let text = ident.to_string();
@@ -664,6 +699,36 @@ fn sequencer_struct(
             }
         })
     });
+    let component = default_build.then(|| {
+        let (context_ty, pattern) = match idents.len() {
+            0 => (quote!(()), quote!(())),
+            1 => {
+                let (t, i) = (types[0], idents[0]);
+                (quote!(#t), quote!(#i))
+            }
+            _ => (quote!((#(#types,)*)), quote!((#(#idents,)*))),
+        };
+        let forwards = sequencer_forwards();
+        quote! {
+            impl #core::Component for #name {
+                type Context = #context_ty;
+                const KIND: #core::Kind = #core::Kind::Sequencer;
+                const PASSIVE: bool = true;
+
+                fn build(
+                    _scope: &#core::Scope,
+                    #pattern: #context_ty,
+                ) -> ::core::result::Result<Self, #core::__private::TestError> {
+                    ::core::result::Result::Ok(#name {
+                        #(#idents,)*
+                        #hidden: ::core::default::Default::default(),
+                    })
+                }
+
+                #forwards
+            }
+        }
+    });
     Ok(quote! {
         #item
         #declared
@@ -675,45 +740,86 @@ fn sequencer_struct(
             type Item = #req;
             type Response = #rsp;
             fn __core(&self) -> &#core::__private::SequencerCore<#req, #rsp> {
-                &self.__verald_sequencer
+                &self.#hidden.0
             }
         }
 
-        impl #core::Component for #name {
-            type Context = #context_ty;
-            const KIND: #core::Kind = #core::Kind::Sequencer;
-            const PASSIVE: bool = true;
-
-            fn build(
-                _scope: &#core::Scope,
-                #pattern: #context_ty,
-            ) -> ::core::result::Result<Self, #core::__private::TestError> {
-                ::core::result::Result::Ok(#name {
-                    #(#idents,)*
-                    __verald_sequencer: ::core::default::Default::default(),
-                    #request_init
-                })
-            }
-
-            fn __attach(
+        impl #name {
+            #[doc(hidden)]
+            fn __verald_attach(
                 this: &::std::rc::Rc<::core::cell::RefCell<Self>>,
                 path: &::std::rc::Rc<str>,
             ) {
                 #core::__private::attach_sequencer(this, path, #default);
             }
 
-            fn __default_task(&mut self) -> ::core::option::Option<#core::__private::TaskFuture> {
-                self.__verald_sequencer.take_default()
+            #[doc(hidden)]
+            fn __verald_default_task(
+                &mut self,
+            ) -> ::core::option::Option<#core::__private::TaskFuture> {
+                self.#hidden.0.take_default()
             }
 
-            fn __unbound(&self) -> ::std::vec::Vec<&'static str> {
+            #[doc(hidden)]
+            fn __verald_unbound(&self) -> ::std::vec::Vec<&'static str> {
                 #[allow(unused_mut)]
                 let mut unbound = ::std::vec::Vec::new();
                 #(#unbound)*
                 unbound
             }
         }
+
+        #component
     })
+}
+
+/// A sequencer's `Component` methods that forward to what its struct's
+/// attribute generated.
+fn sequencer_forwards() -> TokenStream2 {
+    let core = core();
+    quote! {
+        fn __attach(
+            this: &::std::rc::Rc<::core::cell::RefCell<Self>>,
+            path: &::std::rc::Rc<str>,
+        ) {
+            Self::__verald_attach(this, path);
+        }
+
+        fn __default_task(&mut self) -> ::core::option::Option<#core::__private::TaskFuture> {
+            self.__verald_default_task()
+        }
+
+        fn __unbound(&self) -> ::std::vec::Vec<&'static str> {
+            self.__verald_unbound()
+        }
+    }
+}
+
+/// Adds the sequencer's hidden field to the struct expressions of its
+/// `build` that name it (`Self { .. }` or `Name { .. }`) and take no
+/// `..rest`.
+struct FillSequencer<'a> {
+    name: &'a Ident,
+}
+
+impl syn::visit_mut::VisitMut for FillSequencer<'_> {
+    fn visit_expr_struct_mut(&mut self, expr: &mut syn::ExprStruct) {
+        syn::visit_mut::visit_expr_struct_mut(self, expr);
+        let names_it = expr
+            .path
+            .segments
+            .last()
+            .is_some_and(|s| s.ident == "Self" || s.ident == *self.name);
+        if names_it && expr.rest.is_none() {
+            let hidden = format_ident!("{SEQUENCER_FIELD}");
+            if !expr.fields.empty_or_trailing() {
+                expr.fields.push_punct(Default::default());
+            }
+            expr.fields.push(syn::parse_quote! {
+                #hidden: ::core::default::Default::default()
+            });
+        }
+    }
 }
 
 /// A test made from a base test and scenarios: the base in a field, and a
@@ -894,10 +1000,11 @@ fn on_impl(args: Args, mut item: ItemImpl) -> syn::Result<TokenStream2> {
              `#[component(test(base = ..))]` goes on its struct only",
         ));
     }
-    if args.sequencer.is_some() {
+    if args.sequencer.is_some() || args.agent.is_some() {
         return Err(syn::Error::new(
             Span::call_site(),
-            "a sequencer is generated whole: `#[component(sequencer(..))]` goes on its struct only",
+            "the parts of a sequencer or an agent go on its struct: \
+             `#[component(sequencer)]` or `#[component(agent)]` on the impl",
         ));
     }
     let kind = args
@@ -907,6 +1014,14 @@ fn on_impl(args: Args, mut item: ItemImpl) -> syn::Result<TokenStream2> {
     let core = core();
     let self_ty = item.self_ty.clone();
     let has_run = has_fn(&item, "run");
+    // A sequencer is passive: sequences reach it during the run phase.
+    let sequencer = kind == "sequencer";
+    if sequencer && has_run {
+        return Err(syn::Error::new(
+            item.span(),
+            "a sequencer has no `run`: its sequences reach it during the run phase",
+        ));
+    }
     if args.passive && has_run {
         return Err(syn::Error::new(
             item.span(),
@@ -926,7 +1041,7 @@ fn on_impl(args: Args, mut item: ItemImpl) -> syn::Result<TokenStream2> {
              (a base test, which tests made from it give one, is `#[component(test, base)]`)",
         ));
     }
-    if !args.passive && !has_run && !args.base {
+    if !args.passive && !has_run && !args.base && !sequencer {
         return Err(syn::Error::new(
             item.self_ty.span(),
             format!("a component with no `run` is passive: write `#[component({kind}, passive)]`"),
@@ -962,7 +1077,31 @@ fn on_impl(args: Args, mut item: ItemImpl) -> syn::Result<TokenStream2> {
     } else {
         None
     };
-    let passive = args.passive;
+    // A sequencer's `build` is given its hidden field, and its `Component`
+    // the methods its struct's attribute generated.
+    if sequencer {
+        let Type::Path(path) = &*self_ty else {
+            return Err(syn::Error::new(
+                self_ty.span(),
+                "a sequencer is named by a path",
+            ));
+        };
+        let name = path.path.segments.last().expect("a path").ident.clone();
+        for impl_item in &mut item.items {
+            if let ImplItem::Fn(f) = impl_item
+                && f.sig.ident == "build"
+            {
+                syn::visit_mut::VisitMut::visit_block_mut(
+                    &mut FillSequencer { name: &name },
+                    &mut f.block,
+                );
+            }
+        }
+        let forwards = sequencer_forwards();
+        let forwards: ItemImpl = syn::parse_quote!(impl X { #forwards });
+        item.items.extend(forwards.items);
+    }
+    let passive = args.passive || sequencer;
     let message = format!("the kind on the impl (`{kind}`) differs from the one on the struct");
     let declared = quote!(<#self_ty as #core::__private::DeclaredKind>);
     let kind_check = quote! {

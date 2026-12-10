@@ -194,14 +194,14 @@ impl Component for BusMonitor {
     }
 }
 
-#[component(sequencer(item = BusItem))]
+#[component(sequencer(item = BusItem, default_build))]
 pub struct BusSequencer {
     #[context]
     context: BusContext,
 }
 
 /// The master agent, made from its parts.
-#[component(agent(monitor = BusMonitor, sequencer = BusSequencer, driver = BusDriver))]
+#[component(agent(monitor = BusMonitor, sequencer = BusSequencer, driver = BusDriver, default_build))]
 pub struct BusAgent {}
 
 /// What every bus sequence can do.

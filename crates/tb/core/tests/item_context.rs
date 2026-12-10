@@ -54,7 +54,7 @@ impl Longest {
     }
 }
 
-#[component(sequencer(item = Burst))]
+#[component(sequencer(item = Burst, default_build))]
 pub struct BurstSequencer {
     #[context]
     context: BusContext,

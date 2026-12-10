@@ -456,16 +456,17 @@ async fn run(&mut self, run_context: &mut RunContext) -> Result<(), TestError> {
 
 ### The sequencer and the agent
 
-A sequencer and an agent are generated whole from attributes:
+A sequencer and an agent are made from attributes; `default_build` asks
+for their `build` too, rather than writing one:
 
 ```rust
-#[component(sequencer(item = BusItem))]
+#[component(sequencer(item = BusItem, default_build))]
 pub struct BusSequencer {
     #[context]
     context: BusContext,
 }
 
-#[component(agent(monitor = BusMonitor, sequencer = BusSequencer, driver = BusDriver))]
+#[component(agent(monitor = BusMonitor, sequencer = BusSequencer, driver = BusDriver, default_build))]
 pub struct BusAgent {}
 ```
 

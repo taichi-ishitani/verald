@@ -37,8 +37,12 @@ pub(crate) fn core() -> TokenStream2 {
 /// also implements `HasContext` for a field marked `#[context]`; on the impl
 /// it sets the kind, checks that a test has a `run`, and with `passive`
 /// (`#[component(scoreboard, passive)]`) that the component has none.
-/// `#[component(sequencer(item = T))]` on a struct generates a whole
-/// sequencer (`response = R` for a response of another type).
+/// `#[component(sequencer(item = T))]` on a struct generates a sequencer
+/// (`response = R` for a response of another type), whose `impl Component`
+/// takes `#[component(sequencer)]`; `#[component(agent(monitor = M,
+/// sequencer = S, driver = D))]` generates an agent's parts and
+/// `create_agent_components`. `default_build` in either generates the
+/// `Component` too.
 #[proc_macro_attribute]
 pub fn component(attr: TokenStream, item: TokenStream) -> TokenStream {
     expand(component::component(attr.into(), item.into()))

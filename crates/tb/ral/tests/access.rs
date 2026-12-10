@@ -39,7 +39,7 @@ fn poke(addr: u64, bytes: &[u8]) {
     });
 }
 
-#[component(sequencer(item = ()))]
+#[component(sequencer(item = (), default_build))]
 struct BusSequencer {}
 
 /// A 16-bit bus: a beat of 2 bytes per edge; an access at 0x1030 gets an

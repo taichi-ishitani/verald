@@ -28,7 +28,7 @@ pub struct TxConfig {
 
 type TxContext = InstanceContext<TxConfig>;
 
-#[component(sequencer(item = u32, default_sequence = default_sequence))]
+#[component(sequencer(item = u32, default_sequence = default_sequence, default_build))]
 pub struct TxSequencer {
     #[context]
     context: TxContext,

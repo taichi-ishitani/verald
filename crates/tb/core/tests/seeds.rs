@@ -63,7 +63,7 @@ impl Component for Drawer {
     }
 }
 
-#[component(sequencer(item = Tx))]
+#[component(sequencer(item = Tx, default_build))]
 struct TxSequencer {}
 
 #[sequence(sequencer = TxSequencer)]

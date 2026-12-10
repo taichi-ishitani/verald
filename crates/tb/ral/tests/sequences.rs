@@ -101,7 +101,7 @@ pub struct SeqBlock {
     pub faulty: Faulty,
 }
 
-#[component(sequencer(item = ()))]
+#[component(sequencer(item = (), default_build))]
 struct BusSequencer {}
 
 /// An 8-bit bus: a beat of a byte per edge.

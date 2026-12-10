@@ -32,7 +32,7 @@ struct Config {
     offset: u32,
 }
 
-#[component(sequencer(item = Tx))]
+#[component(sequencer(item = Tx, default_build))]
 struct TxSequencer {
     #[context]
     context: InstanceContext<Config>,
@@ -128,7 +128,7 @@ impl Sequence for Reads {
     }
 }
 
-#[component(sequencer(item = ()))]
+#[component(sequencer(item = (), default_build))]
 struct Vseqr {
     a: SequencerHandle<TxSequencer>,
     b: SequencerHandle<TxSequencer>,

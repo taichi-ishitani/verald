@@ -89,7 +89,7 @@ impl Component for BusDriver {
 }
 
 /// The agent: monitor, sequencer and driver, made by mode and connected.
-#[component(agent(monitor = BusMonitor, sequencer = BusSequencer, driver = BusDriver))]
+#[component(agent(monitor = BusMonitor, sequencer = BusSequencer, driver = BusDriver, default_build))]
 pub struct BusAgent {}
 
 /// A test starts a sequence on the agent's sequencer.
