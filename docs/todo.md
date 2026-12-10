@@ -105,8 +105,7 @@ From [random-design.md](random-design.md#deferred-items).
   elements phase's plan does not change with them (weighed against the
   folding they allow, such as an `if` decided while building).
 - Loops in the IR: loops over nested objects with constraints of their
-  own, loops reading the index as a value, made independent; the
-  user-facing forms in `random.md`.
+  own, loops reading the index as a value, made independent.
 - Reusing the CNF across calls.
 - Choosing values: one by one for the variables tied to others without
   a `solve_before` when the draw all at once misses; ranges by SAT; the
@@ -118,7 +117,6 @@ From [random-design.md](random-design.md#deferred-items).
   values (a shift or a mask for a power of two), and the variable
   declared by an index into its values; after the general
   optimizations.
-- Splitting independent `Vec` elements.
 - Generic `#[randomize]` structs; a random index into an array of
   structs.
 - A `sequential` mode for very large arrays.

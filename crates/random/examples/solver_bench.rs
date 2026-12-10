@@ -18,8 +18,8 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use patterns::{
-    Aligned, Alone, Array, AxiConfig, AxiRequest, Div, Narrow, Pair, Req, ReqOrder, Sum, SumTied,
-    WideAlone, WideMask, WideTied,
+    Aligned, Alone, Array, AxiConfig, AxiRequest, Div, Narrow, Pair, Req, ReqOrder, Spans, Sum,
+    SumTied, WideAlone, WideMask, WideTied,
 };
 use verald_random::stats;
 
@@ -48,6 +48,7 @@ fn main() {
     case!("sum_tied", SumTied::default(), |o| o.randomize().unwrap());
     case!("pair", Pair::default(), |o| o.randomize().unwrap());
     case!("array", Array::default(), |o| o.randomize().unwrap());
+    case!("spans", Spans::default(), |o| o.randomize().unwrap());
     case!("aligned", Aligned::default(), |o| o.randomize().unwrap());
     case!("aligned_before", Aligned::default(), |o| o
         .randomize_size_first());

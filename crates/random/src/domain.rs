@@ -318,6 +318,144 @@ pub fn own_doms(p: &Problem, items: &[&Item], vars: &[VarId]) -> HashMap<VarId, 
     out
 }
 
+/// The rounds of `propagate`: a pair of items narrowing each other by one
+/// at a time (`a < b; b < a`) would go on for as many rounds as the
+/// values; stopping early narrows less, never wrongly.
+const PROPAGATE_ROUNDS: usize = 16;
+
+/// A linear comparison `sum(coef * var) + sum(coef * term) + konst <= 0`.
+struct LinLe {
+    vars: Vec<(VarId, BigInt)>,
+    terms: Vec<(BigInt, Expr)>,
+    konst: BigInt,
+}
+
+/// The linear comparisons of a condition that must hold: its comparisons
+/// (`==`, `<`, `<=`, `>`, `>=`) and those of its `&&`s, each as `<= 0`
+/// (`a < b` as `a - b + 1 <= 0`, `a == b` as two).
+fn lin_les(e: &Expr, out: &mut Vec<LinLe>) {
+    match e {
+        Expr::Bin(BinOp::LAnd, a, b, _) => {
+            lin_les(a, out);
+            lin_les(b, out);
+        }
+        Expr::Bin(op @ (BinOp::Eq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge), a, b, _) => {
+            let d = linear(a).sub(linear(b));
+            let one = BigInt::from(1);
+            let forms = match op {
+                BinOp::Le => vec![d],
+                BinOp::Lt => {
+                    let mut d = d;
+                    d.konst += &one;
+                    vec![d]
+                }
+                BinOp::Ge => vec![d.negated()],
+                BinOp::Gt => {
+                    let mut d = d.negated();
+                    d.konst += &one;
+                    vec![d]
+                }
+                _ => vec![d.clone(), d.negated()],
+            };
+            for d in forms {
+                out.push(LinLe {
+                    vars: d.vars.into_iter().map(|(id, (c, _))| (id, c)).collect(),
+                    terms: d.terms,
+                    konst: d.konst,
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Narrows the domains `doms` (the variables' own, as `own_doms` gives
+/// them) by the top-level hard items reading several variables: each
+/// linear comparison bounds each of its variables by the ranges of the
+/// rest (`a + b <= 10` bounds `a` by `10` less `b`'s least value), the
+/// terms that are not linear by their ranges, until the domains stay the
+/// same (or `PROPAGATE_ROUNDS`). Only values without a solution are
+/// dropped, so a draw from the domains is as uniform as before. A
+/// variable without a domain here (not drawn with the rest) bounds the
+/// others by its type's range and is not narrowed. See "Ranges
+/// propagated" in `random-design.md`.
+pub fn propagate(p: &Problem, items: &[&Item], doms: &mut HashMap<VarId, Dom>) {
+    let mut les = Vec::new();
+    for it in items {
+        if let Item::Hard(e, _) = it {
+            lin_les(e, &mut les);
+        }
+    }
+    // Those the domains on one variable alone do not hold already.
+    les.retain(|c| c.vars.len() + c.terms.len() >= 2 && !c.vars.is_empty());
+    if les.is_empty() {
+        return;
+    }
+    let hull = |doms: &HashMap<VarId, Dom>, id: VarId, ty: Ty| -> Option<(BigInt, BigInt)> {
+        match doms.get(&id) {
+            Some(d) => Some((d.first()?.0.clone(), d.last()?.1.clone())),
+            None => Some((ty.min(), ty.max())),
+        }
+    };
+    for _ in 0..PROPAGATE_ROUNDS {
+        let mut changed = false;
+        for c in &les {
+            // The least value of each part (`coef * x` over x's range).
+            let least = |lo: &BigInt, hi: &BigInt, k: &BigInt| {
+                if k.is_negative() { k * hi } else { k * lo }
+            };
+            let mut parts = Vec::with_capacity(c.vars.len());
+            for (id, k) in &c.vars {
+                let Some((lo, hi)) = hull(doms, *id, p.vars[*id].ty) else {
+                    return; // An empty domain: no solution to keep.
+                };
+                parts.push(least(&lo, &hi, k));
+            }
+            let mut rest = c.konst.clone();
+            let mut known = true;
+            for (k, t) in &c.terms {
+                let r = interval::range(t, &|id, ty| {
+                    hull(doms, id, ty).unwrap_or((ty.min(), ty.max()))
+                });
+                match r {
+                    Some((lo, hi)) => rest += least(&lo, &hi, k),
+                    None => {
+                        known = false;
+                        break;
+                    }
+                }
+            }
+            if !known {
+                continue;
+            }
+            let total: BigInt = parts.iter().sum::<BigInt>() + &rest;
+            for ((id, k), part) in c.vars.iter().zip(&parts) {
+                let Some(d) = doms.get_mut(id) else {
+                    continue;
+                };
+                // `k * x <= -(total - part)`.
+                let bound = -(&total - part);
+                let narrowed = if k.is_positive() {
+                    (d[0].0.clone(), floor_div(bound, k))
+                } else {
+                    (-floor_div(-bound, k), d[d.len() - 1].1.clone())
+                };
+                let next = meet(d, &vec![narrowed]);
+                if next != *d {
+                    *d = next;
+                    changed = true;
+                    if d.is_empty() {
+                        return;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
 /// The domain of variable `id` to draw a `solve_before` choice from,
 /// with the values `fixed` so far: its own domain (`own`, as `own_doms`
 /// gives it), narrowed by each top-level hard item read with the values

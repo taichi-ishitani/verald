@@ -2,7 +2,7 @@
 
 use num_bigint::BigInt;
 
-use super::domain::{before_dom, cond_dom, own_doms};
+use super::domain::{before_dom, cond_dom, own_doms, propagate};
 use super::interval::range;
 use super::ir::{BinOp, Expr, Item, Origin, UnOp, eval};
 use super::optimize::{compute_defs, optimize};
@@ -458,6 +458,94 @@ fn before_domains_hold_the_solutions() {
         points += (size == BigInt::from(1)) as usize;
     }
     assert!(narrowed > 250 && points > 100, "{narrowed} {points}");
+}
+
+#[test]
+fn propagated_domains_hold_the_solutions() {
+    // Every solution's values are in the domains narrowed by propagating
+    // the ranges through the linear comparisons, and they are narrowed.
+    let mut r = SplitMix64::new(0x9a0b);
+    let (mut narrowed, mut empty) = (0, 0);
+    for _ in 0..3000 {
+        let vars: Vec<Ty> = (0..3)
+            .map(|_| {
+                let w = 1 + r.below(4) as u32;
+                if r.below(2) == 0 {
+                    Ty::unsigned(w)
+                } else {
+                    Ty::signed(w.max(2))
+                }
+            })
+            .collect();
+        let mut items = Vec::new();
+        for _ in 0..1 + r.below(4) {
+            // A linear comparison of several variables, maybe with a term
+            // that is not linear or under `&&`; or any condition.
+            let e = if r.below(4) != 0 {
+                let lin = |r: &mut SplitMix64| {
+                    let mut a = Expr::konst(BigInt::from(r.below(9) as i64 - 4));
+                    for _ in 0..1 + r.below(2) {
+                        let id = r.below(3) as usize;
+                        let k = Expr::konst(BigInt::from(r.below(5) as i64 - 2));
+                        let x = Expr::bin(BinOp::Mul, Expr::Var(id, vars[id]), k);
+                        a = Expr::bin(BinOp::Add, a, x);
+                    }
+                    if r.below(4) == 0 {
+                        a = Expr::bin(BinOp::Add, a, random_expr(r, &vars, 1));
+                    }
+                    a
+                };
+                let ops = [BinOp::Eq, BinOp::Lt, BinOp::Le, BinOp::Gt, BinOp::Ge];
+                let op = ops[r.below(5) as usize];
+                let c = Expr::bin(op, lin(&mut r), lin(&mut r));
+                if r.below(4) == 0 {
+                    Expr::bin(BinOp::LAnd, c, random_expr(&mut r, &vars, 1))
+                } else {
+                    c
+                }
+            } else {
+                random_expr(&mut r, &vars, 2)
+            };
+            items.push(Item::Hard(e, 0));
+        }
+        let p = problem(&vars, items);
+        let all = |t: Ty| -> Vec<BigInt> {
+            let mut out = Vec::new();
+            let mut x = t.min();
+            while x <= t.max() {
+                out.push(x.clone());
+                x += 1;
+            }
+            out
+        };
+        let items: Vec<&Item> = p.items.iter().collect();
+        let own = own_doms(&p, &items, &[0, 1, 2]);
+        let mut doms = own.clone();
+        propagate(&p, &items, &mut doms);
+        let mut any = false;
+        for a in all(vars[0]) {
+            for b in all(vars[1]) {
+                for c in all(vars[2]) {
+                    let v = vec![a.clone(), b.clone(), c.clone()];
+                    if !check(&p, &v) {
+                        continue;
+                    }
+                    any = true;
+                    for (id, x) in v.iter().enumerate() {
+                        assert!(
+                            doms[&id].iter().any(|(lo, hi)| lo <= x && x <= hi),
+                            "{x} of v{id} left out of {:?}: {:?}",
+                            doms[&id],
+                            p.items
+                        );
+                    }
+                }
+            }
+        }
+        narrowed += (doms != own) as usize;
+        empty += (!any && doms.values().any(|d| d.is_empty())) as usize;
+    }
+    assert!(narrowed > 500 && empty > 50, "{narrowed} {empty}");
 }
 
 #[test]

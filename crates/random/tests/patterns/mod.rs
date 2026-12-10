@@ -256,9 +256,8 @@ impl Spans {
     }
     fn order() {
         for s in spans {
-            s.lo < 8;
-            s.hi < 8;
             s.lo < s.hi;
+            s.hi < 8;
         }
     }
 }

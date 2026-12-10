@@ -513,7 +513,8 @@ solved without optimizing it.
    **All at once** (before the SAT instance is built): without a
    `solve_before` or a `dist` left, the variables left are drawn
    together, each uniformly from its own domain (the top-level hard
-   items on it alone and an enum's variants), and every item is checked
+   items on it alone and an enum's variants, narrowed by the items tied
+   to others: see [Ranges propagated](#ranges-propagated)), and every item is checked
    by the evaluator, a `soft` one included; up to 32 tries, at a few
    microseconds each against hundreds for bit-blasting and solving. A
    draw that holds is the solution, uniform over the solutions in the
@@ -581,9 +582,48 @@ solved without optimizing it.
    random preferred polarity (batsat's user polarity) from the object's
    generator, which spreads the solutions; uniformity is not guaranteed.
 
-Planned refinements: the way values are chosen (below), and splitting
-`Vec` elements whose constraints refer only to themselves into
-independent sub-problems.
+Planned refinements: the way values are chosen (below). `Vec` elements
+whose constraints refer only to themselves are solved apart already,
+through loops over the elements (see [Loops in the IR](#loops-in-the-ir)).
+
+### Ranges propagated
+
+The variables tied to others are drawn from their own domains, which
+the items on each alone give (`hi < 8`); an item reading several
+(`lo < hi`) narrowed nothing, so that `lo < hi; hi < 8` of two `u8`s
+drew `lo` from 256 values, missed the draw all at once 63 times in 100,
+and fell to the SAT solver, whose values are not uniform. The items
+tied to others now narrow the domains too (`domain::propagate`, once
+per plan, in `Prep`):
+
+- **Which items:** the top-level hard comparisons (`==`, `<`, `<=`, `>`,
+  `>=`) and those under their `&&`s, made linear forms as the
+  definitions are (`linear.rs`: the terms gathered across the sides,
+  `2 * a + b <= a + 10` as `a + b - 10 <= 0`), each `<= 0` (`a < b` as
+  `a - b + 1 <= 0`, `==` as two).
+- **The rule:** each variable of a form is bounded by the least value of
+  the rest, each other variable over its domain's hull and each term
+  that is not linear (`len * size`) over its range by interval
+  arithmetic: `k * x <= -(least of the rest)`. A term is not narrowed
+  itself, and `!=`, `||`, bit operations and remainders narrow nothing.
+- **Until the domains stay the same**, at most 16 rounds: a pair
+  narrowing each other by one a round (`a < b; b < a`) would take as
+  many rounds as the values; stopping early narrows less, never wrongly.
+- **What reads them:** the draw all at once, the `solve_before`
+  choices (`before_dom` starts from them), the bits a variable is
+  declared with in the circuit, and the check of a `Vec` length's
+  limit. Only values without a solution are dropped (the arithmetic is
+  exact: `+`, `-` and `*` do not overflow), so the draws are as uniform
+  as before; `tests.rs` checks every solution of small random problems
+  is kept.
+- The form of the items was weighed against narrowing down an
+  expression's tree, from the condition to each operand (as HC4 does):
+  that one reads more operations backwards (shifts, divisions), but a
+  variable on both sides (`2 * a + b <= a + 10`) narrows by a little a
+  round there, and the forms were in place already.
+- `lo < hi; hi < 8` (the spans of the benchmark): 55 µs a run to 9 µs,
+  no SAT call; the other patterns stay as they were (their misses are
+  an increasing array's and a mask's, which ranges do not narrow).
 
 ### Choosing values (planned)
 
@@ -829,7 +869,8 @@ the call and committed only on success.
   were unsatisfiable); without it the recording compiles to nothing.
   `examples/solver_bench.rs` runs representative patterns (a narrow
   range alone and tied to another variable, a division by a variable,
-  an array of increasing elements, a bus request in each `solve_before`
+  an array of increasing elements, spans bounded on one side through
+  an order (`lo < hi; hi < 8`), a bus request in each `solve_before`
   order, data of 512 bits alone, tied and under a mask, an address
   aligned to a size, without an order and with the size first, and an
   AXI4 request with tvip-axi's constraints) and prints the
@@ -890,7 +931,13 @@ the call and committed only on success.
   [Bit-blasting](#bit-blasting)); what req_before1's circuit still costs
   (about 54 µs a run) is mostly batsat's adding of its clauses, three a
   gate
-- splitting independent `Vec` elements
+- loops made independent where they are not yet (see [Loops in the
+  IR](#loops-in-the-ir)): over nested objects with constraints of their
+  own, and reading the index as a value
+- the values `solve_before` fixes in the size phase kept as given
+  variables instead of constants folded into the items, so that the
+  elements phase's plan does not change with them (weighed against the
+  folding they allow, such as an `if` decided while building)
 - generic `#[randomize]` structs; a random index into an array of structs
 - a `sequential` mode for very large arrays (see the decisions below)
 - `#[rand_fn]` on a trait's methods (its struct put beside the trait)

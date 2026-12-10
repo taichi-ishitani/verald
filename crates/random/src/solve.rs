@@ -439,9 +439,20 @@ impl Prep {
             .filter(|v| !alone_ids.contains(v))
             .collect();
         let rest_items: Vec<&Item> = rest.iter().map(|i| &items[*i]).collect();
-        let own = domain::own_doms(p, &rest_items, &rest_used);
+        let mut own = domain::own_doms(p, &rest_items, &rest_used);
         let bounds = if narrow() {
-            optimize::bounds(p, rest_items.iter().copied())
+            domain::propagate(p, &rest_items, &mut own);
+            let mut bounds = optimize::bounds(p, rest_items.iter().copied());
+            // The bits beyond the propagated ranges are constants too.
+            for (id, d) in &own {
+                if let (Some(f), Some(l)) = (d.first(), d.last()) {
+                    let ty = p.vars[*id].ty;
+                    let b = bounds.entry(*id).or_insert((ty.min(), ty.max()));
+                    b.0 = b.0.clone().max(f.0.clone());
+                    b.1 = b.1.clone().min(l.1.clone());
+                }
+            }
+            bounds
         } else {
             HashMap::default()
         };
