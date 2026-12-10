@@ -316,6 +316,33 @@ fn full(ty: Ty) -> Dom {
 }
 
 /// Whether `e` is variable `id` itself, or a cast of it keeping every value.
+/// The variables `before_dom` may narrow by the hard condition `e`, the
+/// variables of `fixed` read as constants: the one left where one is, or
+/// a variable alone on a side of a comparison whose other side does not
+/// read it (`x < e`).
+pub(crate) fn narrowed_by(e: &Expr, fixed: &HashSet<VarId>, out: &mut Vec<VarId>) {
+    let mut vs = Vec::new();
+    e.vars(&mut vs);
+    vs.retain(|v| !fixed.contains(v));
+    vs.sort_unstable();
+    vs.dedup();
+    if let [v] = vs[..] {
+        out.push(v);
+        return;
+    }
+    if let Expr::Bin(op, a, b, _) = e
+        && op.is_compare()
+    {
+        for (x, rest) in [(a, b), (b, a)] {
+            if let Some(&v) = vs.iter().find(|v| is_var(x, **v))
+                && !reads_var(rest, v)
+            {
+                out.push(v);
+            }
+        }
+    }
+}
+
 fn is_var(e: &Expr, id: VarId) -> bool {
     match e {
         Expr::Var(v, _) => *v == id,
@@ -790,9 +817,9 @@ pub fn propagate(p: &Problem, items: &[&Item], doms: &mut HashMap<VarId, Dom>) {
 /// it), or compares `id` with an expression not reading it (`id == e`,
 /// `id < e`, ...), whose range bounds `id`, the other variables in the
 /// hulls of their own domains (`others`).
-pub fn before_dom(
+pub fn before_dom<'a>(
     p: &Problem,
-    items: &[&Item],
+    items: impl IntoIterator<Item = &'a Item>,
     id: VarId,
     own: &Dom,
     others: &HashMap<VarId, Dom>,
@@ -801,26 +828,77 @@ pub fn before_dom(
     let ty = p.vars[id].ty;
     let whole = full(ty);
     let mut dom = own.clone();
+    before_dom_items(items, id, ty, &whole, others, fixed, &mut dom);
+    dom
+}
+
+/// Narrows `dom` by the hard items of `items` on `id`, given the values
+/// `fixed`: an `if` whose condition they decide narrows it by the branch
+/// taken (a value chosen first, as a command, picks the branch).
+fn before_dom_items<'a>(
+    items: impl IntoIterator<Item = &'a Item>,
+    id: VarId,
+    ty: Ty,
+    whole: &Dom,
+    others: &HashMap<VarId, Dom>,
+    fixed: &HashMap<VarId, BigInt>,
+    dom: &mut Dom,
+) {
     for it in items {
-        let Item::Hard(e, _) = it else {
-            continue;
-        };
-        if !reads_var(e, id) {
-            continue;
-        }
-        let e = fix(e, fixed);
-        let mut vs = Vec::new();
-        e.vars(&mut vs);
-        let d = if vs.iter().all(|v| *v == id) {
-            cond_dom(&e, id, &whole)
-        } else {
-            compare_range(&e, id, others, ty, &whole)
-        };
-        if let Some(d) = d {
-            dom = meet(&dom, &d);
+        match it {
+            Item::Hard(e, _) => {
+                if !reads_var(e, id) {
+                    continue;
+                }
+                let e = fix(e, fixed);
+                let mut vs = Vec::new();
+                e.vars(&mut vs);
+                let d = if vs.iter().all(|v| *v == id) {
+                    cond_dom(&e, id, whole)
+                } else {
+                    compare_range(&e, id, others, ty, whole)
+                };
+                if let Some(d) = d {
+                    *dom = meet(dom, &d);
+                }
+            }
+            Item::If(c, a, b) => {
+                if !a.iter().chain(b).any(|i| hard_reads(i, id)) {
+                    continue;
+                }
+                // Folded to a constant only where it has a value (one
+                // without takes `else`, left undecided here).
+                if let Some(v) = fix(c, fixed).as_const() {
+                    let branch = if v.is_zero() { b } else { a };
+                    before_dom_items(branch, id, ty, whole, others, fixed, dom);
+                }
+            }
+            _ => {}
         }
     }
-    dom
+}
+
+/// The variables the hard items of `it` read (in an `if`'s branches too,
+/// not its condition), into `out`: those `before_dom` may narrow by it.
+pub(crate) fn hard_vars(it: &Item, out: &mut Vec<VarId>) {
+    match it {
+        Item::Hard(e, _) => e.vars(out),
+        Item::If(_, a, b) => {
+            for i in a.iter().chain(b) {
+                hard_vars(i, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether a hard item of `it` (in an `if`'s branches too) reads `id`.
+fn hard_reads(it: &Item, id: VarId) -> bool {
+    match it {
+        Item::Hard(e, _) => reads_var(e, id),
+        Item::If(_, a, b) => a.iter().chain(b).any(|i| hard_reads(i, id)),
+        _ => false,
+    }
 }
 
 /// The values of `id` (of `whole`) that `id op e` allows, `e` not reading

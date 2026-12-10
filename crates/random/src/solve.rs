@@ -430,6 +430,25 @@ struct Prep {
     /// The ranges the items on each alone give them, for the bits they
     /// are declared with.
     bounds: HashMap<VarId, (BigInt, BigInt)>,
+    /// The variables of `rest_used` whose domains the `solve_before`
+    /// choices may narrow: read by a hard item reading a first side, or
+    /// under an `if` whose condition reads one (see `draw_before`).
+    tied_first: HashSet<VarId>,
+    /// For each variable, the items of `rest` (their positions there)
+    /// with a hard item reading it, an `if`'s branches included: those
+    /// `domain::before_dom` reads.
+    hard_on: HashMap<VarId, Vec<usize>>,
+}
+
+impl Prep {
+    /// The items of `items` (`rest`'s) `domain::before_dom` reads for `id`.
+    fn on<'a>(&'a self, items: &'a [&'a Item], id: VarId) -> impl Iterator<Item = &'a Item> + 'a {
+        self.hard_on
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .map(move |i| items[*i])
+    }
 }
 
 impl Prep {
@@ -487,12 +506,33 @@ impl Prep {
         } else {
             HashMap::default()
         };
+        let firsts: HashSet<VarId> = p.before.iter().flatten().copied().collect();
+        let mut tied_first = HashSet::default();
+        if !firsts.is_empty() {
+            for it in &rest_items {
+                tied_to(it, &firsts, false, &mut tied_first);
+            }
+        }
+        let mut hard_on: HashMap<VarId, Vec<usize>> = HashMap::default();
+        if !firsts.is_empty() {
+            for (i, it) in rest_items.iter().enumerate() {
+                let mut vs = Vec::new();
+                domain::hard_vars(it, &mut vs);
+                vs.sort_unstable();
+                vs.dedup();
+                for v in vs {
+                    hard_on.entry(v).or_default().push(i);
+                }
+            }
+        }
         Prep {
             alone,
             rest,
             rest_used,
             own,
             bounds,
+            tied_first,
+            hard_on,
         }
     }
 }
@@ -651,7 +691,16 @@ fn solve_items(
     // stages below keep.
     if p.before.is_empty() && !items.iter().any(|it| has_dist(it)) && !sat_only() {
         let t = Timer::start();
-        let drawn = draw_joint(p, &items, &prep.rest_used, &prep.own, &mut values, rng);
+        let none = HashMap::default();
+        let drawn = draw_joint(
+            p,
+            &items,
+            &prep.rest_used,
+            &prep.own,
+            &none,
+            &mut values,
+            rng,
+        );
         t.stop("joint");
         stats::mark("joint drawn", !drawn);
         if drawn {
@@ -799,7 +848,7 @@ fn solve_items(
             }
             let v = &p.vars[id];
             let dom = match own.get(&id) {
-                Some(d) => domain::before_dom(p, &items, id, d, own, &fixed_map),
+                Some(d) => domain::before_dom(p, prep.on(&items, id), id, d, own, &fixed_map),
                 None => domain::Dom::default(),
             };
             // The choice drawn before the SAT solver, while the variables
@@ -866,7 +915,8 @@ fn solve_items(
             values[*id] = v.clone();
         }
         let t = Timer::start();
-        let drawn = draw_joint(p, &items, &rest, &prep.own, &mut values, rng);
+        let none = HashMap::default();
+        let drawn = draw_joint(p, &items, &rest, &prep.own, &none, &mut values, rng);
         t.stop("joint after");
         stats::mark("joint after drawn", !drawn);
         if drawn {
@@ -946,7 +996,7 @@ fn draw_before(
                 continue;
             }
             let d = own.get(&id)?;
-            let dom = domain::before_dom(p, items, id, d, own, &fixed);
+            let dom = domain::before_dom(p, prep.on(items, id), id, d, own, &fixed);
             if dom.is_empty() {
                 return None;
             }
@@ -976,7 +1026,49 @@ fn draw_before(
     for (id, v) in pre.iter() {
         values[*id] = v.clone();
     }
-    Some(draw_joint(p, items, &rest, own, values, rng))
+    // The rest's domains given the choices (an item reading one, an `if`
+    // they decide narrowing them by its branch taken), for those the
+    // choices may narrow.
+    let over: HashMap<VarId, domain::Dom> = rest
+        .iter()
+        .filter(|id| prep.tied_first.contains(id))
+        .map(|id| {
+            let d = &own[id];
+            (
+                *id,
+                domain::before_dom(p, prep.on(items, *id), *id, d, own, &fixed),
+            )
+        })
+        .collect();
+    Some(draw_joint(p, items, &rest, own, &over, values, rng))
+}
+
+/// The variables the hard items of `it` reading a variable of `firsts`,
+/// or under an `if` (`under`) whose condition reads one, may narrow with
+/// those as constants (`domain::narrowed_by`), into `out`: those the
+/// `solve_before` choices may narrow (`domain::before_dom`).
+fn tied_to(it: &Item, firsts: &HashSet<VarId>, under: bool, out: &mut HashSet<VarId>) {
+    match it {
+        Item::Hard(e, _) => {
+            let mut vs = Vec::new();
+            e.vars(&mut vs);
+            if under || vs.iter().any(|v| firsts.contains(v)) {
+                let mut narrowed = Vec::new();
+                domain::narrowed_by(e, firsts, &mut narrowed);
+                out.extend(narrowed);
+            }
+        }
+        Item::If(c, a, b) => {
+            let mut vs = Vec::new();
+            c.vars(&mut vs);
+            let under = under || vs.iter().any(|v| firsts.contains(v));
+            for i in a.iter().chain(b) {
+                tied_to(i, firsts, under, out);
+            }
+        }
+        Item::Soft(..) | Item::Dist(..) => {}
+        Item::Each(..) => unreachable!("loops are unrolled before solving"),
+    }
 }
 
 /// What a check of the first sides' choices by a circuit with them as
@@ -1036,7 +1128,7 @@ fn solve_fixed(
                     let Some(d) = own.get(id) else {
                         return Ok(None);
                     };
-                    let dom = domain::before_dom(p, items, *id, d, own, &before);
+                    let dom = domain::before_dom(p, prep.on(items, *id), *id, d, own, &before);
                     if dom.is_empty() {
                         return Ok(None);
                     }
@@ -1056,7 +1148,8 @@ fn solve_fixed(
                             let Some(d) = own.get(id) else {
                                 return Ok(None);
                             };
-                            let dom = domain::before_dom(p, items, *id, d, own, &before);
+                            let dom =
+                                domain::before_dom(p, prep.on(items, *id), *id, d, own, &before);
                             if dom.is_empty() {
                                 return Ok(None);
                             }
@@ -1180,8 +1273,9 @@ fn encode_items(
     (hard, soft, dists)
 }
 
-/// Draws the variables `ids` all at once, each uniformly from its own
-/// domain (`domain::own_doms`), and checks every item by the evaluator,
+/// Draws the variables `ids` all at once, each uniformly from its domain
+/// in `over` or else its own (`doms`, as `domain::own_doms` gives them),
+/// and checks every item by the evaluator,
 /// `soft` ones included, up to `JOINT_TRIES` times; whether a draw held.
 /// A draw that holds is uniform over the solutions in the box of the
 /// domains (those keeping every `soft`). Not tried where a length's own
@@ -1191,20 +1285,22 @@ fn draw_joint(
     items: &[&Item],
     ids: &[VarId],
     doms: &HashMap<VarId, domain::Dom>,
+    over: &HashMap<VarId, domain::Dom>,
     values: &mut [BigInt],
     rng: &mut SplitMix64,
 ) -> bool {
-    if ids.iter().any(|id| doms[id].is_empty()) {
+    let dom = |id: &VarId| over.get(id).unwrap_or(&doms[id]);
+    if ids.iter().any(|id| dom(id).is_empty()) {
         return false;
     }
     for (id, limit, _) in &p.bounded {
-        if ids.contains(id) && doms[id].last().is_some_and(|(_, hi)| hi > limit) {
+        if ids.contains(id) && dom(id).last().is_some_and(|(_, hi)| hi > limit) {
             return false;
         }
     }
     for _ in 0..JOINT_TRIES {
         for id in ids {
-            values[*id] = domain::pick(&doms[id], rng);
+            values[*id] = domain::pick(dom(id), rng);
         }
         let var = |v: VarId| values[v].clone();
         if items.iter().all(|it| holds(it, &var, true)) {

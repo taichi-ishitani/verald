@@ -556,7 +556,9 @@ solved without optimizing it.
    **`solve_before` before the SAT instance** (no `dist` left): the
    first sides not alone are drawn in order, each from its range
    (`domain::before_dom`, given those drawn before it), then the rest
-   all at once, those drawn read as constants. A draw that holds is the
+   all at once, those drawn read as constants, each from its range given
+   the choices where they may narrow it (see [Choosing
+   values](#choosing-values-planned)), else its own. A draw that holds is the
    solution, and no SAT is run. Otherwise the choices are checked by a
    circuit with them as constants (`solve_fixed`): much smaller than the
    problem's with the choices assumed, since what reads them folds (a
@@ -827,7 +829,29 @@ plan keeps two layers apart:
         req_before1, `beats` is drawn in 1..=9 and no longer misses (its
         `solve_before` calls 3.4 to 1); in req_before2, `beats` is
         fixed by `addr` and `len` without a call (25 calls to 2, 650 µs
-        to 380 µs a run). Not done for the variables tied to others
+        to 380 µs a run).
+        **An `if` the choices decide** narrows the range by the branch
+        taken: its condition read with the values fixed, where it folds
+        to a constant (one without a value, a division by zero, is left
+        undecided), the hard items of that branch are read as the
+        top-level ones. A field one value of which a command's branch
+        gives (a request's beats, `if cmd == Atomic { beats == (len + 3)
+        / 4 }`) had been drawn from its own domain, missed, and fallen to
+        SAT after 8 tries. The rest are drawn from their ranges given the
+        choices too, where those may narrow them: the variables of a hard
+        item reading a first side, or under an `if` whose condition reads
+        one, that the item narrows with the first sides as constants (one
+        variable left, or one alone on a side of a comparison); others,
+        as an array's elements, keep their own domains, found once (each
+        variable's items are listed once per plan, `Prep::hard_on`). An
+        atomic's operation 0 for the other commands (`if atomic(cmd) {
+        op >> 4 == 0 } else { op == 0 }`) had been drawn from 2^32
+        values and missed the draw. Ranges keep every value with a
+        solution, so the draws stay uniform. bus_req (a request in
+        miniature of pzcorebus's master item, both forms): 706 µs a run to
+        24 µs, no SAT call, its length uniform (it was not: the SAT
+        solver gave 16 three times as often); aligned_before 12 µs to
+        7.5 µs; the other patterns as they were. Not done for the variables tied to others
         without a `solve_before` when the draw all at once misses (an
         array's increasing elements): a SAT call each would cost more
         than the model, which they still take.
@@ -953,7 +977,8 @@ the call and committed only on success.
   an order (`lo < hi; hi < 8`), a bus request in each `solve_before`
   order, data of 512 bits alone, tied and under a mask, an address
   aligned to a size, without an order and with the size first, a mask
-  chosen first for the data under it, an address aligned by a constant
+  chosen first for the data under it, a request whose fields `if`s on
+  its command chosen first decide, an address aligned by a constant
   remainder, a remainder of an odd modulus, bits fixed by masks, an
   aligned address tied to a length, and an AXI4 request with tvip-axi's
   constraints) and prints the
@@ -1008,6 +1033,8 @@ the call and committed only on success.
   index into its values (6 bits for the 64 powers of two of a `u64`);
   after the general optimizations, the same circuit with the size chosen
   first being solved by its value as a constant already
+- the ranges given the `solve_before` choices (an `if` they decide) for
+  the draw all at once after stage 6 too, as before the SAT instance
 - a lattice's fixed bits declared as constants in the circuit (with the
   bits of a variable's range), where its variable reaches the SAT
   solver; a stride by a variable (`addr % (1 << size) == 0`) without a

@@ -18,8 +18,8 @@ use verald_random::randomize_with;
 use std::collections::BTreeMap;
 
 use patterns::{
-    Aligned, Alone, Array, Cmd, Div, MaskFixed, MaskTied, ModConst, ModOdd, Narrow, Pair, Req,
-    ReqOrder, Spans, Sum, SumTied,
+    Aligned, Alone, Array, BusReq, Cmd, Div, MaskFixed, MaskTied, ModConst, ModOdd, Narrow, Op,
+    Pair, Req, ReqOrder, Spans, Sum, SumTied,
 };
 
 /// Counts of the values seen.
@@ -457,4 +457,43 @@ fn mask_tied_is_uniform() {
     }
     let all = (0..16u32).flat_map(|a| (1..=16u8).map(move |l| (a, l)));
     pairs.assert_uniform("(addr >> 12, len)", all);
+}
+
+#[test]
+fn bus_req_is_uniform() {
+    let mut o = BusReq::default();
+    o.srandom(1);
+    let mut op = Counts::default();
+    let mut length = Counts::default();
+    let mut atomic_op = Counts::default();
+    let mut code = Counts::default();
+    for _ in 0..4000 {
+        o.randomize().unwrap();
+        op.add(o.op);
+        let beats = match o.op {
+            Op::Message => 0,
+            Op::Atomic => o.length.div_ceil(4),
+            _ => o.length.div_ceil(2),
+        };
+        assert_eq!(o.beats, beats, "{o:?}");
+        assert_eq!(
+            o.data.len(),
+            if o.op == Op::Read { 0 } else { beats as usize }
+        );
+        match o.op {
+            Op::Atomic => atomic_op.add(o.atomic_op),
+            _ => assert_eq!(o.atomic_op, 0),
+        }
+        match o.op {
+            Op::Message => code.add(o.code),
+            _ => assert_eq!(o.code, 0),
+        }
+        if o.op != Op::Message {
+            length.add(o.length);
+        }
+    }
+    op.assert_uniform("op", [Op::Read, Op::Write, Op::Atomic, Op::Message]);
+    length.assert_uniform("length", 1..=16);
+    atomic_op.assert_uniform("atomic_op", 0..16);
+    code.assert_uniform("code", 0..256);
 }

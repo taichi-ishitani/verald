@@ -278,6 +278,77 @@ impl MaskTied {
     }
 }
 
+/// A bus request's kind: the fields' constraints branch on it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, RandEnum)]
+pub enum Op {
+    #[default]
+    Read,
+    Write,
+    Atomic,
+    Message,
+}
+
+/// A bus request whose fields `if`s on its kind decide (as pzcorebus's
+/// master item): the beats one value from the kind and the length, chosen
+/// after them; an atomic's operation and a message's code 0 for the other
+/// kinds; the data by the beats.
+#[randomize]
+#[derive(Clone, Debug, Default)]
+pub struct BusReq {
+    #[rand]
+    pub op: Op,
+    #[rand]
+    pub length: u32,
+    #[rand]
+    pub beats: u32,
+    #[rand]
+    pub atomic_op: u32,
+    #[rand]
+    pub code: u32,
+    #[rand]
+    pub data: Vec<u32>,
+}
+
+#[constraints]
+impl BusReq {
+    fn c() {
+        solve_before([op, length], [beats]);
+        solve_before([op, beats], [data]);
+        if op == Op::Message {
+            length == 0;
+        } else {
+            length >= 1;
+            length <= 16;
+        }
+        beats <= 16;
+        if op == Op::Message {
+            beats == 0;
+        } else if op == Op::Atomic {
+            beats == (length + 3) / 4;
+        } else {
+            beats == (length + 1) / 2;
+        }
+        if op == Op::Atomic {
+            atomic_op >> 4 == 0;
+        } else {
+            atomic_op == 0;
+        }
+        if op == Op::Message {
+            code >> 8 == 0;
+        } else {
+            code == 0;
+        }
+        if op == Op::Read {
+            data.len() == 0;
+        } else {
+            data.len() == beats;
+        }
+        for d in data {
+            d >> 16 == 0;
+        }
+    }
+}
+
 /// An address aligned to a transfer size (as AXI's `AxSIZE`), the size
 /// usually chosen first: the share of addresses allowed halves with each
 /// size.

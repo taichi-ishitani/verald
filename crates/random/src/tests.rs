@@ -411,7 +411,7 @@ fn before_domains_hold_the_solutions() {
     // Every value of a `solve_before` variable left a solution by the
     // values fixed so far is in the domain it is drawn from.
     let mut r = SplitMix64::new(0xbef0);
-    let (mut narrowed, mut points) = (0, 0);
+    let (mut narrowed, mut points, mut with_if) = (0, 0, 0);
     for _ in 0..3000 {
         let vars: Vec<Ty> = (0..3)
             .map(|_| {
@@ -440,6 +440,30 @@ fn before_domains_hold_the_solutions() {
                 random_expr(&mut r, &vars, 2)
             };
             items.push(Item::Hard(e, 0));
+        }
+        // An `if` on a variable, which the values fixed may decide: its
+        // branches' items narrow by the branch taken.
+        let mut ifs = 0;
+        if r.below(2) == 0 {
+            // A variable against one of its values, each branch bounding a
+            // variable by a value.
+            let value = |r: &mut SplitMix64, t: Ty| {
+                let span =
+                    num_traits::ToPrimitive::to_u64(&(t.max() - t.min() + 1u32)).unwrap_or(1);
+                Expr::konst_ty(t.min() + r.below(span), t)
+            };
+            let cv = r.below(3) as usize;
+            let c = Expr::bin(BinOp::Eq, Expr::Var(cv, vars[cv]), value(&mut r, vars[cv]));
+            let branch = |r: &mut SplitMix64| -> Vec<Item> {
+                let id = r.below(3) as usize;
+                let ops = [BinOp::Eq, BinOp::Le, BinOp::Ge];
+                let op = ops[r.below(3) as usize];
+                let e = Expr::bin(op, Expr::Var(id, vars[id]), value(r, vars[id]));
+                vec![Item::Hard(e, 0)]
+            };
+            let (a, b) = (branch(&mut r), branch(&mut r));
+            items.push(Item::If(c, a, b));
+            ifs += 1;
         }
         let p = problem(&vars, items);
         let all = |t: Ty| -> Vec<BigInt> {
@@ -474,7 +498,7 @@ fn before_domains_hold_the_solutions() {
             .collect();
         let items: Vec<&Item> = p.items.iter().collect();
         let own = own_doms(&p, &items, &[0, 1, 2]);
-        let dom = before_dom(&p, &items, id, &own[&id], &own, &fixed);
+        let dom = before_dom(&p, items.iter().copied(), id, &own[&id], &own, &fixed);
         let mut left: Vec<&BigInt> = sols
             .iter()
             .filter(|v| fixed.iter().all(|(f, x)| &v[*f] == x))
@@ -493,8 +517,22 @@ fn before_domains_hold_the_solutions() {
         let own_size: BigInt = own[&id].iter().map(|(lo, hi)| hi - lo + 1).sum();
         narrowed += (size < own_size) as usize;
         points += (size == BigInt::from(1)) as usize;
+        // Narrower than by the items but the `if`.
+        if ifs > 0 {
+            let plain: Vec<&Item> = items
+                .iter()
+                .copied()
+                .filter(|i| !matches!(i, Item::If(..)))
+                .collect();
+            let d = before_dom(&p, plain, id, &own[&id], &own, &fixed);
+            let plain_size: BigInt = d.iter().map(|(lo, hi)| hi - lo + 1).sum();
+            with_if += (size < plain_size) as usize;
+        }
     }
-    assert!(narrowed > 250 && points > 100, "{narrowed} {points}");
+    assert!(
+        narrowed > 250 && points > 100 && with_if > 50,
+        "{narrowed} {points} {with_if}"
+    );
 }
 
 #[test]
