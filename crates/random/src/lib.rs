@@ -46,7 +46,7 @@ mod solve;
 pub mod stats;
 mod value;
 
-use crate::hash::{HashMap, HashSet};
+use crate::hash::HashSet;
 use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::future::Future;
@@ -65,7 +65,7 @@ pub use verald_random_macros::{
     std_randomize, with,
 };
 
-use builder::{Builder, Operand, Phase, Solution};
+use builder::{Builder, Operand, PathId, Phase, Slot, Solution};
 use rng::SplitMix64;
 
 /// The name of a constraint block: `AluCmd::SMALL_MUL`.
@@ -140,10 +140,8 @@ impl RandError {
 
     fn header(p: &solve::Problem) -> String {
         let mut s = format!("randomize() failed: {}\n", p.owner);
-        let vars: Vec<&str> = p
-            .vars
-            .iter()
-            .map(|v| v.name.as_str())
+        let vars: Vec<String> = (0..p.vars.len())
+            .map(|id| p.var_name(id))
             .filter(|n| !n.is_empty())
             .collect();
         s += &format!("  rand variables: {}\n", vars.join(", "));
@@ -171,10 +169,11 @@ impl RandError {
             let Some(o) = p.origins.get(*o) else {
                 continue;
             };
-            if o.loc.is_empty() {
-                s += &format!("    {}: {}\n", o.block, o.text);
-            } else {
-                s += &format!("    {} ({}): {}\n", o.block, o.loc, o.text);
+            match o.loc {
+                None => s += &format!("    {}: {}\n", o.block, o.text),
+                Some((file, line)) => {
+                    s += &format!("    {} ({file}:{line}): {}\n", o.block, o.text)
+                }
             }
         }
         RandError {
@@ -624,9 +623,11 @@ tuple_constraints!(A, B, C, D, E, F);
 /// arrays and `Vec`s of them, and `#[randomize]` structs.
 pub trait RandField {
     #[doc(hidden)]
-    fn declare(&self, b: &mut Builder, path: &str, rand: bool, width: Option<u32>) -> Operand;
+    fn declare(&self, b: &mut Builder, path: PathId, rand: bool, width: Option<u32>) -> Operand;
+    /// Writes the solution back, visiting the random scalars and `Vec`
+    /// lengths in the order `declare` did.
     #[doc(hidden)]
-    fn write_back(&mut self, sol: &Solution, path: &str, rand: bool);
+    fn write_back(&mut self, sol: &Solution, rand: bool);
     #[doc(hidden)]
     fn pre(&mut self) {}
     #[doc(hidden)]
@@ -634,30 +635,33 @@ pub trait RandField {
 }
 
 impl<T: RandValue> RandField for T {
-    fn declare(&self, b: &mut Builder, path: &str, rand: bool, width: Option<u32>) -> Operand {
+    fn declare(&self, b: &mut Builder, path: PathId, rand: bool, width: Option<u32>) -> Operand {
         b.scalar(self, path, rand, width)
     }
 
-    fn write_back(&mut self, sol: &Solution, path: &str, rand: bool) {
-        if rand && let Some(v) = sol.value::<T>(path) {
+    fn write_back(&mut self, sol: &Solution, rand: bool) {
+        if rand && let Some(v) = sol.value::<T>() {
             *self = v;
         }
     }
 }
 
 impl<T: RandField, const N: usize> RandField for [T; N] {
-    fn declare(&self, b: &mut Builder, path: &str, rand: bool, width: Option<u32>) -> Operand {
+    fn declare(&self, b: &mut Builder, path: PathId, rand: bool, width: Option<u32>) -> Operand {
         Operand::Array(std::rc::Rc::new(
             self.iter()
                 .enumerate()
-                .map(|(i, e)| e.declare(b, &builder::elem(path, i), rand, width))
+                .map(|(i, e)| {
+                    let p = b.elem(path, i);
+                    e.declare(b, p, rand, width)
+                })
                 .collect(),
         ))
     }
 
-    fn write_back(&mut self, sol: &Solution, path: &str, rand: bool) {
-        for (i, e) in self.iter_mut().enumerate() {
-            e.write_back(sol, &builder::elem(path, i), rand);
+    fn write_back(&mut self, sol: &Solution, rand: bool) {
+        for e in self.iter_mut() {
+            e.write_back(sol, rand);
         }
     }
 
@@ -671,7 +675,7 @@ impl<T: RandField, const N: usize> RandField for [T; N] {
 }
 
 impl<T: RandField + Default> RandField for Vec<T> {
-    fn declare(&self, b: &mut Builder, path: &str, rand: bool, width: Option<u32>) -> Operand {
+    fn declare(&self, b: &mut Builder, path: PathId, rand: bool, width: Option<u32>) -> Operand {
         let (len, n) = b.list_len(path, self.len(), rand);
         let Some(n) = n else {
             return Operand::List {
@@ -681,14 +685,16 @@ impl<T: RandField + Default> RandField for Vec<T> {
             };
         };
         let mut elems = Vec::with_capacity(n);
+        b.elems_begin(rand);
         for i in 0..n {
-            let p = builder::elem(path, i);
+            let p = b.elem(path, i);
             let op = match self.get(i) {
-                Some(e) => e.declare(b, &p, rand, width),
-                None => T::default().declare(b, &p, rand, width),
+                Some(e) => e.declare(b, p, rand, width),
+                None => T::default().declare(b, p, rand, width),
             };
             elems.push(op);
         }
+        b.elems_end(rand);
         Operand::List {
             len,
             elems: std::rc::Rc::new(elems),
@@ -696,15 +702,15 @@ impl<T: RandField + Default> RandField for Vec<T> {
         }
     }
 
-    fn write_back(&mut self, sol: &Solution, path: &str, rand: bool) {
+    fn write_back(&mut self, sol: &Solution, rand: bool) {
         if !rand {
             return;
         }
-        if let Some(n) = sol.size(path) {
+        if let Some(n) = sol.size() {
             self.resize_with(n, T::default);
         }
-        for (i, e) in self.iter_mut().enumerate() {
-            e.write_back(sol, &builder::elem(path, i), rand);
+        for e in self.iter_mut() {
+            e.write_back(sol, rand);
         }
     }
 
@@ -728,10 +734,10 @@ pub trait RandStruct: Sized + 'static {
     fn __state(&self) -> &RandState<Self>;
     fn __state_mut(&mut self) -> &mut RandState<Self>;
     /// The fields as an operand: variables for random fields.
-    fn __fields(&self, b: &mut Builder, path: &str, rand: bool) -> Operand;
+    fn __fields(&self, b: &mut Builder, path: PathId, rand: bool) -> Operand;
     /// The type's constraints (by `#[constraints]`), if any.
     fn __type_blocks(&self, b: &mut Builder);
-    fn __write_back(&mut self, sol: &Solution, path: &str);
+    fn __write_back(&mut self, sol: &Solution);
     /// `pre_randomize` of this object and of its random nested objects.
     fn __pre(&mut self);
     fn __post(&mut self);
@@ -770,7 +776,12 @@ pub fn __constraints<T: RandStruct>(o: &T, b: &mut Builder, extra: Option<&dyn F
 
 /// The operand of a nested `#[randomize]` field, with its constraints.
 #[doc(hidden)]
-pub fn __declare_struct<T: RandStruct>(o: &T, b: &mut Builder, path: &str, rand: bool) -> Operand {
+pub fn __declare_struct<T: RandStruct>(
+    o: &T,
+    b: &mut Builder,
+    path: PathId,
+    rand: bool,
+) -> Operand {
     let op = o.__fields(b, path, rand);
     if rand {
         b.with_this(op.clone(), |b| __constraints(o, b, None));
@@ -818,30 +829,26 @@ fn solve_and_write<T: RandStruct>(
     let owner = short_name(T::NAME);
     let timeout = TIMEOUT.with(Cell::get);
 
-    let build =
-        |obj: &T, phase: Phase, sizes: HashMap<String, usize>, fixed: HashMap<String, BigInt>| {
-            let mut b = Builder::new(phase, sizes, context);
-            b.fix(fixed);
-            let root = obj.__fields(&mut b, "", true);
-            b.with_this(root, |b| {
-                __constraints(obj, b, extra);
-                if let Some(f) = inline {
-                    b.inline_block(|b| f(b));
-                }
-            });
-            let lens = b.lens.clone();
-            let by_path = b.by_path.clone();
-            b.finish(owner).map(|p| (p, lens, by_path))
-        };
+    let build = |obj: &T, phase: Phase, given: Option<Vec<Slot>>| {
+        let mut b = Builder::new(phase, given, context);
+        let root = b.root();
+        let root = obj.__fields(&mut b, root, true);
+        b.with_this(root, |b| {
+            __constraints(obj, b, extra);
+            if let Some(f) = inline {
+                b.inline_block(|b| f(b));
+            }
+        });
+        let lens = std::mem::take(&mut b.lens);
+        let slots = std::mem::take(&mut b.slots);
+        b.finish(owner).map(|p| (p, lens, slots))
+    };
 
     // Sizes first, if there are random `Vec`s; the first side of each
     // `solve_before` is fixed with them, so that the elements' constraints
     // read it as a constant.
-    let (p, lens, size_paths) = stats::time("ir size", || {
-        build(obj, Phase::Size, HashMap::default(), HashMap::default())
-    })?;
-    let mut sizes = HashMap::default();
-    let mut fixed = HashMap::default();
+    let (p, lens, size_slots) = stats::time("ir size", || build(obj, Phase::Size, None))?;
+    let mut given = None;
     if !lens.is_empty() {
         let mut p = p;
         let limit = BigInt::from(MAX_LEN);
@@ -850,30 +857,30 @@ fn solve_and_write<T: RandStruct>(
         }
         let seed = rng.next_u64();
         let values = solve::solve(&mut p, &mut rng, &mut || new_solver(seed), timeout)?;
-        for (path, id) in &lens {
-            let n = values[*id].clone();
-            sizes.insert(path.clone(), usize::try_from(n).unwrap_or(0));
-        }
+        // The lengths, and the scalars the elements phase reads as
+        // constants; the other scalars are left free.
         let first: HashSet<ir::VarId> = p.before.iter().flatten().copied().collect();
-        for (path, id) in &size_paths {
-            if first.contains(id) {
-                fixed.insert(path.clone(), values[*id].clone());
-            }
-        }
+        given = Some(
+            size_slots
+                .into_iter()
+                .map(|s| match s {
+                    Slot::Len(id) => Slot::Size(usize::try_from(&values[id]).unwrap_or(0)),
+                    Slot::Var(id) if first.contains(&id) => Slot::Value(values[id].clone()),
+                    s => s,
+                })
+                .collect(),
+        );
     }
 
-    let (mut p, _, by_path) = stats::time("ir elements", || {
-        build(obj, Phase::Elements, sizes.clone(), fixed.clone())
-    })?;
+    let (mut p, _, slots) = stats::time("ir elements", || build(obj, Phase::Elements, given))?;
     let seed = rng.next_u64();
     let values = solve::solve(&mut p, &mut rng, &mut || new_solver(seed), timeout)?;
     let sol = Solution {
         values,
-        by_path,
-        sizes,
-        fixed,
+        slots,
+        next: Cell::new(0),
     };
-    obj.__write_back(&sol, "");
+    obj.__write_back(&sol);
     obj.__state_mut().rng = Some(rng);
     obj.__post();
     Ok(())
@@ -1016,10 +1023,10 @@ pub fn __std_randomize(
     constraints: &dyn Fn(&mut Builder),
 ) -> Result<Solution, RandError> {
     let mut rng = SplitMix64::new(take_seed());
-    let mut b = Builder::new(Phase::Elements, HashMap::default(), None);
+    let mut b = Builder::new(Phase::Elements, None, None);
     let root = declare(&mut b);
     b.with_this(root, |b| b.inline_block(|b| constraints(b)));
-    let by_path = b.by_path.clone();
+    let slots = std::mem::take(&mut b.slots);
     let mut p = b.finish("std_randomize")?;
     let seed = rng.next_u64();
     let values = solve::solve(
@@ -1030,9 +1037,8 @@ pub fn __std_randomize(
     )?;
     Ok(Solution {
         values,
-        by_path,
-        sizes: HashMap::default(),
-        fixed: HashMap::default(),
+        slots,
+        next: Cell::new(0),
     })
 }
 
@@ -1068,8 +1074,8 @@ pub use rand_enum::__rand;
 pub mod __rt {
     pub use super::builder::{
         Builder, ConstArg, ConstParam, ConstraintItems, ConstraintStmt, InsideItem, InsideSource,
-        IntoOperand, Iter, Operand, PassVal, Probe, Solution, TcNone, TcProbe, TcReal, ViaField,
-        ViaOther, elem, has_field, join, value,
+        IntoOperand, Iter, Operand, PassVal, PathId, Probe, Solution, TcNone, TcProbe, TcReal,
+        ViaField, ViaOther, has_field, value,
     };
     pub use super::ir::{BinOp, UnOp};
     pub use super::value::{RandValue, Ty};

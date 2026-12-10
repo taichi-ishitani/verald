@@ -79,17 +79,16 @@ fn problem(vars: &[Ty], items: Vec<Item>) -> Problem {
         owner: "diff".to_string(),
         vars: vars
             .iter()
-            .enumerate()
-            .map(|(i, t)| VarInfo {
-                name: format!("v{i}"),
+            .map(|t| VarInfo {
+                path: Default::default(),
                 ty: *t,
                 domain: None,
             })
             .collect(),
         origins: vec![Origin {
-            block: "diff".to_string(),
-            loc: String::new(),
-            text: String::new(),
+            block: "diff".into(),
+            loc: None,
+            text: "".into(),
         }],
         items,
         ..Problem::default()
@@ -785,4 +784,23 @@ fn folding_keeps_divisors() {
     let zero = Expr::bin(BinOp::Mul, div, Expr::konst(BigInt::from(0)));
     let lin = super::linear::linear(&zero);
     assert_eq!(lin.terms.len(), 1, "{lin:?}");
+}
+
+#[test]
+fn types_hold_their_range() {
+    for width in [1u32, 2, 7, 8, 63, 64, 65, 128, 200] {
+        for signed in [false, true] {
+            let ty = Ty { width, signed };
+            let (min, max) = (ty.min(), ty.max());
+            for d in [-2i64, -1, 0, 1, 2] {
+                for v in [&min + d, &max + d, BigInt::from(d)] {
+                    let inside = min <= v && v <= max;
+                    assert_eq!(ty.holds(&v), inside, "{ty:?} {v}");
+                    if !inside {
+                        assert!(ty.holds(&ty.wrap(&v)), "{ty:?} {v}");
+                    }
+                }
+            }
+        }
+    }
 }

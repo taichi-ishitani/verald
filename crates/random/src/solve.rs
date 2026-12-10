@@ -8,6 +8,7 @@ use num_traits::Zero;
 
 use super::RandError;
 use super::blast::Blaster;
+use super::builder::{PathId, Paths};
 use super::domain::{self, item_vars};
 use super::ir::{BinOp, DistRange, Expr, Item, Origin, VarId, eval};
 use super::optimize::{self, optimize};
@@ -15,19 +16,40 @@ use super::rng::SplitMix64;
 use super::sat::{Lit, SatSolver, SolveResult};
 use super::stats::{self, Timer};
 use super::value::Ty;
+use std::rc::Rc;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// A variable: its type and values, and where it is declared (for the
+/// reports only: not compared nor hashed, so that a plan is found for the
+/// same problem of another object).
+#[derive(Clone, Debug)]
 pub struct VarInfo {
-    pub name: String,
+    pub path: PathId,
     pub ty: Ty,
     /// The values the variable may take (an enum's variants).
     pub domain: Option<Vec<BigInt>>,
+}
+
+impl PartialEq for VarInfo {
+    fn eq(&self, other: &Self) -> bool {
+        self.ty == other.ty && self.domain == other.domain
+    }
+}
+
+impl Eq for VarInfo {}
+
+impl std::hash::Hash for VarInfo {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        self.ty.hash(h);
+        self.domain.hash(h);
+    }
 }
 
 #[derive(Clone, Default)]
 pub struct Problem {
     pub owner: String,
     pub vars: Vec<VarInfo>,
+    /// The paths the variables are declared at.
+    pub paths: Rc<Paths>,
     pub items: Vec<Item>,
     pub origins: Vec<Origin>,
     /// `solve_before(a, b)`: the variables of `a` are fixed before those
@@ -40,6 +62,13 @@ pub struct Problem {
     /// Length variables that must not exceed a limit unless the
     /// constraints bound them: (variable, limit, path).
     pub bounded: Vec<(VarId, BigInt, String)>,
+}
+
+impl Problem {
+    /// The path variable `id` is declared at (`a.b[3]`).
+    pub fn var_name(&self, id: VarId) -> String {
+        self.paths.render(self.vars[id].path)
+    }
 }
 
 /// Retries for picking a value of a `solve_before` or `dist` variable.
@@ -191,6 +220,7 @@ fn solve_rest(
     }
     let rest = Problem {
         owner: p.owner.clone(),
+        paths: p.paths.clone(),
         vars: kept.iter().map(|&id| p.vars[id].clone()).collect(),
         items,
         before: p
@@ -315,6 +345,7 @@ fn solve_each(
     };
     let small = Problem {
         owner: p.owner.clone(),
+        paths: p.paths.clone(),
         vars: first.leaves.iter().map(|&id| p.vars[id].clone()).collect(),
         items: body.iter().map(elems_as_vars).collect(),
         ..Problem::default()

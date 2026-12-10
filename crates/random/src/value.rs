@@ -54,6 +54,9 @@ impl Ty {
     /// Wraps `v` into the range of this type, as a two's complement
     /// truncation.
     pub fn wrap(self, v: &BigInt) -> BigInt {
+        if self.holds(v) {
+            return v.clone();
+        }
         let modulus = BigInt::one() << self.width;
         let mut p = v % &modulus;
         if p.sign() == Sign::Minus {
@@ -63,6 +66,21 @@ impl Ty {
             p - modulus
         } else {
             p
+        }
+    }
+
+    /// Whether `v` is a value of this type, by its bits (without the
+    /// arithmetic of `min` and `max`).
+    pub fn holds(self, v: &BigInt) -> bool {
+        let mag = v.magnitude();
+        let w = u64::from(self.width);
+        match (self.signed, v.sign() == Sign::Minus) {
+            (false, neg) => !neg && mag.bits() <= w,
+            (true, false) => mag.bits() < w,
+            // Down to -2^(w-1).
+            (true, true) => {
+                mag.bits() < w || (mag.bits() == w && mag.trailing_zeros() == Some(w - 1))
+            }
         }
     }
 

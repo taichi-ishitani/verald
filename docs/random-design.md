@@ -448,6 +448,37 @@ and dropping expressions, domains, and the SAT solver. In wide_alone,
   operand (a struct's fields, an array's or a `Vec`'s elements) are
   shared now (`Rc`), so that reading one copies only it: the IR 2.1 ms
   to 0.44 ms, the run 3.6 ms to 1.9 ms.
+- **Building the IR** took 44 to 66% of the patterns solved without
+  SAT and 28% of axi4 (samply): text made for each item and field that
+  only a report reads, and trees looked through again. Now:
+  - **paths** are nodes of a tree in the builder (`Paths`, a field or an
+    element of its parent), rendered as text (`a.b[3]`) only by a report;
+    they had been formatted for every field and element, and kept in a
+    map by text for writing the solution back;
+  - **the solution is written back in the order declared**: the builder
+    records each random scalar and `Vec` length as it is declared (its
+    variable, its value fixed by the size phase, or its length), and
+    `write_back` reads them in the same order, as it visits the fields
+    as `declare` did (checked in debug builds); the elements phase reads
+    the size phase's lengths and fixed values the same way, those of a
+    `Vec` sized there not counted, which the size phase did not declare;
+  - **an item's origin** keeps its file, line and text as given by the
+    macro (`&'static str`) and its block's name shared, not formatted
+    and copied for each item;
+  - **`Skip`** is looked for in an expression only once an operand has
+    been skipped (in the size phase), not at each operation;
+  - **a constant in its type's range** is not wrapped (`Ty::holds`, by
+    its bits), in building and evaluating.
+
+  The IR of axi4 went from 132 µs to 57 µs a run (the run 438 µs to
+  330 µs), req's from 13.6 µs to 6.6 µs (25 µs to 17 µs), the patterns
+  solved without SAT by 20 to 35%. A variable's path is no longer part of
+  the plan cache's key (only reports read it), as written in [IR
+  caching](#ir-caching).
+  Caching the IR itself would take a restriction to the constraints (to
+  fields and literals, so that the inputs of building are known), which
+  would leave out what VIPs write: settings passed to constraint
+  functions, `if`s on state; the cost was cut where it was instead.
 - **The values' representation, tried and not taken:**
   - two forms, an `i128` inline and a boxed `BigInt` beyond: 6 to 12%
     off the narrow patterns, but 15 to 25% on the wide ones (a wide
@@ -990,6 +1021,12 @@ the call and committed only on success.
 - loops made independent where they are not yet (see [Loops in the
   IR](#loops-in-the-ir)): over nested objects with constraints of their
   own, and reading the index as a value
+- the IR cached where its inputs are all known: constraints reading only
+  fields, literals, settings passed in (`{ expr }`, `context.x`,
+  `#[constant]` parameters) and helper functions marked as pure (`const
+  fn`, which the compiler checks), keyed by those values, so that the
+  building is skipped (the other blocks built as now; checked against a
+  build in debug builds); see [Fixed costs](#fixed-costs)
 - the values `solve_before` fixes in the size phase kept as given
   variables instead of constants folded into the items, so that the
   elements phase's plan does not change with them (weighed against the

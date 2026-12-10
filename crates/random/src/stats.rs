@@ -104,10 +104,10 @@ mod imp {
 
     /// Notes a problem for which the plan cache missed.
     pub(crate) fn plan_missed(p: &crate::solve::Problem) {
-        let name = |id: usize| p.vars[id].name.clone();
+        let name = |id: usize| p.var_name(id);
         let m = Miss {
             owner: p.owner.clone(),
-            vars: p.vars.iter().map(|v| v.name.clone()).collect(),
+            vars: (0..p.vars.len()).map(|id| p.var_name(id)).collect(),
             items: p
                 .items
                 .iter()

@@ -406,9 +406,11 @@ pub(crate) fn shift_amount(y: &BigInt, ty: Ty) -> u64 {
 /// Where a constraint item comes from, for the unsat report.
 #[derive(Clone, Debug)]
 pub struct Origin {
-    pub block: String,
-    pub loc: String,
-    pub text: String,
+    /// The constraint block's name, shared by its items.
+    pub block: std::rc::Rc<str>,
+    /// The file and line, where the item is written in one.
+    pub loc: Option<(&'static str, u32)>,
+    pub text: std::borrow::Cow<'static, str>,
 }
 
 pub type OriginId = usize;

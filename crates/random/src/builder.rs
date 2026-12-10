@@ -4,7 +4,7 @@
 //! by the code that `#[randomize]`, `#[constraints]`, `#[constraint_fn]`
 //! and `randomize_with!` generate, not by hand.
 
-use crate::hash::HashMap;
+use std::borrow::Cow;
 use std::rc::Rc;
 
 use num_bigint::BigInt;
@@ -37,13 +37,21 @@ pub enum Operand {
     },
     /// A `#[randomize]` struct: its fields.
     Struct(Rc<Vec<(&'static str, Operand)>>),
-    /// A field whose type cannot be used in constraints.
-    Opaque(String),
+    /// A field whose type cannot be used in constraints, at its path.
+    Opaque(PathId),
 }
 
-impl Operand {
-    fn skip() -> Operand {
+impl Builder<'_> {
+    /// An operand not known in this phase (see `Expr::Skip`).
+    fn skip(&mut self) -> Operand {
+        self.skipped = true;
         Operand::Scalar(Expr::Skip)
+    }
+
+    /// Whether `e` holds `Expr::Skip`: looked through only once an
+    /// operand has been skipped.
+    fn has_skip(&self, e: &Expr) -> bool {
+        self.skipped && e.has_skip()
     }
 }
 
@@ -71,7 +79,7 @@ fn build_untyped(e: &Expr, ty: Option<Ty>) -> Expr {
     let fits = |e: &Expr, ty: Ty| -> bool {
         fn all(e: &Expr, ty: Ty) -> bool {
             match e {
-                Expr::Const(v, _) => ty.wrap(v) == *v,
+                Expr::Const(v, _) => ty.holds(v),
                 Expr::Un(_, a, _) => all(a, ty),
                 Expr::Bin(BinOp::Shl | BinOp::Shr, a, _, _) => all(a, ty),
                 Expr::Bin(_, a, b, _) => all(a, ty) && all(b, ty),
@@ -119,18 +127,26 @@ pub struct Builder<'c> {
     /// The randomization's context (`#[randomize(context = C)]`), if given.
     context: Option<&'c dyn std::any::Any>,
     pub(crate) vars: Vec<VarInfo>,
-    pub(crate) by_path: HashMap<String, VarId>,
+    /// The paths of the fields and elements declared.
+    paths: Paths,
+    /// The random scalars and `Vec` lengths, in the order declared.
+    pub(crate) slots: Vec<Slot>,
+    /// The size phase's slots, its values given (`None` where it was not
+    /// solved), read in the same order while not in the elements of a
+    /// `Vec` sized there, which the size phase did not declare.
+    given: Option<Vec<Slot>>,
+    next_given: usize,
+    in_elems: usize,
     /// Length variables of `Vec`s (size phase).
     pub(crate) lens: Vec<(String, VarId)>,
-    sizes: HashMap<String, usize>,
-    /// Random scalars fixed by the size phase (`solve_before`'s first
-    /// side): constants here.
-    fixed: HashMap<String, BigInt>,
     frames: Vec<Frame>,
     origins: Vec<Origin>,
     before: Vec<Vec<VarId>>,
     this: Vec<Operand>,
-    block: Vec<String>,
+    block: Vec<Rc<str>>,
+    /// Whether an operand has been skipped (`Operand::skip`): until one
+    /// is, no expression holds `Expr::Skip`, and none is looked through.
+    skipped: bool,
     ctx: Vec<ObjCtx>,
     priority: usize,
     depth: usize,
@@ -149,17 +165,19 @@ const MAX_FN_DEPTH: usize = 64;
 impl<'c> Builder<'c> {
     pub(crate) fn new(
         phase: Phase,
-        sizes: HashMap<String, usize>,
+        given: Option<Vec<Slot>>,
         context: Option<&'c dyn std::any::Any>,
     ) -> Builder<'c> {
         Builder {
             phase,
             context,
             vars: Vec::new(),
-            by_path: HashMap::default(),
+            paths: Paths::new(),
+            slots: Vec::new(),
+            given,
+            next_given: 0,
+            in_elems: 0,
             lens: Vec::new(),
-            sizes,
-            fixed: HashMap::default(),
             frames: vec![Frame {
                 items: Vec::new(),
                 cond: None,
@@ -169,6 +187,7 @@ impl<'c> Builder<'c> {
             before: Vec::new(),
             this: Vec::new(),
             block: Vec::new(),
+            skipped: false,
             ctx: Vec::new(),
             priority: 0,
             depth: 0,
@@ -214,6 +233,7 @@ impl<'c> Builder<'c> {
         Ok(Problem {
             owner: owner.to_string(),
             vars: self.vars,
+            paths: Rc::new(self.paths),
             items: frame.items,
             origins: self.origins,
             before: self.before,
@@ -226,22 +246,61 @@ impl<'c> Builder<'c> {
 
     // ---- declaring ----
 
-    pub fn new_var(&mut self, path: &str, ty: Ty, domain: Option<Vec<BigInt>>) -> Expr {
+    fn new_var(&mut self, path: PathId, ty: Ty, domain: Option<Vec<BigInt>>) -> (Expr, VarId) {
         let id = self.vars.len();
-        self.vars.push(VarInfo {
-            name: path.to_string(),
-            ty,
-            domain,
-        });
-        self.by_path.insert(path.to_string(), id);
-        Expr::Var(id, ty)
+        self.vars.push(VarInfo { path, ty, domain });
+        (Expr::Var(id, ty), id)
+    }
+
+    /// The root of the paths (rendered as nothing).
+    pub fn root(&self) -> PathId {
+        PathId(0)
+    }
+
+    /// Field `name` of `path`.
+    pub fn join(&mut self, path: PathId, name: &'static str) -> PathId {
+        self.paths.push(path, Seg::Field(name))
+    }
+
+    /// Element `i` of `path`.
+    pub fn elem(&mut self, path: PathId, i: usize) -> PathId {
+        self.paths.push(path, Seg::Elem(i))
+    }
+
+    /// `path` as text (`a.b[3]`).
+    pub fn path(&self, path: PathId) -> String {
+        self.paths.render(path)
+    }
+
+    /// The size phase's slot for the scalar or length declared now.
+    fn given(&mut self) -> Option<Slot> {
+        if self.in_elems > 0 {
+            return None;
+        }
+        let s = self.given.as_ref()?.get(self.next_given).cloned();
+        self.next_given += 1;
+        s
+    }
+
+    /// Around the elements of a `Vec`: those of a random one in the
+    /// elements phase were not declared in the size phase.
+    pub fn elems_begin(&mut self, rand: bool) {
+        if rand && self.phase == Phase::Elements {
+            self.in_elems += 1;
+        }
+    }
+
+    pub fn elems_end(&mut self, rand: bool) {
+        if rand && self.phase == Phase::Elements {
+            self.in_elems -= 1;
+        }
     }
 
     /// A scalar field: a variable when `rand`, a constant otherwise.
     pub fn scalar<T: RandValue>(
         &mut self,
         v: &T,
-        path: &str,
+        path: PathId,
         rand: bool,
         width: Option<u32>,
     ) -> Operand {
@@ -253,6 +312,7 @@ impl<'c> Builder<'c> {
                 signed: ty.signed,
             },
             (Some(ty), Some(w)) => {
+                let path = self.path(path);
                 self.fail(format!(
                     "`{path}`: `#[rand(width = {w})]` is not within its type's {} bits",
                     ty.width
@@ -261,44 +321,53 @@ impl<'c> Builder<'c> {
             }
             (None, Some(w)) => Ty::unsigned(w),
             (None, None) => {
+                let path = self.path(path);
                 self.fail(format!("`{path}` needs `#[rand(width = N)]`"));
                 return Operand::Scalar(Expr::bool(false));
             }
         };
-        if let (true, Some(v)) = (rand, self.fixed.get(path)) {
-            Operand::Scalar(Expr::konst_ty(v.clone(), ty))
-        } else if rand {
-            Operand::Scalar(self.new_var(path, ty, T::domain()))
-        } else {
-            Operand::Scalar(Expr::konst_ty(v.to_bigint(), ty))
+        if !rand {
+            return Operand::Scalar(Expr::konst_ty(v.to_bigint(), ty));
         }
+        // Fixed by the size phase (`solve_before`'s first side): a
+        // constant here.
+        if let Some(Slot::Value(v)) = self.given() {
+            let e = Expr::konst_ty(v.clone(), ty);
+            self.slots.push(Slot::Value(v));
+            return Operand::Scalar(e);
+        }
+        let (e, id) = self.new_var(path, ty, T::domain());
+        self.slots.push(Slot::Var(id));
+        Operand::Scalar(e)
     }
 
-    /// Fixes random scalars to values, by path (see `fixed`).
-    pub(crate) fn fix(&mut self, fixed: HashMap<String, BigInt>) {
-        self.fixed = fixed;
-    }
-
-    pub fn note_rand_off(&mut self, path: &str) {
-        self.rand_off.push(path.to_string());
+    pub fn note_rand_off(&mut self, path: PathId) {
+        let p = self.path(path);
+        self.rand_off.push(p);
     }
 
     /// The length of a `Vec` field: a variable in the size phase.
-    pub fn list_len(&mut self, path: &str, current: usize, rand: bool) -> (Expr, Option<usize>) {
+    pub fn list_len(&mut self, path: PathId, current: usize, rand: bool) -> (Expr, Option<usize>) {
         if !rand {
             return (Expr::konst(BigInt::from(current)), Some(current));
         }
         match self.phase {
             Phase::Size => {
-                let p = format!("{path}.len()");
-                let e = self.new_var(&p, Ty::unsigned(32), None);
-                if let Expr::Var(id, _) = e {
-                    self.lens.push((path.to_string(), id));
-                }
+                let len = self.paths.push(path, Seg::Len);
+                let (e, id) = self.new_var(len, Ty::unsigned(32), None);
+                let p = self.path(path);
+                self.lens.push((p, id));
+                self.slots.push(Slot::Len(id));
                 (e, None)
             }
             Phase::Elements => {
-                let n = self.sizes.get(path).copied().unwrap_or(current);
+                // Its length from the size phase, or as it is where that
+                // did not declare it (in a `Vec`'s elements).
+                let n = match self.given() {
+                    Some(Slot::Size(n)) => n,
+                    _ => current,
+                };
+                self.slots.push(Slot::Size(n));
                 (Expr::konst(BigInt::from(n)), Some(n))
             }
         }
@@ -339,7 +408,7 @@ impl<'c> Builder<'c> {
         }
         self.constraints.push(label.clone());
         self.priority += 1;
-        self.block.push(label);
+        self.block.push(Rc::from(label.as_str()));
         f(self);
         self.block.pop();
     }
@@ -347,7 +416,7 @@ impl<'c> Builder<'c> {
     /// An anonymous block (`randomize_with!`).
     pub fn inline_block(&mut self, f: impl FnOnce(&mut Builder)) {
         self.priority += 1;
-        self.block.push("with".to_string());
+        self.block.push(Rc::from("with"));
         f(self);
         self.block.pop();
     }
@@ -368,6 +437,7 @@ impl<'c> Builder<'c> {
         match op {
             Operand::Struct(fields) => match fields.iter().find(|(n, _)| *n == name).cloned() {
                 Some((_, Operand::Opaque(path))) => {
+                    let path = self.path(path);
                     self.fail(format!(
                         "`{path}` cannot be used in constraints: its type is not a random value"
                     ));
@@ -429,7 +499,7 @@ impl<'c> Builder<'c> {
 
     /// `a.iter()` (or `a` in `for x in a`); `text` is `a` as written, for
     /// the errors.
-    pub fn iter(&mut self, a: Operand, text: &str) -> Iter {
+    pub fn iter(&mut self, a: Operand, text: &'static str) -> Iter {
         let passes = match a {
             Operand::Array(e) => Some(e.iter().cloned().map(PassVal::Elem).collect()),
             Operand::List {
@@ -574,8 +644,8 @@ impl<'c> Builder<'c> {
             return Operand::Untyped(Expr::Un(op, Box::new(e.clone()), ty));
         }
         let a = self.scalar_of(a);
-        if a.has_skip() {
-            return Operand::skip();
+        if self.has_skip(&a) {
+            return self.skip();
         }
         Operand::Scalar(Expr::un(op, a))
     }
@@ -587,8 +657,8 @@ impl<'c> Builder<'c> {
             // amount by itself.
             (Operand::Untyped(a), b) if shift => {
                 let b = self.scalar_of(b);
-                if b.has_skip() {
-                    return Operand::skip();
+                if self.has_skip(&b) {
+                    return self.skip();
                 }
                 let ty = a.ty();
                 Operand::Untyped(Expr::Bin(op, Box::new(a), Box::new(b), ty))
@@ -603,17 +673,17 @@ impl<'c> Builder<'c> {
                 let (a, b) = match (a, b) {
                     (Operand::Untyped(u), t) if !shift => {
                         let t = self.scalar_of(t);
-                        (build_untyped(&u, (!t.has_skip()).then(|| t.ty())), t)
+                        (build_untyped(&u, (!self.has_skip(&t)).then(|| t.ty())), t)
                     }
                     (t, Operand::Untyped(u)) if !shift => {
                         let t = self.scalar_of(t);
-                        let u = build_untyped(&u, (!t.has_skip()).then(|| t.ty()));
+                        let u = build_untyped(&u, (!self.has_skip(&t)).then(|| t.ty()));
                         (t, u)
                     }
                     (a, b) => (self.scalar_of(a), self.scalar_of(b)),
                 };
-                if a.has_skip() || b.has_skip() {
-                    return Operand::skip();
+                if self.has_skip(&a) || self.has_skip(&b) {
+                    return self.skip();
                 }
                 Operand::Scalar(Expr::bin(op, a, b))
             }
@@ -627,8 +697,8 @@ impl<'c> Builder<'c> {
             (Operand::Untyped(e), Some(ty)) => build_untyped(&e, Some(ty)),
             (a, _) => self.scalar_of(a),
         };
-        if a.has_skip() {
-            return Operand::skip();
+        if self.has_skip(&a) {
+            return self.skip();
         }
         match T::TY {
             Some(ty) => Operand::Scalar(Expr::cast(a, ty)),
@@ -641,8 +711,8 @@ impl<'c> Builder<'c> {
 
     pub fn index(&mut self, op: Operand, idx: Operand) -> Operand {
         let idx = self.scalar_of(idx);
-        if idx.has_skip() {
-            return Operand::skip();
+        if self.has_skip(&idx) {
+            return self.skip();
         }
         if reads_index(&idx) {
             // Another position than the pass's own ties the elements.
@@ -654,7 +724,7 @@ impl<'c> Builder<'c> {
             Operand::List {
                 elems, sized: true, ..
             } => elems,
-            Operand::List { sized: false, .. } => return Operand::skip(),
+            Operand::List { sized: false, .. } => return self.skip(),
             _ => {
                 self.fail("indexing a value that is not an array");
                 return Operand::Scalar(Expr::bool(false));
@@ -667,10 +737,7 @@ impl<'c> Builder<'c> {
                     let msg = format!(
                         "index {k} is outside an array of length {} in {}",
                         elems.len(),
-                        self.block
-                            .last()
-                            .map(String::as_str)
-                            .unwrap_or("a constraint")
+                        self.block.last().map(|b| &**b).unwrap_or("a constraint")
                     );
                     self.fail(msg);
                     Operand::Scalar(Expr::bool(false))
@@ -694,7 +761,7 @@ impl<'c> Builder<'c> {
         }
         let n = Expr::konst(BigInt::from(scalars.len()));
         let in_range = Expr::bin(BinOp::Lt, idx.clone(), n);
-        self.push_item_expr(in_range, "index in range".to_string());
+        self.push_item_expr(in_range, "index in range");
         let mut acc = scalars.last().cloned().expect("non-empty");
         for (k, x) in scalars.iter().enumerate().rev().skip(1) {
             let c = Expr::bin(BinOp::Eq, idx.clone(), Expr::konst(BigInt::from(k)));
@@ -732,7 +799,7 @@ impl<'c> Builder<'c> {
     /// `sum`, `product`, `and`, `or`, `xor` of an array.
     pub fn reduce(&mut self, op: Operand, kind: &str) -> Operand {
         let Some(elems) = self.elements(op) else {
-            return Operand::skip();
+            return self.skip();
         };
         let (bop, unit) = match kind {
             "sum" => (BinOp::Add, 0),
@@ -771,15 +838,15 @@ impl<'c> Builder<'c> {
                     Expr::bin(BinOp::LAnd, ge, le)
                 }
                 InsideItem::Array(a) => match self.elements(a) {
-                    None => return Operand::skip(),
+                    None => return self.skip(),
                     Some(es) => es.into_iter().fold(Expr::bool(false), |acc, e| {
                         let eq = Expr::bin(BinOp::Eq, x.clone(), e);
                         Expr::bin(BinOp::LOr, acc, eq)
                     }),
                 },
             };
-            if c.has_skip() {
-                return Operand::skip();
+            if self.has_skip(&c) {
+                return self.skip();
             }
             acc = Expr::bin(BinOp::LOr, acc, c);
         }
@@ -794,31 +861,31 @@ impl<'c> Builder<'c> {
 
     // ---- statements ----
 
-    fn origin(&mut self, loc: String, text: String) -> usize {
+    fn origin(&mut self, loc: Option<(&'static str, u32)>, text: Cow<'static, str>) -> usize {
         let block = self
             .block
             .last()
             .cloned()
-            .unwrap_or_else(|| "constraint".to_string());
+            .unwrap_or_else(|| Rc::from("constraint"));
         self.origins.push(Origin { block, loc, text });
         self.origins.len() - 1
     }
 
     fn push(&mut self, it: Item) {
-        if it.has_skip() {
+        if self.skipped && it.has_skip() {
             return;
         }
         self.frames.last_mut().expect("frame").items.push(it);
     }
 
-    fn push_item_expr(&mut self, e: Expr, text: String) {
-        let o = self.origin(String::new(), text);
+    fn push_item_expr(&mut self, e: Expr, text: &'static str) {
+        let o = self.origin(None, text.into());
         self.push(Item::Hard(Expr::truth(e), o));
     }
 
-    pub fn hard(&mut self, c: Operand, file: &str, line: u32, text: &str) {
+    pub fn hard(&mut self, c: Operand, file: &'static str, line: u32, text: &'static str) {
         let e = self.scalar_of(c);
-        let o = self.origin(format!("{file}:{line}"), text.to_string());
+        let o = self.origin(Some((file, line)), text.into());
         if let Some(v) = e.as_const() {
             if v.is_zero() {
                 // Kept: a constant false makes the problem unsatisfiable,
@@ -830,7 +897,7 @@ impl<'c> Builder<'c> {
         self.push(Item::Hard(Expr::truth(e), o));
     }
 
-    pub fn soft(&mut self, c: Operand, file: &str, line: u32, text: &str) {
+    pub fn soft(&mut self, c: Operand, file: &'static str, line: u32, text: &'static str) {
         let e = self.scalar_of(c);
         let _ = (file, line, text);
         let prio = self.priority;
@@ -838,7 +905,7 @@ impl<'c> Builder<'c> {
     }
 
     /// `unique([..])` or `unique(arr)`: every pair differs.
-    pub fn unique(&mut self, ops: Vec<Operand>, file: &str, line: u32, text: &str) {
+    pub fn unique(&mut self, ops: Vec<Operand>, file: &'static str, line: u32, text: &'static str) {
         let mut es = Vec::new();
         for op in ops {
             match op {
@@ -850,7 +917,7 @@ impl<'c> Builder<'c> {
                 },
             }
         }
-        let o = self.origin(format!("{file}:{line}"), text.to_string());
+        let o = self.origin(Some((file, line)), text.into());
         for i in 0..es.len() {
             for j in i + 1..es.len() {
                 let ne = Expr::bin(BinOp::Ne, es[i].clone(), es[j].clone());
@@ -864,9 +931,9 @@ impl<'c> Builder<'c> {
         &mut self,
         x: Operand,
         ranges: Vec<(Operand, Operand, bool, Operand, bool)>,
-        file: &str,
+        file: &'static str,
         line: u32,
-        text: &str,
+        text: &'static str,
     ) {
         let x = self.scalar_of(x);
         let mut out = Vec::new();
@@ -887,7 +954,7 @@ impl<'c> Builder<'c> {
                 weight,
             });
         }
-        let o = self.origin(format!("{file}:{line}"), text.to_string());
+        let o = self.origin(Some((file, line)), text.into());
         self.push(Item::Dist(x, out, o));
     }
 
@@ -977,8 +1044,8 @@ impl<'c> Builder<'c> {
         self.depth -= 1;
         self.frames.pop().expect("fn frame");
         let t = self.scalar_of(tail);
-        if t.has_skip() {
-            Operand::skip()
+        if self.has_skip(&t) {
+            self.skip()
         } else {
             Operand::Scalar(Expr::truth(t))
         }
@@ -1064,17 +1131,17 @@ impl<T: ?Sized, V: std::borrow::Borrow<T> + ?Sized> ConstParam<T> for ConstArg<'
 /// constraint, or the items of a constraint function returning nothing,
 /// already added.
 pub trait ConstraintStmt {
-    fn add(self, b: &mut Builder, file: &str, line: u32, text: &str);
+    fn add(self, b: &mut Builder, file: &'static str, line: u32, text: &'static str);
 }
 
 impl ConstraintStmt for Operand {
-    fn add(self, b: &mut Builder, file: &str, line: u32, text: &str) {
+    fn add(self, b: &mut Builder, file: &'static str, line: u32, text: &'static str) {
         b.hard(self, file, line, text);
     }
 }
 
 impl ConstraintStmt for ConstraintItems {
-    fn add(self, _b: &mut Builder, _file: &str, _line: u32, _text: &str) {}
+    fn add(self, _b: &mut Builder, _file: &'static str, _line: u32, _text: &str) {}
 }
 
 /// An element of `inside([..])`.
@@ -1128,39 +1195,123 @@ impl<C: InsideSource + ?Sized> InsideSource for &C {
     }
 }
 
-/// A solved problem: values by path.
+/// The solution, read back by the fields in the order they were declared
+/// (`RandField::write_back` visits the random scalars and `Vec` lengths
+/// as `declare` did).
 pub struct Solution {
     pub(crate) values: Vec<BigInt>,
-    pub(crate) by_path: HashMap<String, VarId>,
-    pub(crate) sizes: HashMap<String, usize>,
-    /// The scalars the size phase fixed.
-    pub(crate) fixed: HashMap<String, BigInt>,
+    pub(crate) slots: Vec<Slot>,
+    pub(crate) next: std::cell::Cell<usize>,
 }
 
 impl Solution {
-    pub fn value<T: RandValue>(&self, path: &str) -> Option<T> {
-        match self.by_path.get(path) {
-            Some(id) => Some(T::from_bigint(&self.values[*id])),
-            None => self.fixed.get(path).map(T::from_bigint),
+    fn take(&self) -> Option<&Slot> {
+        let i = self.next.get();
+        self.next.set(i + 1);
+        let s = self.slots.get(i);
+        debug_assert!(s.is_some(), "written back as declared");
+        s
+    }
+
+    /// The value of the next random scalar.
+    pub fn value<T: RandValue>(&self) -> Option<T> {
+        match self.take()? {
+            Slot::Var(id) => Some(T::from_bigint(&self.values[*id])),
+            Slot::Value(v) => Some(T::from_bigint(v)),
+            s => {
+                debug_assert!(false, "a scalar written back where {s:?} was declared");
+                None
+            }
         }
     }
 
-    pub fn size(&self, path: &str) -> Option<usize> {
-        self.sizes.get(path).copied()
+    /// The length of the next random `Vec`.
+    pub fn size(&self) -> Option<usize> {
+        match self.take()? {
+            Slot::Size(n) => Some(*n),
+            s => {
+                debug_assert!(false, "a length written back where {s:?} was declared");
+                None
+            }
+        }
     }
 }
 
-/// `a.b` paths of fields; `[i]` for elements.
-pub fn join(path: &str, name: &str) -> String {
-    if path.is_empty() {
-        name.to_string()
-    } else {
-        format!("{path}.{name}")
-    }
+/// A random scalar or `Vec` length, in the order declared: a variable (a
+/// scalar's or, in the size phase, a length's), a scalar's value fixed by
+/// the size phase, or a length in the elements phase.
+#[derive(Clone, Debug)]
+pub(crate) enum Slot {
+    Var(VarId),
+    Len(VarId),
+    Value(BigInt),
+    Size(usize),
 }
 
-pub fn elem(path: &str, i: usize) -> String {
-    format!("{path}[{i}]")
+/// Where a field or an element is, as a node of `Paths`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PathId(u32);
+
+#[derive(Clone, Copy, Debug)]
+enum Seg {
+    Root,
+    Field(&'static str),
+    Elem(usize),
+    /// A `Vec`'s length variable (`v.len()`).
+    Len,
+}
+
+/// The paths of the fields and elements declared, as a tree, rendered as
+/// text (`a.b[3]`) only where a report reads them.
+#[derive(Debug, Default)]
+pub struct Paths {
+    nodes: Vec<(PathId, Seg)>,
+}
+
+impl Paths {
+    fn new() -> Paths {
+        Paths {
+            nodes: vec![(PathId(0), Seg::Root)],
+        }
+    }
+
+    fn push(&mut self, parent: PathId, seg: Seg) -> PathId {
+        let id = PathId(u32::try_from(self.nodes.len()).expect("paths within u32"));
+        self.nodes.push((parent, seg));
+        id
+    }
+
+    pub fn render(&self, p: PathId) -> String {
+        let mut out = String::new();
+        self.render_into(p, &mut out);
+        out
+    }
+
+    fn render_into(&self, p: PathId, out: &mut String) {
+        let Some(&(parent, seg)) = self.nodes.get(p.0 as usize) else {
+            return;
+        };
+        match seg {
+            Seg::Root => {}
+            Seg::Field(name) => {
+                self.render_into(parent, out);
+                if !out.is_empty() {
+                    out.push('.');
+                }
+                out.push_str(name);
+            }
+            Seg::Elem(i) => {
+                self.render_into(parent, out);
+                out.push('[');
+                out.push_str(&i.to_string());
+                out.push(']');
+            }
+            Seg::Len => {
+                self.render_into(parent, out);
+                out.push_str(".len()");
+            }
+        }
+    }
 }
 
 // ---- detecting field types (autoref specialization) ----
@@ -1172,18 +1323,18 @@ pub fn elem(path: &str, i: usize) -> String {
 pub struct Probe<'a, T>(pub &'a T);
 
 pub trait ViaField {
-    fn declare_state(&self, b: &mut Builder, path: &str) -> Operand;
+    fn declare_state(&self, b: &mut Builder, path: PathId) -> Operand;
 }
 
 impl<T: super::RandField> ViaField for Probe<'_, T> {
-    fn declare_state(&self, b: &mut Builder, path: &str) -> Operand {
+    fn declare_state(&self, b: &mut Builder, path: PathId) -> Operand {
         self.0.declare(b, path, false, None)
     }
 }
 
 pub trait ViaOther {
-    fn declare_state(&self, _b: &mut Builder, path: &str) -> Operand {
-        Operand::Opaque(path.to_string())
+    fn declare_state(&self, _b: &mut Builder, path: PathId) -> Operand {
+        Operand::Opaque(path)
     }
 }
 

@@ -106,6 +106,8 @@ From [random-design.md](random-design.md#deferred-items).
   folding they allow, such as an `if` decided while building).
 - Loops in the IR: loops over nested objects with constraints of their
   own, loops reading the index as a value, made independent.
+- Caching the IR where its inputs are all known (fields, literals,
+  settings passed in, helper functions marked as pure such as `const fn`).
 - Reusing the CNF across calls.
 - Choosing values: one by one for the variables tied to others without
   a `solve_before` when the draw all at once misses; ranges by SAT; the

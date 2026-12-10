@@ -1099,20 +1099,21 @@ pub fn randomize(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStr
             };
             declare.extend(quote! {
                 let __rv_on = __rv_rand && self.__rand_state.is_rand(#n);
-                let __rv_p = #rt::join(__rv_path, #n);
-                if __rv_rand && !__rv_on { #b.note_rand_off(&__rv_p); }
-                let __rv_o = #rt::RandField::declare(&self.#id, #b, &__rv_p, __rv_on, #width);
+                let __rv_p = #b.join(__rv_path, #n);
+                if __rv_rand && !__rv_on { #b.note_rand_off(__rv_p); }
+                let __rv_o = #rt::RandField::declare(&self.#id, #b, __rv_p, __rv_on, #width);
                 __rv_m.push((#n, __rv_o));
             });
             write_back.extend(quote! {
                 let __rv_on = self.__rand_state.is_rand(#n);
-                #rt::RandField::write_back(&mut self.#id, __rv_sol, &#rt::join(__rv_path, #n), __rv_on);
+                #rt::RandField::write_back(&mut self.#id, __rv_sol, __rv_on);
             });
             pre.extend(quote!(#rt::RandField::pre(&mut self.#id);));
             post.extend(quote!(#rt::RandField::post(&mut self.#id);));
         } else {
             declare.extend(quote! {
-                let __rv_o = (&#rt::Probe(&self.#id)).declare_state(#b, &#rt::join(__rv_path, #n));
+                let __rv_p = #b.join(__rv_path, #n);
+                let __rv_o = (&#rt::Probe(&self.#id)).declare_state(#b, __rv_p);
                 __rv_m.push((#n, __rv_o));
             });
         }
@@ -1236,7 +1237,7 @@ pub fn randomize(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStr
             }
 
             #[allow(unused_variables)]
-            fn __fields(&self, #b: &mut #rt::Builder, __rv_path: &str, __rv_rand: bool) -> #rt::Operand {
+            fn __fields(&self, #b: &mut #rt::Builder, __rv_path: #rt::PathId, __rv_rand: bool) -> #rt::Operand {
                 #[allow(unused_imports)]
                 use #rt::{ViaField as _, ViaOther as _};
                 let mut __rv_m: ::std::vec::Vec<(&'static str, #rt::Operand)> = ::std::vec::Vec::new();
@@ -1251,7 +1252,7 @@ pub fn randomize(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStr
             }
 
             #[allow(unused_variables)]
-            fn __write_back(&mut self, __rv_sol: &#rt::Solution, __rv_path: &str) {
+            fn __write_back(&mut self, __rv_sol: &#rt::Solution) {
                 #write_back
             }
 
@@ -1271,14 +1272,14 @@ pub fn randomize(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStr
         }
 
         impl #rt::RandField for #name {
-            fn declare(&self, b: &mut #rt::Builder, path: &str, rand: bool,
+            fn declare(&self, b: &mut #rt::Builder, path: #rt::PathId, rand: bool,
                        _width: ::core::option::Option<u32>) -> #rt::Operand {
                 #rt::__declare_struct(self, b, path, rand)
             }
 
-            fn write_back(&mut self, sol: &#rt::Solution, path: &str, rand: bool) {
+            fn write_back(&mut self, sol: &#rt::Solution, rand: bool) {
                 if rand {
-                    #rt::RandStruct::__write_back(self, sol, path);
+                    #rt::RandStruct::__write_back(self, sol);
                 }
             }
 
@@ -1809,7 +1810,9 @@ pub fn std_randomize(input: TokenStream2) -> syn::Result<TokenStream2> {
             &|#b: &mut #rt::Builder| {
                 let mut __rv_m: ::std::vec::Vec<(&'static str, #rt::Operand)> = ::std::vec::Vec::new();
                 #(
-                    let __rv_o = #rt::RandField::declare(&#vars, #b, #names, true, ::core::option::Option::None);
+                    let __rv_p = #b.root();
+                    let __rv_p = #b.join(__rv_p, #names);
+                    let __rv_o = #rt::RandField::declare(&#vars, #b, __rv_p, true, ::core::option::Option::None);
                     __rv_m.push((#names, __rv_o));
                 )*
                 #rt::Operand::Struct(::std::rc::Rc::new(__rv_m))
@@ -1820,7 +1823,7 @@ pub fn std_randomize(input: TokenStream2) -> syn::Result<TokenStream2> {
             },
         ) {
             ::core::result::Result::Ok(__rv_s) => {
-                #( #rt::RandField::write_back(&mut #vars, &__rv_s, #names, true); )*
+                #( #rt::RandField::write_back(&mut #vars, &__rv_s, true); )*
                 ::core::result::Result::Ok(())
             }
             ::core::result::Result::Err(e) => ::core::result::Result::<(), #rt::RandError>::Err(e),
