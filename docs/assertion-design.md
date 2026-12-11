@@ -558,6 +558,25 @@ each expressed differently:
   `$assert` in an `always_ff`. It reports through the same path as a
   property failure. Rust's `assert!` is not used: it panics, a panicked hook
   poisons the runtime, and its message carries no simulation time.
+- **Checks in helpers**: a helper marked `#[check]` may use `check!` as a
+  hook does; its signature is free, as other helpers'. It is called from
+  hooks and other `#[check]` helpers only: a call from a property or an
+  unmarked helper is an error, and `check!` in an unmarked helper is too.
+
+  ```rust
+  #[on_clock]
+  fn update(&mut self) {
+      if o_valid && o_ready {
+          self.check_data();
+      }
+  }
+
+  #[check]
+  fn check_data(&mut self) {
+      let exp = self.expected.pop_front();
+      check!(exp == Some(o_data), "data mismatch: expected {:?}, got {:#x}", exp, o_data);
+  }
+  ```
 
 ## Binding to the design
 
@@ -1176,3 +1195,15 @@ With failures ending the test, `assert!` would do (a panic poisons the
 component, which is not used afterwards). `check!` is introduced from the
 start so that a limit on failures can be added without changing what users
 write.
+
+### `#[check]` on helpers that check
+
+`check!` reports through the hook's report, which a helper is passed only
+when it is marked `#[check]`. Considered: finding the helpers that use
+`check!`, and those calling them, without a marker. Chosen: the marker,
+which the macro needs no analysis of calls for, and which tells a reader
+at the signature that the helper reports. A `#[check]` helper is not
+called from a property: a property's conditions are evaluated per attempt,
+and are pure, as functions in SVA's properties are. The marker does not
+clash with the `check!` macro: `#[assertions]` takes it off before rustc
+resolves attributes, as it does `#[assert]`.

@@ -5,8 +5,9 @@
 //! An assertion block is a struct and an impl marked `#[assertions]`: the
 //! struct's `#[clock]`, `#[reset]`, `#[input]` and `#[modport]` fields are
 //! the signals it reads, its other fields auxiliary state; the impl holds
-//! the properties (`#[assert]`) and the hooks (`#[on_clock]`,
-//! `#[on_reset]`). A property's sequences over cycles are written in
+//! the properties (`#[assert]`), the hooks (`#[on_clock]`, `#[on_reset]`)
+//! and helpers; a helper marked `#[check]` may `check!`, and is called
+//! from hooks and other `#[check]` helpers. A property's sequences over cycles are written in
 //! `seq!`, their elements chained by `->` (booleans, `delay(1..=3)`,
 //! `let name: T = x`, `wait(b)`, `happen(n, b)`, `repeat(n, s)`,
 //! `throughout(a, s)`, `until(a, b)`); `ended(s)` is true where a match of
@@ -174,7 +175,7 @@ impl<'a> Report<'a> {
         ));
     }
 
-    /// A `check!` in a hook failed.
+    /// A `check!` in a hook or a `#[check]` helper failed.
     #[doc(hidden)]
     pub fn check_failed(&self, cond: &str, message: &str, location: Location) {
         let message = if message.is_empty() {
@@ -201,16 +202,16 @@ macro_rules! blocks {
     ($head:ty $(, $rest:ty)* $(,)?) => { ($head, $crate::blocks![$($rest),*]) };
 }
 
-/// An immediate check in an `#[on_clock]` or `#[on_reset]` hook, as
-/// `$assert` in an `always_ff`: `check!(cond)` or
+/// An immediate check in an `#[on_clock]` or `#[on_reset]` hook, or in a
+/// `#[check]` helper, as `$assert` in an `always_ff`: `check!(cond)` or
 /// `check!(cond, "format", args..)`. A failure is reported as a property's
-/// is, and fails the test. `#[assertions]` rewrites it within hooks; used
-/// elsewhere, it is an error.
+/// is, and fails the test. `#[assertions]` rewrites it within hooks and
+/// `#[check]` helpers; used elsewhere, it is an error.
 #[macro_export]
 macro_rules! check {
     ($($t:tt)*) => {
         ::core::compile_error!(
-            "`check!` is only allowed in an `#[on_clock]` or `#[on_reset]` hook of an `#[assertions]` impl"
+            "`check!` is only allowed in an `#[on_clock]` or `#[on_reset]` hook, or a `#[check]` helper, of an `#[assertions]` impl"
         )
     };
 }

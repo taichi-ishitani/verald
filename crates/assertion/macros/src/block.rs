@@ -283,6 +283,9 @@ fn block_struct(mut item: ItemStruct) -> syn::Result<TokenStream2> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Helper,
+    /// `#[check]`: a helper that may `check!`, called from hooks and other
+    /// `#[check]` helpers.
+    Check,
     Assert,
     OnClock,
     OnReset,
@@ -303,6 +306,8 @@ fn take_kind(method: &mut ImplItemFn) -> syn::Result<Kind> {
             Some(Kind::OnClock)
         } else if attr.path().is_ident("on_reset") {
             Some(Kind::OnReset)
+        } else if attr.path().is_ident("check") {
+            Some(Kind::Check)
         } else if attr.path().is_ident("sequence") {
             Some(Kind::Sequence)
         } else if attr.path().is_ident("property") {
@@ -336,7 +341,7 @@ fn check_signature(method: &ImplItemFn, kind: Kind) -> syn::Result<()> {
     let (what, mutable) = match kind {
         Kind::Assert => ("a property takes `&self`", false),
         Kind::OnClock | Kind::OnReset => ("a hook takes `&mut self`", true),
-        Kind::Helper => return Ok(()),
+        Kind::Helper | Kind::Check => return Ok(()),
         Kind::Sequence | Kind::Property => return check_named(method, kind),
     };
     let sig = &method.sig;
@@ -553,7 +558,7 @@ pub(crate) fn assertions_impl(attr: TokenStream2, item: TokenStream2) -> syn::Re
                 items.extend(lowered.items);
                 states.push((method.sig.ident.clone(), lowered.state, lowered.finish));
             }
-            Kind::OnClock | Kind::OnReset => {
+            Kind::OnClock | Kind::OnReset | Kind::Check => {
                 rewrite::lower_checks(&mut method.block, &r)?;
                 method
                     .sig
@@ -574,16 +579,20 @@ pub(crate) fn assertions_impl(attr: TokenStream2, item: TokenStream2) -> syn::Re
         }
     }
     let mut depth = 0;
+    // A property's generated methods are its own.
     let all = item
         .items
         .iter_mut()
         .filter_map(|i| match i {
-            ImplItem::Fn(m) => Some(m),
+            ImplItem::Fn(m) => {
+                let kind = kinds[&m.sig.ident.to_string()];
+                Some((m, kind))
+            }
             _ => None,
         })
-        .chain(generated.iter_mut());
-    for method in all {
-        depth = depth.max(rewrite::rewrite_names(method, &signals, &kinds)?);
+        .chain(generated.iter_mut().map(|m| (m, Kind::Assert)));
+    for (method, kind) in all {
+        depth = depth.max(rewrite::rewrite_names(method, &signals, &kinds, kind)?);
         // The current samples, as the names were rewritten to read them,
         // in a method given them.
         let takes_samples = method.sig.inputs.iter().any(|input| {

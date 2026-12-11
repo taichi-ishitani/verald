@@ -1,5 +1,5 @@
 //! Rewriting the methods of an assertion block's impl: `check!` in hooks
-//! into a report, bare signal names into reads of the sampled values, and
+//! and `#[check]` helpers into a report, bare signal names into reads of the sampled values, and
 //! `past` and the functions built on it into reads of earlier samples.
 
 use std::collections::{HashMap, HashSet};
@@ -78,7 +78,7 @@ pub(crate) fn is_macro(mac: &Macro, name: &str) -> bool {
 }
 
 /// Rewrites `check!(cond)` and `check!(cond, "format", args..)` in a hook
-/// into a report through `report`.
+/// or a `#[check]` helper into a report through `report`.
 pub(crate) fn lower_checks(block: &mut Block, report: &Ident) -> syn::Result<()> {
     let mut lower = LowerChecks {
         report,
@@ -171,12 +171,14 @@ fn pat_names(pat: &Pat) -> Vec<String> {
 /// Rewrites a method's bare signal names into reads of the sampled values
 /// (`valid` into `__verald_s.valid`), `past` and the functions built on it
 /// into reads of earlier samples, and calls of the impl's methods to pass
-/// the samples (and a hook's report) on. Returns how many edges back
-/// `past` reads.
+/// the samples (and the report, to a hook or a `#[check]` helper) on;
+/// `kind` is the method's, or the property's for its generated methods.
+/// Returns how many edges back `past` reads.
 pub(crate) fn rewrite_names(
     method: &mut ImplItemFn,
     signals: &[String],
     kinds: &HashMap<String, Kind>,
+    kind: Kind,
 ) -> syn::Result<usize> {
     let mut params = HashSet::new();
     for input in &method.sig.inputs {
@@ -187,6 +189,7 @@ pub(crate) fn rewrite_names(
     let mut rewrite = Names {
         signals,
         kinds,
+        kind,
         scopes: vec![params],
         past: None,
         depth: 0,
@@ -202,6 +205,8 @@ pub(crate) fn rewrite_names(
 struct Names<'a> {
     signals: &'a [String],
     kinds: &'a HashMap<String, Kind>,
+    /// The kind of the method rewritten.
+    kind: Kind,
     scopes: Vec<HashSet<String>>,
     /// Within `past(x, n)`'s `x`: `n`, the samples names are read from.
     past: Option<usize>,
@@ -233,12 +238,24 @@ impl Names<'_> {
         self.error.get_or_insert(error);
     }
 
-    /// The extra arguments a call of the impl's method `name` takes.
-    fn extra_args(&self, name: &str) -> Option<Vec<Expr>> {
+    /// The extra arguments a call of the impl's method `name`, at `span`,
+    /// takes; an error if it is a `#[check]` helper and this method has no
+    /// report to pass on.
+    fn extra_args(&mut self, name: &str, span: Span) -> Option<Vec<Expr>> {
         let h = history_param();
         let r = crate::block::report_param();
         match self.kinds.get(name)? {
-            Kind::OnClock | Kind::OnReset => {
+            Kind::Check if !matches!(self.kind, Kind::OnClock | Kind::OnReset | Kind::Check) => {
+                self.error(syn::Error::new(
+                    span,
+                    format!(
+                        "`{name}` is a `#[check]` helper: it is called from hooks and \
+                         other `#[check]` helpers"
+                    ),
+                ));
+                None
+            }
+            Kind::OnClock | Kind::OnReset | Kind::Check => {
                 Some(vec![syn::parse_quote!(#h), syn::parse_quote!(#r)])
             }
             Kind::Helper => Some(vec![syn::parse_quote!(#h)]),
@@ -392,7 +409,7 @@ impl VisitMut for Names<'_> {
             }
             Expr::MethodCall(call) if is_self(&call.receiver) => {
                 syn::visit_mut::visit_expr_method_call_mut(self, call);
-                if let Some(extra) = self.extra_args(&call.method.to_string()) {
+                if let Some(extra) = self.extra_args(&call.method.to_string(), call.method.span()) {
                     call.args.extend(extra);
                 }
             }
@@ -435,7 +452,10 @@ impl VisitMut for Names<'_> {
                 if let Expr::Path(func) = &*call.func
                     && func.path.segments.len() == 2
                     && func.path.segments[0].ident == "Self"
-                    && let Some(extra) = self.extra_args(&func.path.segments[1].ident.to_string())
+                    && let Some(extra) = self.extra_args(
+                        &func.path.segments[1].ident.to_string(),
+                        func.path.segments[1].ident.span(),
+                    )
                 {
                     call.args.extend(extra);
                 }

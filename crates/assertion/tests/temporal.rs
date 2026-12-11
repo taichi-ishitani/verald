@@ -213,8 +213,42 @@ impl PastCheck {
     }
 }
 
+/// `check!` in `#[check]` helpers, one calling the other.
+#[assertions]
+#[derive(Default)]
+struct HelperCheck {
+    #[clock]
+    clk: Clock,
+    #[input]
+    a: bool,
+    #[input]
+    b: bool,
+    seen: u32,
+}
+
+#[assertions]
+impl HelperCheck {
+    #[on_clock]
+    fn update(&mut self) {
+        self.check_b("b");
+    }
+
+    #[check]
+    fn check_b(&mut self, what: &str) {
+        self.seen += 1;
+        if b {
+            Self::check_past_a(self, what);
+        }
+    }
+
+    #[check]
+    fn check_past_a(&self, what: &str) {
+        check!(past(a), "`{}` without `a` at edge {}", what, self.seen);
+    }
+}
+
 verald_host::component! {
-    struct Comp { assertions: Assertions<blocks![ReqAck, ThenC, Keep, Past, Unbounded, PastCheck, Long]> }
+    struct Comp { assertions: Assertions<blocks![ReqAck, ThenC, Keep, Past, Unbounded, PastCheck, HelperCheck, Long]> }
 
     fn start(&mut self, ctx: &mut ::veryl_component::SimCtx) -> ::veryl_component::Result<()> {
         verald_host::entry::start(ctx, None, |test| self.__verald_on_start(test))
@@ -487,6 +521,21 @@ fn past_works_in_a_hook_check() {
     assert_eq!(failures.len(), 1, "{failures:?}");
     assert!(
         failures[0].contains("check in `PastCheck` failed at 4: `b` without `a` the edge before"),
+        "{failures:?}"
+    );
+}
+
+#[test]
+fn a_check_helper_reports_through_the_hook() {
+    // `b` at 2 follows `a` at 1; `b` at 4 follows nothing.
+    let failures = run(
+        "HelperCheck",
+        &["a", "b"],
+        &[&[1, 0], &[0, 1], &[0, 0], &[0, 1]],
+    );
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(
+        failures[0].contains("check in `HelperCheck` failed at 4: `b` without `a` at edge 4"),
         "{failures:?}"
     );
 }
