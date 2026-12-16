@@ -20,7 +20,6 @@ documents refer to what Veryl does instead.
 - [Clocking blocks as a language feature (a study)](#clocking-blocks-as-a-language-feature-a-study)
 - [A hook on reset release](#a-hook-on-reset-release)
 - [`%m` as a format specifier](#m-as-a-format-specifier)
-- [`bnum`'s integers as `Packed` types](#bnums-integers-as-packed-types)
 - [A trait for what a `Value` converts to](#a-trait-for-what-a-value-converts-to)
 
 ## Clocking blocks as a language feature (a study)
@@ -246,27 +245,6 @@ the string argument of a method call is formatted before the call
 equivalent) can be passed as an argument (today an expression of type
 `string` arrives as a string, but the simulator rejects `$sformatf` as an
 argument).
-
-## `bnum`'s integers as `Packed` types
-
-Filed as [veryl-lang/veryl#3814](https://github.com/veryl-lang/veryl/issues/3814);
-implemented by [veryl-lang/veryl#3815](https://github.com/veryl-lang/veryl/pull/3815)
-(open): `Packed` for `bnum`'s unsigned and signed integers of any width,
-`bnum` a regular dependency of the SDK (not a feature), and `import!`
-giving integers wider than 128 bits a `bnum` type (`U256` .. `U8192`,
-then multiples of 64 bits).
-
-`Packed` for `bnum`'s fixed-width unsigned integers (`U256` ..
-`U2048`), behind a feature of the SDK, with `read` / `write` copying the
-port's words straight into the value. `BigUint`, the only `Packed` type
-beyond 128 bits today, allocates on each read and each clone, so a wide
-port costs allocations on every edge; with `bnum`, its words copied
-straight into the value, a 1024-bit signal read and driven per edge took
-13 ns against `BigUint`'s 231 ns. It must be in
-the SDK: the orphan rule keeps Verald from implementing the SDK's trait
-for `bnum`'s types. Verald depends on the pull request's commit until it
-is merged and released
-([host-layer-design.md](host-layer-design.md#wide-integers-from-bnum)).
 
 ## A trait for what a `Value` converts to
 
