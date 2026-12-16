@@ -44,7 +44,7 @@ fn with<R>(f: impl FnOnce(&Registry) -> R) -> Option<R> {
 
 /// Checks that registrations are still open: after `on_init`, before
 /// `start`.
-fn check_open(what: &str) -> Result<(), HostError> {
+pub(crate) fn check_open(what: &str) -> Result<(), HostError> {
     match with(|r| r.started) {
         None => Err(HostError::new(format!(
             "the component got `{what}` before `on_init`"

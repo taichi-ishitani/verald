@@ -46,8 +46,9 @@ From [design.md](design.md#todo) and [Taken from UVM](design.md#taken-from-uvm).
   `grab` / `lock`; the response handler; `uvm_sequence_library`;
   comparators as scoreboard templates; severity actions; transaction
   recording; end_of_elaboration and the other phases.
-- Settings taken as the component SDK's generated structs rather than
-  sliced from a `Value` (veryl-lang/veryl#3772).
+- Constants read as strings and as `usize`, once the SDK has a trait for
+  what a `Value` converts to
+  ([the proposal](veryl-proposals.md#a-trait-for-what-a-value-converts-to)).
 - Callbacks (`Callbacks<dyn Trait>`, `CallbackContext`): designed, not
   implemented ([Configuration and callbacks](design.md#configuration-and-callbacks)).
 - Arbiters other than `FifoArbiter`: weighted, random, strict, round
@@ -61,8 +62,8 @@ From [design.md](design.md#todo) and [Taken from UVM](design.md#taken-from-uvm).
 - Widening the unbound-handle check to every component's handles
   (`Vec<SequencerHandle<T>>`, `SeqItemPort`)
   ([Implementation notes](design.md#implementation-notes)).
-- Not checked yet: the width an unsized literal is passed with through
-  `option` / `set`; not measured yet: reusing components across tests
+- Not checked yet: the width an unsized literal beyond 32 bits is passed
+  with through `option` / `set`; not measured yet: reusing components across tests
   when the harness is identical ([Runner](design.md#runner)).
 
 ## Parts for VIPs
@@ -169,7 +170,7 @@ From [assertion-design.md](assertion-design.md#deferred-items).
 From [sv-simulators.md](sv-simulators.md#a-prototype): what the prototype
 leaves out.
 
-- Settings and options other than 64-bit integers; runtime arguments
+- Constants and options other than 64-bit integers; runtime arguments
   from plusargs; `verald_set_master_clock`.
 - More than one testbench per simulation; a clock or reset inside a
   modport.
@@ -180,4 +181,5 @@ leaves out.
 ## Veryl
 
 - Proposals to Veryl ([veryl-proposals.md](veryl-proposals.md)): a hook
-  on reset release, `%m` as a format specifier (veryl-lang/veryl#3713).
+  on reset release, `%m` as a format specifier (veryl-lang/veryl#3713), a
+  trait for what a `Value` converts to.

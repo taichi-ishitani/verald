@@ -93,9 +93,9 @@ impl Testbench for Tests {
                     Ok(())
                 });
             }
-            "settings" => {
+            "constants" => {
                 let n = start
-                    .setting("num_masters")
+                    .constant("num_masters")
                     .ok_or("no num_masters")?
                     .as_u64()
                     .map_err(|e| TestError::new(e.to_string()))?;
@@ -357,16 +357,16 @@ fn a_finish_without_start_fails() {
 }
 
 #[test]
-fn settings_are_read_by_the_test() {
+fn constants_are_read_by_the_test() {
     let (mut sim, mut tb) = setup();
     sim.call(&mut tb, "set", &[str("num_masters"), Value::from(4u64)])
         .unwrap();
-    sim.call(&mut tb, "start", &[str("settings")]).unwrap();
+    sim.call(&mut tb, "start", &[str("constants")]).unwrap();
     assert_eq!(take_log(), ["num_masters 4"]);
 }
 
 #[test]
-fn a_setting_no_one_reads_fails_the_start() {
+fn a_constant_no_one_reads_fails_the_start() {
     let (mut sim, mut tb) = setup();
     sim.call(&mut tb, "set", &[str("num_master"), Value::from(4u64)])
         .unwrap();

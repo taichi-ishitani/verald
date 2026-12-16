@@ -35,10 +35,11 @@ use syn::visit_mut::VisitMut;
 use syn::{Block, Expr, Ident, Macro, Pat, Stmt, Type};
 
 use crate::assertion_crate;
+use crate::count::{Count, Test};
 use crate::named::Named;
 use crate::nfa::{Act, Chain, Cond, Nfa, State, Trans};
 use crate::rewrite::{is_macro, location};
-use crate::seq::{self, Count, Node};
+use crate::seq::{self, Node};
 
 /// What a property lowers to.
 pub(crate) struct Lowered {
@@ -775,7 +776,7 @@ impl Lowerer<'_> {
         match (name, args.as_slice()) {
             ("eventually", [x]) => {
                 // Strong: `delay(0..) -> x`, failing at the end if no match.
-                let mut nodes = vec![Node::Delay(Count { min: 0, max: None })];
+                let mut nodes = vec![Node::Delay(Count::from(0))];
                 nodes.extend(seq::sequence(x, self.named)?);
                 self.consequent(nodes, true, Some(failure), env)
             }
@@ -1011,7 +1012,11 @@ impl Lowerer<'_> {
         for (i, state) in nfa.states.iter().enumerate() {
             let mut body = guards(&state.guards, quote!(return;));
             for t in &state.trans {
-                body.extend(match t {
+                let (when, t) = match t {
+                    Trans::When(when, t) => (Some(when), &**t),
+                    t => (None, t),
+                };
+                let code = match t {
                     Trans::Branch {
                         cond,
                         then,
@@ -1051,17 +1056,24 @@ impl Lowerer<'_> {
                     Trans::Chain(c) => {
                         let lo = chain_lo[*c];
                         let chain = &nfa.chains[*c];
-                        let now = if chain.count.min == 0 {
-                            visit(chain.exit)
-                        } else {
-                            quote!()
+                        // Into the chain, unless the delay is 0; on at
+                        // once, where it may be.
+                        let enter = match &chain.count.max {
+                            Some(max) => tested(max.more_than(0), quote!(#out.set(#l, #lo);)),
+                            None => quote!(#out.set(#l, #lo);),
                         };
+                        let now = tested(chain.count.min.at_most(0), visit(chain.exit));
                         quote! {
-                            #out.set(#l, #lo);
+                            #enter
                             #now
                         }
                     }
                     Trans::Accept => quote!(#out.matched(#l);),
+                    Trans::When(..) => unreachable!("a condition holds one transition"),
+                };
+                body.extend(match when {
+                    Some(when) => quote!(if #when { #code }),
+                    None => code,
                 });
             }
             let m = format_ident!("{}_v{}", prefix, i);
@@ -1090,19 +1102,45 @@ impl Lowerer<'_> {
         let label = syn::Lifetime::new("'__verald_chain", Span::call_site());
         for (c, chain) in nfa.chains.iter().enumerate() {
             let lo = chain_lo[c];
-            let hi = lo + chain.count.delay_states() - 1;
-            let arrive_lo = lo + chain.count.min.max(1) - 1;
+            let last = lo + chain.count.delay_states() - 1;
             let sticky = chain.count.max.is_none();
+            // The states a branch arrives from, up to the last one used:
+            // fixed for literals, narrowed by the constants' values
+            // otherwise.
+            let (arrive, narrow, hi) = if chain.count.is_literal() {
+                let arrive_lo = lo + chain.count.min.max.max(1) - 1;
+                let arrive = quote! {
+                    const ARRIVE: #p::States<#words> =
+                        #p::States::<#words>::range(#arrive_lo, #last);
+                };
+                (arrive, quote!(), quote!(#last))
+            } else {
+                let min = chain.count.min.value();
+                let max = match &chain.count.max {
+                    Some(max) => max.value(),
+                    None => min.clone(),
+                };
+                let narrow = quote! {
+                    let __verald_hi = #lo + usize::max(#max, 1) - 1;
+                    #[allow(non_snake_case)]
+                    let ARRIVE = #p::States::<#words>::range(
+                        #lo + usize::max(#min, 1) - 1,
+                        __verald_hi,
+                    );
+                };
+                (quote!(), narrow, quote!(__verald_hi))
+            };
             let exit = visit(chain.exit);
             let checks = guards(&chain.guards, quote!(break #label;));
             moves.push(quote! {
                 #label: {
-                    const ALL: #p::States<#words> = #p::States::<#words>::range(#lo, #hi);
-                    const ARRIVE: #p::States<#words> = #p::States::<#words>::range(#arrive_lo, #hi);
+                    const ALL: #p::States<#words> = #p::States::<#words>::range(#lo, #last);
+                    #arrive
                     if !#states.intersects(&ALL) {
                         break #label;
                     }
                     #checks
+                    #narrow
                     if #states.intersects(&ARRIVE) {
                         #exit
                     }
@@ -1236,12 +1274,13 @@ impl<'a, 'b> Build<'a, 'b> {
                 Ok(next)
             }
             Node::Delay(count) => {
-                if count.max == Some(0) {
+                self.check_count(count, env)?;
+                if count.max.as_ref().is_some_and(|max| max.max == 0) {
                     return Ok(cur);
                 }
                 let exit = self.state();
                 self.nfa.chains.push(Chain {
-                    count: *count,
+                    count: count.clone(),
                     guards: self.guards.clone(),
                     exit,
                 });
@@ -1254,10 +1293,10 @@ impl<'a, 'b> Build<'a, 'b> {
                 self.push(cur, Trans::Eps(w));
                 self.wait_from(b, w, env)
             }
-            Node::Happen(count, b) => self.repeated(*count, cur, env, |this, entry, env| {
+            Node::Happen(count, b) => self.repeated(count, cur, env, |this, entry, env| {
                 this.wait_from(b, entry, env)
             }),
-            Node::Repeat(count, body) => self.repeated(*count, cur, env, |this, entry, env| {
+            Node::Repeat(count, body) => self.repeated(count, cur, env, |this, entry, env| {
                 this.seq(body, entry, env)
             }),
             Node::Group(nodes) => self.seq(nodes, cur, env),
@@ -1316,39 +1355,77 @@ impl<'a, 'b> Build<'a, 'b> {
         Ok(next)
     }
 
+    /// An error if a count names a `let` that hides the constant.
+    fn check_count(&self, count: &Count, env: &Env) -> syn::Result<()> {
+        for name in count.bounds().filter_map(|b| b.name()) {
+            if env.lookup(&name.to_string()).is_some() {
+                return Err(syn::Error::new(
+                    name.span(),
+                    format!("a count is a constant: `{name}` is a `let` here"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Pushes `t` where `test` holds.
+    fn push_when(&mut self, state: usize, test: Test, t: Trans) {
+        match test {
+            Test::Always => self.push(state, t),
+            Test::Never => {}
+            Test::When(when) => self.push(state, Trans::When(when, Box::new(t))),
+        }
+    }
+
     /// `body` `count` times from `cur`, the next time from the edge after
     /// one ends; past `count.min` times, each end is an end of the whole.
     /// An unbounded count repeats its last copy; a count from 0 may skip
-    /// `body` altogether.
+    /// `body` altogether. A constant's count makes the copies its range
+    /// needs, and goes as far as its value.
     fn repeated(
         &mut self,
-        count: Count,
+        count: &Count,
         cur: usize,
         env: &mut Env,
         mut body: impl FnMut(&mut Self, usize, &mut Env) -> syn::Result<usize>,
     ) -> syn::Result<usize> {
+        self.check_count(count, env)?;
         let end = self.state();
-        let copies = count.max.unwrap_or(count.min.max(1));
+        let copies = count.delay_states();
         let mut entry = self.state();
         self.push(cur, Trans::Eps(entry));
-        if count.min == 0 {
-            // None at all: skipped, what follows goes on at this cycle.
-            self.push(cur, Trans::Eps(end));
-        }
+        // None at all: skipped, what follows goes on at this cycle.
+        self.push_when(cur, count.min.at_most(0), Trans::Eps(end));
         for j in 1..=copies {
             let x = body(self, entry, env)?;
-            if j >= count.min {
-                self.push(x, Trans::Eps(end));
-            }
+            self.push_when(x, count.min.at_most(j), Trans::Eps(end));
             if j < copies {
                 let next = self.state();
-                self.push(x, Trans::Tick(next));
+                let more = match &count.max {
+                    Some(max) => max.more_than(j),
+                    None => {
+                        // A constant reached before the last copy: this one
+                        // repeats.
+                        self.push_when(x, count.min.at_most(j), Trans::Tick(entry));
+                        count.min.more_than(j)
+                    }
+                };
+                self.push_when(x, more, Trans::Tick(next));
                 entry = next;
             } else if count.max.is_none() {
                 self.push(x, Trans::Tick(entry));
             }
         }
         Ok(end)
+    }
+}
+
+/// `code` where `test` holds.
+fn tested(test: Test, code: TokenStream2) -> TokenStream2 {
+    match test {
+        Test::Always => code,
+        Test::Never => quote!(),
+        Test::When(when) => quote!(if #when { #code }),
     }
 }
 

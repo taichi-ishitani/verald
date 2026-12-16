@@ -21,6 +21,7 @@ documents refer to what Veryl does instead.
 - [A hook on reset release](#a-hook-on-reset-release)
 - [`%m` as a format specifier](#m-as-a-format-specifier)
 - [`bnum`'s integers as `Packed` types](#bnums-integers-as-packed-types)
+- [A trait for what a `Value` converts to](#a-trait-for-what-a-value-converts-to)
 
 ## Clocking blocks as a language feature (a study)
 
@@ -236,14 +237,15 @@ written then, rather than at the first edge after it.
 Filed as [veryl-lang/veryl#3713](https://github.com/veryl-lang/veryl/issues/3713).
 
 `%m`, the hierarchical name of the current scope, as in SystemVerilog. A
-setting given per instance is best keyed by the HDL hierarchy (each module
+constant given per instance is best keyed by the HDL hierarchy (each module
 of the harness sets its own: `u_apb[0].data_width`). With `%m` among the
 format specifiers (`$display` and the like), a key can be written as
 `"%m.data_width"`. For it to reach a component method as a string, either
 the string argument of a method call is formatted before the call
 (`tb.set("%m.data_width", W)`), or a formatted string (an `$sformatf`
-equivalent) can be passed as an argument (today only string literals
-arrive as strings; other expressions arrive as bits).
+equivalent) can be passed as an argument (today an expression of type
+`string` arrives as a string, but the simulator rejects `$sformatf` as an
+argument).
 
 ## `bnum`'s integers as `Packed` types
 
@@ -265,3 +267,31 @@ the SDK: the orphan rule keeps Verald from implementing the SDK's trait
 for `bnum`'s types. Verald depends on the pull request's commit until it
 is merged and released
 ([host-layer-design.md](host-layer-design.md#wide-integers-from-bnum)).
+
+## A trait for what a `Value` converts to
+
+Not filed. An argument taken as a `Value` (a constant's) is converted by its
+reader, which knows the type: a `Packed` one from bits, or a `String` from
+a string. One generic method reading either (`get::<V>(key)`) needs a trait
+over both, which only the SDK can define:
+
+```rust
+pub trait FromValue: Sized {
+    fn from_value(value: &Value) -> Result<Self>;
+}
+impl<T: Packed> FromValue for T { .. }
+impl FromValue for String { .. }
+impl FromValue for usize { .. }
+```
+
+In Verald the implementations conflict (E0119): the SDK might implement
+`Packed` for `String` one day, as far as rustc knows. `Packed` itself is
+not for strings, which are not bits.
+
+Its conversion from bits should go by the value rather than the width, as
+Verald's constants do: an argument comes with its expression's width, 32
+bits for `7`, which `Packed::from_value` rejects for a `u8`.
+`Packed::from_value` stays as it is, since it checks signals' widths.
+
+Until then, Verald's constants are read as `Packed` types only; a string is
+not read, and a `usize` is read as a `u32`.

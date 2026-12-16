@@ -3,8 +3,8 @@
 //! `docs/host-layer-design.md`.
 //!
 //! The layer also keeps the test module's registrations (`registry`) and
-//! its `start`, which closes them, and generates a component over its
-//! subscribers (`component!`).
+//! constants (`constants`), and its `start`, which closes them, and
+//! generates a component over its subscribers (`component!`).
 //!
 //! Signals are read and written only within a hook, with clocking-block
 //! semantics: a read returns the value before the edge, a write reaches the
@@ -12,6 +12,7 @@
 //! for its duration.
 
 mod component;
+pub mod constants;
 mod registry;
 
 use std::cell::{Cell, RefCell};
@@ -189,7 +190,8 @@ pub mod entry {
     }
 
     /// The test module's `start`: closes the registrations, then calls the
-    /// subscribers' `on_start` within the hook's frame.
+    /// subscribers' `on_start` within the hook's frame. A constant none of
+    /// them read is an error.
     pub fn start(
         ctx: &mut SimCtx,
         test: Option<&str>,
@@ -199,7 +201,7 @@ pub mod entry {
         let Some(_guard) = enter(ctx) else {
             return Ok(());
         };
-        let result = dispatch(test);
+        let result = dispatch(test).and_then(|()| constants::check_read());
         leave();
         result.map_err(failure)
     }
@@ -272,6 +274,7 @@ fn init() {
     FAILED.set(false);
     RESETS.with(|r| r.borrow_mut().clear());
     registry::init();
+    constants::init();
 }
 
 /// Every runtime argument as given (`--runtime-arg`), in order, overridden

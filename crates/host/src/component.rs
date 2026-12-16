@@ -3,9 +3,10 @@
 /// Defines a Veryl component `$ty` over subscribers, without exporting it:
 /// a struct holding one field per subscriber, each hook dispatched to them
 /// in the order given, and the registration methods (`set_clock`,
-/// `set_reset`, `set_modport`, `set_input`, `set_output`). The methods
-/// after the struct are added to the component's: `start` among them,
-/// which calls `self.__verald_on_start(test)` through
+/// `set_reset`, `set_modport`, `set_input`, `set_output`) and `set`, which
+/// gives a constant. The methods after the struct are added to the
+/// component's: `start` among them, which calls
+/// `self.__verald_on_start(test)` through
 /// [`entry::start`](crate::entry::start), since only the caller knows
 /// whether the component takes a test's name.
 ///
@@ -155,6 +156,16 @@ macro_rules! component {
                 sig: ::veryl_component::OutputPort,
             ) -> ::veryl_component::Result<()> {
                 $crate::entry::register($crate::registrations::set_output(name, sig))
+            }
+
+            /// Gives a constant, read by the subscribers when they start.
+            fn set(
+                &mut self,
+                _ctx: &mut ::veryl_component::SimCtx,
+                key: ::std::string::String,
+                value: ::veryl_component::Value,
+            ) -> ::veryl_component::Result<()> {
+                $crate::entry::register($crate::constants::set(key, value))
             }
 
             $($methods)*

@@ -4,7 +4,7 @@
 //! The component holds nothing; the runtime's state is thread-local (see
 //! `state`). The test module registers clocks, resets and interfaces (with
 //! the host layer, whose table the runtime builds its clocks and resets
-//! over at `start`), gives options and settings, then calls `start`, as
+//! over at `start`), gives options and constants, then calls `start`, as
 //! UVM's `run_test`:
 //!
 //! ```veryl
@@ -38,7 +38,7 @@ use crate::clocking::Clocks;
 use crate::executor::{self, Polled};
 use crate::host::{self, HookSubscriber, HostError, Ports, registrations};
 use crate::signals::{Clock, ClockState, Reset, ResetState};
-use crate::state::{self, EndHandler, Phase, ResetHandler, RunEnd, Setting, with_state};
+use crate::state::{self, EndHandler, Phase, ResetHandler, RunEnd, with_state};
 
 type HookResult = veryl_component::Result<()>;
 
@@ -116,14 +116,10 @@ impl Start {
         registered_output(path)
     }
 
-    /// The setting the test module gave as `key` (`tb.set(key, value)`),
-    /// if any. A setting no one reads fails the start.
-    pub fn setting(&self, key: &str) -> Option<Value> {
-        with_state(|s| {
-            let setting = s.settings.iter_mut().find(|setting| setting.key == key)?;
-            setting.read = true;
-            Some(setting.value.clone())
-        })
+    /// The constant the test module gave as `key` (`tb.set(key, value)`),
+    /// if any. A constant no one reads fails the start.
+    pub fn constant(&self, key: &str) -> Option<Value> {
+        host::constants::value(key)
     }
 
     /// Spawns a task for the run phase; `owner` names it in messages. It is
@@ -637,22 +633,6 @@ fn take_runtime_args<T: Testbench>() -> Result<Option<String>, TestError> {
     }
 }
 
-/// `set(key, value)`: a setting for the test, read when it starts.
-pub fn set(_ctx: &mut SimCtx, key: String, value: Value) -> HookResult {
-    in_setup("set")?;
-    if with_state(|s| s.settings.iter().any(|setting| setting.key == key)) {
-        bail!("setting `{key}` is given twice");
-    }
-    with_state(|s| {
-        s.settings.push(Setting {
-            key,
-            value,
-            read: false,
-        })
-    });
-    Ok(())
-}
-
 /// Starts the test `test`, at the test module's `start`: builds the clocks
 /// and resets over the registrations, takes the runtime arguments, and lets
 /// the testbench spawn its tasks.
@@ -678,21 +658,8 @@ fn start<T: Testbench>(test: &str) -> Result<(), TestError> {
         if !start.main {
             return Err(TestError::new("the testbench set no main task"));
         }
-        let unread: Vec<String> = with_state(|s| {
-            s.settings
-                .iter()
-                .filter(|setting| !setting.read)
-                .map(|setting| format!("`{}`", setting.key))
-                .collect()
-        });
-        if unread.is_empty() {
-            Ok(())
-        } else {
-            Err(TestError::new(format!(
-                "settings no one read (misspelt?): {}",
-                unread.join(", ")
-            )))
-        }
+        // Before any task runs.
+        Ok(host::constants::check_read()?)
     });
     match result {
         Ok(()) => {

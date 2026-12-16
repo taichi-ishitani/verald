@@ -32,7 +32,7 @@ package verald_dpi_pkg;
     import "DPI-C" function int verald_set_input(input string name, input int key);
     import "DPI-C" function int verald_set_output(input string name, input int key);
 
-    // The framework's options and the test's settings; 0 if done.
+    // The framework's options and the test's constants; 0 if done.
     import "DPI-C" function int verald_option(input string key, input longint value);
     import "DPI-C" function int verald_set(input string key, input longint value);
 

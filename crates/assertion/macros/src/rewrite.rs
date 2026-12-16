@@ -15,6 +15,7 @@ use syn::{Block, Expr, FnArg, Ident, ImplItemFn, Macro, Pat, Stmt, Token};
 
 use crate::assertion_crate;
 use crate::block::{Kind, history_param, signals_param};
+use crate::count::{Bound, Constants};
 
 /// Where `span` is in the source, as verald-assertion's `Location`: the
 /// crate's name and the file's path from the crate's directory
@@ -177,6 +178,7 @@ fn pat_names(pat: &Pat) -> Vec<String> {
 pub(crate) fn rewrite_names(
     method: &mut ImplItemFn,
     signals: &[String],
+    constants: &Constants,
     kinds: &HashMap<String, Kind>,
     kind: Kind,
 ) -> syn::Result<usize> {
@@ -188,6 +190,7 @@ pub(crate) fn rewrite_names(
     }
     let mut rewrite = Names {
         signals,
+        constants,
         kinds,
         kind,
         scopes: vec![params],
@@ -204,12 +207,14 @@ pub(crate) fn rewrite_names(
 
 struct Names<'a> {
     signals: &'a [String],
+    constants: &'a Constants,
     kinds: &'a HashMap<String, Kind>,
     /// The kind of the method rewritten.
     kind: Kind,
     scopes: Vec<HashSet<String>>,
-    /// Within `past(x, n)`'s `x`: `n`, the samples names are read from.
-    past: Option<usize>,
+    /// Within `past(x, n)`'s `x`: `n` as the generated code reads it, the
+    /// samples names are read from.
+    past: Option<TokenStream2>,
     /// The most edges back a `past` reads.
     depth: usize,
     error: Option<syn::Error>,
@@ -283,25 +288,32 @@ impl Names<'_> {
         }
         let args: Vec<&Expr> = call.args.iter().collect();
         let (arg, n) = match (name.as_str(), args.as_slice()) {
-            ("past", [x]) => (*x, 1),
+            ("past", [x]) => (*x, Bound::literal(1)),
             ("past", [x, n]) => {
-                let n = match n {
-                    Expr::Lit(syn::ExprLit {
-                        lit: syn::Lit::Int(int),
-                        ..
-                    }) => int.base10_parse::<usize>().ok().filter(|n| *n >= 1),
-                    _ => None,
-                };
-                let Some(n) = n else {
-                    self.error(syn::Error::new(
-                        args[1].span(),
-                        "`past`'s count is an integer literal, 1 or more",
-                    ));
-                    return Some(Expr::Call(call.clone()));
-                };
-                (*x, n)
+                let bound = self.constants.bound(n).and_then(|n| {
+                    if n.min == 0 {
+                        return Err(syn::Error::new(
+                            args[1].span(),
+                            "`past`'s count is 1 or more",
+                        ));
+                    }
+                    match n.name() {
+                        Some(name) if self.shadowed(&name.to_string()) => Err(syn::Error::new(
+                            name.span(),
+                            format!("a count is a constant: `{name}` is a `let` here"),
+                        )),
+                        _ => Ok(n),
+                    }
+                });
+                match bound {
+                    Ok(n) => (*x, n),
+                    Err(error) => {
+                        self.error(error);
+                        return Some(Expr::Call(call.clone()));
+                    }
+                }
             }
-            (_, [x]) if name != "past" => (*x, 1),
+            (_, [x]) if name != "past" => (*x, Bound::literal(1)),
             _ => {
                 self.error(syn::Error::new(
                     call.span(),
@@ -318,11 +330,14 @@ impl Names<'_> {
             self.error(error);
             return Some(Expr::Call(call.clone()));
         }
-        self.depth = self.depth.max(n);
+        self.depth = self.depth.max(n.max);
+        // The count read as any name is, from the current samples.
+        let mut count: Expr = syn::parse2(n.value()).expect("a count");
+        self.visit_expr_mut(&mut count);
         let mut now = arg.clone();
         self.visit_expr_mut(&mut now);
         let mut before = arg.clone();
-        self.past = Some(n);
+        self.past = Some(quote!(#count));
         self.visit_expr_mut(&mut before);
         self.past = None;
         let a = assertion_crate();
@@ -391,7 +406,7 @@ impl VisitMut for Names<'_> {
                     let name = ident.to_string();
                     if self.signals.contains(&name) && !self.shadowed(&name) {
                         // Located at the name, in the macro's context.
-                        let read = match self.past {
+                        let read = match &self.past {
                             None => {
                                 let s = signals_param();
                                 quote!((#s.#ident))

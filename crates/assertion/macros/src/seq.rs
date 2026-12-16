@@ -7,8 +7,9 @@ use proc_macro2::{Spacing, Span, TokenStream as TokenStream2, TokenTree};
 use quote::ToTokens;
 use syn::parse::{Parse, ParseStream};
 use syn::spanned::Spanned;
-use syn::{Expr, Ident, Lit, RangeLimits, Token, Type};
+use syn::{Expr, Ident, Token, Type};
 
+use crate::count::Count;
 use crate::named::Named;
 
 /// An element of a sequence. (Sizes do not matter: these live only while
@@ -34,24 +35,6 @@ pub(crate) enum Node {
     Until(Expr, Expr),
     /// A named sequence's body, expanded: its elements in place.
     Group(Vec<Node>),
-}
-
-/// A count or a range of them: `n`, `m..=n`, `m..` (`max` is `None`).
-#[derive(Clone, Copy)]
-pub(crate) struct Count {
-    pub min: usize,
-    pub max: Option<usize>,
-}
-
-impl Count {
-    /// The NFA states a delay takes: one per cycle counted, the last one
-    /// staying for an unbounded delay.
-    pub fn delay_states(&self) -> usize {
-        match self.max {
-            Some(max) => max,
-            None => self.min.max(1),
-        }
-    }
 }
 
 /// Properties ending a body, not elements of a sequence.
@@ -172,7 +155,7 @@ fn node(expr: Expr, named: &Named) -> syn::Result<Node> {
     }
     match name.as_str() {
         "delay" => match args.as_slice() {
-            [n] => Ok(Node::Delay(count(n, 0, "a delay")?)),
+            [n] => Ok(Node::Delay(named.constants.count(n)?)),
             _ => Err(usage(
                 "`delay` takes a count or a range: `delay(1)`, `delay(1..=3)`, `delay(1..)`",
             )),
@@ -182,14 +165,17 @@ fn node(expr: Expr, named: &Named) -> syn::Result<Node> {
             _ => Err(usage("`wait` takes a boolean: `wait(ack)`")),
         },
         "happen" => match args.as_slice() {
-            [n, b] => Ok(Node::Happen(repetitions(n, "`happen`")?, (*b).clone())),
+            [n, b] => Ok(Node::Happen(
+                named.constants.repetitions(n, "`happen`")?,
+                (*b).clone(),
+            )),
             _ => Err(usage(
                 "`happen` takes a count or a range, and a boolean: `happen(3, ack)`",
             )),
         },
         "repeat" => match args.as_slice() {
             [n, s] => Ok(Node::Repeat(
-                repetitions(n, "`repeat`")?,
+                named.constants.repetitions(n, "`repeat`")?,
                 sequence(s, named)?,
             )),
             _ => Err(usage(
@@ -225,69 +211,4 @@ pub(crate) fn sequence(arg: &Expr, named: &Named) -> syn::Result<Vec<Node>> {
     }
     let element = syn::parse2::<Element>(arg.to_token_stream())?;
     Ok(vec![element_node(element, named)?])
-}
-
-fn literal(expr: &Expr) -> syn::Result<usize> {
-    if let Expr::Lit(lit) = expr
-        && let Lit::Int(int) = &lit.lit
-    {
-        return int.base10_parse();
-    }
-    Err(syn::Error::new(
-        expr.span(),
-        "a count is an integer literal",
-    ))
-}
-
-/// `n`, `m..=n` or `m..`, each at least `least`.
-fn count(arg: &Expr, least: usize, what: &str) -> syn::Result<Count> {
-    let count = match arg {
-        Expr::Range(range) => {
-            let min = match &range.start {
-                Some(start) => literal(start)?,
-                None => 0,
-            };
-            let max = match (&range.limits, &range.end) {
-                (RangeLimits::Closed(_), Some(end)) => Some(literal(end)?),
-                (RangeLimits::HalfOpen(_), None) => None,
-                _ => {
-                    return Err(syn::Error::new(range.span(), "a range is `m..=n` or `m..`"));
-                }
-            };
-            if let Some(max) = max
-                && max < min
-            {
-                return Err(syn::Error::new(range.span(), "an empty range"));
-            }
-            Count { min, max }
-        }
-        other => {
-            let n = literal(other)?;
-            Count {
-                min: n,
-                max: Some(n),
-            }
-        }
-    };
-    if count.min < least {
-        return Err(syn::Error::new(
-            arg.span(),
-            format!("{what}'s count is {least} or more"),
-        ));
-    }
-    Ok(count)
-}
-
-/// A repetition's count: a range may start at 0 (none at all: the element
-/// is skipped, and what follows goes on at the same cycle), but a count is
-/// 1 or more.
-fn repetitions(arg: &Expr, what: &str) -> syn::Result<Count> {
-    let count = count(arg, 0, what)?;
-    if count.max == Some(0) {
-        return Err(syn::Error::new(
-            arg.span(),
-            format!("{what}'s count is 1 or more; a range may start at 0 (`0..=2`)"),
-        ));
-    }
-    Ok(count)
 }

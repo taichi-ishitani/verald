@@ -213,7 +213,7 @@ and `examples/regblock`.
    `register_test!`, and export the testbench once with
    `verald::export!("name")`; it is instantiated as `$comp::name`.
 5. In a `#[test]` module, register the clocks, resets and interfaces, give
-   options (`tb.option`) and settings (`tb.set`), and start a test by its
+   options (`tb.option`) and constants (`tb.set`), and start a test by its
    registered name (`tb.start`).
 6. Run `veryl +nightly test`. Runtime arguments override the test module:
    `--runtime-arg=VERALD_TESTNAME=<test>` starts another test, and

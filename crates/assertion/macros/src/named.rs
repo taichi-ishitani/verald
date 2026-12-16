@@ -17,6 +17,8 @@ use proc_macro2::{Delimiter, Group, Span, TokenStream as TokenStream2, TokenTree
 use quote::{format_ident, quote};
 use syn::{Expr, Ident, Type};
 
+use crate::count::Constants;
+
 /// A named sequence or property: its parameters, and its body as written
 /// (a sequence's `seq!` tokens, a property's block).
 pub(crate) struct Item {
@@ -32,6 +34,8 @@ pub(crate) struct Named {
     /// The properties that take time (hold a `seq!`, a property call such
     /// as `eventually`, or a call of one that does).
     pub temporal: HashSet<String>,
+    /// The block's constants, which counts may name.
+    pub constants: Constants,
     /// The items being expanded, innermost last.
     stack: RefCell<Vec<String>>,
     /// Numbers the expansions, for the renamed `let`s.

@@ -504,7 +504,7 @@ one way to bundle (no tuples), so there is no limit on the count. A user may
 also write a named bundle of their own. A spec implements only the methods
 it needs and is used up while the test is made, so the test keeps neither
 it nor a type parameter for it; the build itself (how the env is made) is
-never rewritten. `SetupContext` gives the setup the settings the test
+never rewritten. `SetupContext` gives the setup the constants the test
 module passed with `set` (`setup_context.get`, see [Runner](#runner)), random numbers
 (from the test's seed) and logging.
 
@@ -1600,10 +1600,10 @@ Decided:
     any usual test, so that a hung one still ends now that the test module
     keeps its clocks running with no bound of its own (`clk.start()`). The
     `timeout` option (`VERALD_TIMEOUT`) sets a test's; `0` is no limit.
-- Settings are given by the Veryl test module (the shared harness), which
-  calls methods before `start`, as often as needed; runtime arguments
+- Options and constants are given by the Veryl test module (the shared
+  harness), which calls methods before `start`, as often as needed; runtime arguments
   override them where UVM's plusargs would (below). The framework's
-  options and the testbench's own settings are apart, as UVM's `+UVM_*`
+  options and the testbench's own constants are apart, as UVM's `+UVM_*`
   plusargs are from a testbench's own:
 
   ```veryl
@@ -1616,38 +1616,45 @@ Decided:
   }
   ```
 
-  - A method argument reaches the component as a `Value`: a string literal
-    as a string, any other expression (a number, `1'b1`, an enum value, a
-    variable, a Veryl parameter) as bits of its width. Strings can only be
-    literals.
+  - A method argument reaches the component as a `Value`: an expression of
+    type `string` (a literal, a constant, a variable) as a string, any other
+    (a number, `1'b1`, an enum value, a struct, a variable, a Veryl
+    parameter) as bits of its width.
   - `option(key, value)`: `core` declares each option with its type
     (`timeout`, `max_errors`) and converts the value: integers and `bool`
     from bits (failing if they do not fit), strings from strings, an enum
     from its name or its value. An unknown option or a mismatched value
     fails the call, which fails the Veryl test at once, listing the options
     and their types.
-  - `set(key, value)`: the testbench's settings from the design, kept as
+  - `set(key, value)`: the testbench's constants from the design, kept as
     given until the test's `setup` reads them typed:
-    `setup_context.get::<usize>("num_masters")?` (failing if missing or mismatched) or
+    `setup_context.get::<u32>("num_masters")?` (failing if missing or mismatched) or
     `setup_context.get_or("num_masters", 1)?`. A key no one has read once `setup`
     returns is an error, so a misspelt key is not ignored. The two never
-    share a key space, so a testbench may name a setting as it likes.
-  - The runtime's exported component has the two generic methods and hands
-    their keys and values to `core`, so the runtime needs no knowledge of
-    either.
-  - Not checked yet: the width an unsized literal (`200000`) is
-    passed with; values beyond 32 bits may need a sized literal (`64'd..`).
+    share a key space, so a testbench may name a constant as it likes.
+    Its type is a `Packed` one, so a struct or an enum `import!` generates
+    is read as it is (`get::<bus_pkg::Config>("config")?`); strings and
+    `usize` are not (see
+    [veryl-proposals.md](veryl-proposals.md#a-trait-for-what-a-value-converts-to)).
+    The constants are kept by the host layer, so that assertion blocks read
+    them too (`#[constant]` fields, see
+    [assertion-design.md](assertion-design.md#constants)), with or without
+    the testbench.
+  - The exported component has the two generic methods; the runtime hands
+    an option's key and value to `core`, and a constant is kept until it is
+    read, so the runtime needs no knowledge of either.
+  - An unsized literal (`200000`) is passed as 32 bits; not checked yet:
+    one beyond 32 bits, which may need a sized literal (`64'd..`).
   - Every value from the design, a bus's width included, comes through
     `set`, so that values have one source rather than several. A modport
     found with `scope.modport(..)` is not read for values.
-  - Values are assigned on the Veryl side, so Veryl is their source; one
-    value per `set` is the way until settings are taken as the structs
-    `import!` generates (see [TODO](#todo)).
+  - Values are assigned on the Veryl side, so Veryl is their source; those
+    that go together are one `set` of a struct.
 
 - Runtime arguments (`veryl test --runtime-arg=..`, Veryl's plusargs;
   [veryl-lang/veryl#3717](https://github.com/veryl-lang/veryl/pull/3717))
   override the test module, as UVM's `+UVM_*` plusargs do `run_test` and
-  the testbench's own settings:
+  the testbench's own arguments:
 
   ```
   veryl +nightly test -t regblock_test --runtime-arg=VERALD_TESTNAME=ReverseTest --runtime-arg=VERALD_LOG_LEVEL=debug
@@ -1664,7 +1671,7 @@ Decided:
     a flag, fails the start as `tb.option` would: a misspelt one is not
     ignored. A value reads as an integer if it is one, otherwise as a
     string. `testname` is not an option's name.
-  - No prefix overrides settings (`tb.set`): a test reads its own arguments
+  - No prefix overrides constants (`tb.set`): a test reads its own arguments
     instead, typed, from anywhere and without a context, as UVM's command
     line processor is reached: `runtime_arg_value::<u32>("ROUNDS")?`
     (`None` if not given; an error naming the argument if it is a flag or
@@ -1745,7 +1752,7 @@ What each side holds where they meet:
 | Errors and the result | | counts them and reports the result |
 | Seeds | passes on the seed from Veryl | derives every component's and sequence's |
 | Logging | a sink | paths, severities, counts |
-| The entry point | the macro that exports the Veryl component takes a function to call at `start`, and passes `option` and `set` on | gives the function that looks the test up by name and builds it, the options it accepts, and the settings for `setup` |
+| The entry point | the macro that exports the Veryl component takes a function to call at `start`, and passes `option` and `set` on | gives the function that looks the test up by name and builds it, the options it accepts, and the constants for `setup` |
 
 Static dispatch across the crates is kept with generics and `#[inline]`, so
 the split costs nothing per edge.
@@ -1914,10 +1921,6 @@ None at present; deferred work is under [TODO](#todo).
 ## TODO
 
 ### Verald
-
-- Settings taken as the structs the component SDK's `import!` generates
-  ([veryl-lang/veryl#3772](https://github.com/veryl-lang/veryl/pull/3772))
-  rather than sliced from a `Value`.
 
 - A sequencer's own methods sending items, so that a VIP's API can be
   methods of its sequencer, with no proxy: each call takes a sequence id

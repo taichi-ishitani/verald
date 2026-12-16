@@ -1,14 +1,14 @@
 //! Parsing the fields of a signal struct (`#[input]`, `#[output]`,
-//! `#[modport]`, `#[clock]`, `#[reset]`) and the code shared by the structs
-//! generated over them: `#[clocking]` in the testbench's macros, assertion
-//! blocks in the assertions'.
+//! `#[modport]`, `#[clock]`, `#[reset]`, `#[constant]`) and the
+//! code shared by the structs generated over them: `#[clocking]` in the
+//! testbench's macros, assertion blocks in the assertions'.
 
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
 use syn::ext::IdentExt;
 use syn::parse::{Parse, ParseStream};
 use syn::spanned::Spanned;
-use syn::{Expr, Field, Fields, Ident, ItemStruct, Type};
+use syn::{Attribute, Expr, Field, Fields, Ident, ItemStruct, LitInt, Type};
 
 /// The role a field attribute gives a field.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -20,6 +20,8 @@ pub enum Role {
     Clock,
     /// The block's reset (`#[reset] rst: Reset`).
     Reset,
+    /// A value given once, at the start (`#[constant] limit: u32`).
+    Constant,
 }
 
 pub struct FieldSpec {
@@ -28,11 +30,23 @@ pub struct FieldSpec {
     pub role: Role,
     /// The member name the field binds to.
     pub name: String,
-    /// An output's initial value (`#[output(init = ..)]`), driven by `init`.
+    /// An output's initial value (`#[output(init = ..)]`), driven by `init`,
+    /// or a constant's default (`#[constant(default = ..)]`).
     pub init: Option<Expr>,
     /// A modport's members' initial values (`#[modport(init(valid = false))]`),
     /// driven by `init`.
     pub modport_init: Vec<(Ident, Expr)>,
+    /// A constant's declared ranges (`#[constant(range = 1..=16)]`), or its
+    /// members' (`#[constant(range(max_wait = 1..=16))]`).
+    pub ranges: Vec<MemberRange>,
+}
+
+/// The range declared for a constant's member, by its path in the constant
+/// (`burst.len`), empty for the constant itself.
+pub struct MemberRange {
+    pub member: Vec<Ident>,
+    pub min: LitInt,
+    pub max: LitInt,
 }
 
 /// The name of the hidden field generated code keeps its state in.
@@ -48,36 +62,110 @@ pub fn take_fields(item: &mut ItemStruct, roles: &[Role]) -> syn::Result<Vec<Fie
     };
     let mut specs = Vec::new();
     for field in fields.named.iter_mut() {
-        let (role, init, modport_init) = take_role(field, roles)?;
-        let ident = field.ident.clone().expect("named field");
-        specs.push(FieldSpec {
-            name: ident.unraw().to_string(),
-            ident,
-            ty: field.ty.clone(),
-            role,
-            init,
-            modport_init,
-        });
+        specs.push(take_role(field, roles)?.into_field(field));
     }
     Ok(specs)
 }
 
 /// The initial value of `#[output(init = ..)]`.
-struct InitArg {
-    expr: Expr,
-}
-
-impl Parse for InitArg {
-    fn parse(input: ParseStream) -> syn::Result<Self> {
+fn init_arg(attr: &Attribute) -> syn::Result<Expr> {
+    attr.parse_args_with(|input: ParseStream| {
         let key: Ident = input.parse()?;
         if key != "init" {
             return Err(syn::Error::new(key.span(), "expected `init = <value>`"));
         }
         input.parse::<syn::Token![=]>()?;
-        Ok(InitArg {
-            expr: input.parse()?,
-        })
+        input.parse()
+    })
+}
+
+/// The arguments of `#[constant(default = .., range = ..)]`: the default,
+/// and the range of the constant or (`range(a = .., b.c = ..)`) of its
+/// members.
+#[derive(Default)]
+struct ConstantArgs {
+    default: Option<Expr>,
+    ranges: Vec<MemberRange>,
+}
+
+impl Parse for ConstantArgs {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        let mut args = ConstantArgs::default();
+        while !input.is_empty() {
+            let key: Ident = input.parse()?;
+            let twice = match key.to_string().as_str() {
+                "default" => {
+                    input.parse::<syn::Token![=]>()?;
+                    args.default.replace(input.parse()?).is_some()
+                }
+                "range" => {
+                    let given = !args.ranges.is_empty();
+                    if input.peek(syn::token::Paren) {
+                        let content;
+                        syn::parenthesized!(content in input);
+                        member_ranges(&content, &mut args.ranges)?;
+                    } else {
+                        input.parse::<syn::Token![=]>()?;
+                        args.ranges.push(member_range(Vec::new(), input)?);
+                    }
+                    given
+                }
+                _ => {
+                    return Err(syn::Error::new(
+                        key.span(),
+                        "expected `default = <value>`, `range = m..=n` or \
+                         `range(member = m..=n, ..)`",
+                    ));
+                }
+            };
+            if twice {
+                return Err(syn::Error::new(
+                    key.span(),
+                    format!("`{key}` is given twice"),
+                ));
+            }
+            if input.is_empty() {
+                break;
+            }
+            input.parse::<syn::Token![,]>()?;
+        }
+        Ok(args)
     }
+}
+
+/// `a = m..=n, b.c = m..=n`.
+pub fn member_ranges(input: ParseStream, ranges: &mut Vec<MemberRange>) -> syn::Result<()> {
+    while !input.is_empty() {
+        let member: Vec<Ident> =
+            syn::punctuated::Punctuated::<Ident, syn::Token![.]>::parse_separated_nonempty(input)?
+                .into_iter()
+                .collect();
+        if ranges.iter().any(|r| r.member == member) {
+            return Err(syn::Error::new(
+                member[0].span(),
+                "the member's range is given twice",
+            ));
+        }
+        input.parse::<syn::Token![=]>()?;
+        ranges.push(member_range(member, input)?);
+        if input.is_empty() {
+            break;
+        }
+        input.parse::<syn::Token![,]>()?;
+    }
+    Ok(())
+}
+
+/// `m..=n`, of integer literals.
+fn member_range(member: Vec<Ident>, input: ParseStream) -> syn::Result<MemberRange> {
+    let form = |e: syn::Error| syn::Error::new(e.span(), "a range is `m..=n`, of integer literals");
+    let min: LitInt = input.parse().map_err(form)?;
+    input.parse::<syn::Token![..=]>().map_err(form)?;
+    let max: LitInt = input.parse().map_err(form)?;
+    if min.base10_parse::<u128>()? > max.base10_parse::<u128>()? {
+        return Err(syn::Error::new(min.span(), "an empty range"));
+    }
+    Ok(MemberRange { member, min, max })
 }
 
 /// The initial values of `#[modport(init(a = .., b = ..))]`.
@@ -117,8 +205,29 @@ impl Parse for ModportInit {
     }
 }
 
-/// A field's role, an output's initial value, and a modport's members'.
-type RoleSpec = (Role, Option<Expr>, Vec<(Ident, Expr)>);
+/// A field's role, and the arguments of its attribute, as [`FieldSpec`]
+/// holds them.
+struct RoleSpec {
+    role: Role,
+    init: Option<Expr>,
+    modport_init: Vec<(Ident, Expr)>,
+    ranges: Vec<MemberRange>,
+}
+
+impl RoleSpec {
+    fn into_field(self, field: &Field) -> FieldSpec {
+        let ident = field.ident.clone().expect("named field");
+        FieldSpec {
+            name: ident.unraw().to_string(),
+            ident,
+            ty: field.ty.clone(),
+            role: self.role,
+            init: self.init,
+            modport_init: self.modport_init,
+            ranges: self.ranges,
+        }
+    }
+}
 
 /// Removes the tagged fields of a struct and returns their specs, leaving
 /// the fields without a role attribute (an assertion block's auxiliary
@@ -134,17 +243,7 @@ pub fn take_tagged_fields(item: &mut ItemStruct, roles: &[Role]) -> syn::Result<
     let mut rest = syn::punctuated::Punctuated::new();
     for mut field in std::mem::take(&mut fields.named) {
         match field_role(&mut field, roles)? {
-            Some((role, init, modport_init)) => {
-                let ident = field.ident.clone().expect("named field");
-                specs.push(FieldSpec {
-                    name: ident.unraw().to_string(),
-                    ident,
-                    ty: field.ty.clone(),
-                    role,
-                    init,
-                    modport_init,
-                });
-            }
+            Some(spec) => specs.push(spec.into_field(&field)),
             None => rest.push(field),
         }
     }
@@ -162,6 +261,7 @@ fn take_role(field: &mut Field, roles: &[Role]) -> syn::Result<RoleSpec> {
                 Role::Modport => "`#[modport]`",
                 Role::Clock => "`#[clock]`",
                 Role::Reset => "`#[reset]`",
+                Role::Constant => "`#[constant]`",
             })
             .collect();
         let expected = match names.split_last() {
@@ -173,13 +273,13 @@ fn take_role(field: &mut Field, roles: &[Role]) -> syn::Result<RoleSpec> {
     })
 }
 
-/// Removes the field's role attribute and returns the role (and an
-/// output's initial value, or a modport's members'); `None` for a field
-/// with none.
+/// Removes the field's role attribute and returns the role with the
+/// attribute's arguments; `None` for a field with none.
 fn field_role(field: &mut Field, roles: &[Role]) -> syn::Result<Option<RoleSpec>> {
     let mut role = None;
     let mut init = None;
     let mut modport_init = Vec::new();
+    let mut ranges = Vec::new();
     let mut rest = Vec::new();
     for attr in field.attrs.drain(..) {
         let this = [
@@ -188,6 +288,7 @@ fn field_role(field: &mut Field, roles: &[Role]) -> syn::Result<Option<RoleSpec>
             ("modport", Role::Modport),
             ("clock", Role::Clock),
             ("reset", Role::Reset),
+            ("constant", Role::Constant),
         ]
         .into_iter()
         .find(|(name, role)| attr.path().is_ident(name) && roles.contains(role))
@@ -195,7 +296,11 @@ fn field_role(field: &mut Field, roles: &[Role]) -> syn::Result<Option<RoleSpec>
         match this {
             Some(this) => {
                 if this == Role::Output && matches!(attr.meta, syn::Meta::List(_)) {
-                    init = Some(attr.parse_args::<InitArg>()?.expr);
+                    init = Some(init_arg(&attr)?);
+                } else if this == Role::Constant && matches!(attr.meta, syn::Meta::List(_)) {
+                    let args = attr.parse_args::<ConstantArgs>()?;
+                    init = args.default;
+                    ranges = args.ranges;
                 } else if this == Role::Modport && matches!(attr.meta, syn::Meta::List(_)) {
                     modport_init = attr.parse_args::<ModportInit>()?.members;
                 } else {
@@ -209,7 +314,12 @@ fn field_role(field: &mut Field, roles: &[Role]) -> syn::Result<Option<RoleSpec>
         }
     }
     field.attrs = rest;
-    Ok(role.map(|role| (role, init, modport_init)))
+    Ok(role.map(|role| RoleSpec {
+        role,
+        init,
+        modport_init,
+        ranges,
+    }))
 }
 
 /// Binds the fields' values: an output's initial value where it has one

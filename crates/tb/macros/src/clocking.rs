@@ -151,7 +151,7 @@ pub(crate) fn clocking(attr: TokenStream2, item: TokenStream2) -> syn::Result<To
                 }
             }
             Role::Clock => quote!(#ident: #ck::Clocks::clock(signals, #path)?),
-            Role::Reset => unreachable!("rejected above"),
+            Role::Reset | Role::Constant => unreachable!("not a clocking block's role"),
             Role::Input | Role::Output => {
                 let local = format_ident!("__verald_v_{}", ident.unraw());
                 quote!(#ident: #local)
@@ -174,7 +174,7 @@ pub(crate) fn clocking(attr: TokenStream2, item: TokenStream2) -> syn::Result<To
                 let name = &f.name;
                 Some(quote!(#ck::__private::load_variable(&self.#hidden.#ident, &mut self.#ident, #name);))
             }
-            Role::Output | Role::Clock | Role::Reset => None,
+            Role::Output | Role::Clock | Role::Reset | Role::Constant => None,
         }
     });
     let stores = specs.iter().filter_map(|f| {
@@ -184,7 +184,7 @@ pub(crate) fn clocking(attr: TokenStream2, item: TokenStream2) -> syn::Result<To
             Role::Output => Some(
                 quote!(#ck::__private::store_variable(&mut self.#hidden.#ident, &self.#ident);),
             ),
-            Role::Input | Role::Clock | Role::Reset => None,
+            Role::Input | Role::Clock | Role::Reset | Role::Constant => None,
         }
     });
     let load_methods = specs.iter().map(|f| {
@@ -196,7 +196,7 @@ pub(crate) fn clocking(attr: TokenStream2, item: TokenStream2) -> syn::Result<To
             Role::Input => quote!(
                 #ck::__private::load_variable(&self.#hidden.#ident, &mut self.#ident, #name);
             ),
-            Role::Output | Role::Clock | Role::Reset => quote!(),
+            Role::Output | Role::Clock | Role::Reset | Role::Constant => quote!(),
         };
         quote! {
             #[doc(hidden)]

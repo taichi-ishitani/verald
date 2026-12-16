@@ -30,7 +30,7 @@ pub use sequencer::{
     ArbRequest, Arbiter, DefaultSequence, FifoArbiter, ResponseDropped, SeqItemPort, Sequencer,
     SequencerHandle,
 };
-pub use test::{BundledSpecs, FromSetting, Methodology, Scenario, SetupContext, Spec, Test};
+pub use test::{BundledSpecs, Methodology, Scenario, SetupContext, Spec, Test};
 pub use tlm::{AnalysisExport, AnalysisFifo, AnalysisPort, ItemWaiter, Subscriber};
 pub use verald_random::SeedSource;
 pub use verald_tb_macros::{

@@ -2,7 +2,7 @@
 //! block's struct and on its impl.
 //!
 //! The struct's signal fields (`#[clock]`, `#[reset]`, `#[input]`,
-//! `#[modport]`) are moved into a generated signals struct; the fields left
+//! `#[modport]`) and constants (`#[constant]`) are moved into a generated signals struct; the fields left
 //! are the block's auxiliary state. The struct's expansion also defines a
 //! `macro_rules!` carrying the signals' names, through which the impl's
 //! expansion goes, so that the impl (a separate macro call, which cannot see
@@ -10,6 +10,7 @@
 //! therefore come before its impl, in the same module.
 
 mod block;
+mod count;
 mod named;
 mod nfa;
 mod property;

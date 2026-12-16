@@ -4,13 +4,15 @@ use std::collections::HashMap;
 
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
-use syn::parse::Parser;
+use syn::ext::IdentExt;
+use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::{FnArg, Ident, ImplItem, ImplItemFn, Item, ItemImpl, ItemStruct, Token, Type};
-use verald_macros_codegen::fields::{FieldSpec, Role, take_tagged_fields};
+use verald_macros_codegen::fields::{FieldSpec, Role, member_ranges, take_tagged_fields};
 
 use crate::assertion_crate;
+use crate::count::Constants;
 use crate::named::{Item as NamedItem, Named, takes_time};
 use crate::property;
 use crate::rewrite;
@@ -94,7 +96,13 @@ fn block_struct(mut item: ItemStruct) -> syn::Result<TokenStream2> {
     }
     let specs = take_tagged_fields(
         &mut item,
-        &[Role::Clock, Role::Reset, Role::Input, Role::Modport],
+        &[
+            Role::Clock,
+            Role::Reset,
+            Role::Input,
+            Role::Modport,
+            Role::Constant,
+        ],
     )?;
     let name = item.ident.clone();
     let vis = item.vis.clone();
@@ -135,6 +143,7 @@ fn block_struct(mut item: ItemStruct) -> syn::Result<TokenStream2> {
     }
     let inputs: Vec<&FieldSpec> = specs.iter().filter(|f| f.role == Role::Input).collect();
     let modports: Vec<&FieldSpec> = specs.iter().filter(|f| f.role == Role::Modport).collect();
+    let constants: Vec<&FieldSpec> = specs.iter().filter(|f| f.role == Role::Constant).collect();
 
     let sig = signals_struct(&name);
     let bind = format_ident!("__VeraldAssertionBind{}", name);
@@ -148,6 +157,41 @@ fn block_struct(mut item: ItemStruct) -> syn::Result<TokenStream2> {
     let modport_fields = modports.iter().map(|f| {
         let (ident, ty) = (&f.ident, &f.ty);
         quote!(#ident: #ty)
+    });
+    let constant_fields = constants.iter().map(|f| {
+        let (ident, ty) = (&f.ident, &f.ty);
+        quote!(#ident: #ty)
+    });
+    let constant_reads = constants.iter().map(|f| {
+        let (ident, ty, name) = (&f.ident, &f.ty, &f.name);
+        let read = match &f.init {
+            Some(default) => quote! {
+                match #p::constants::find::<#ty>(&path)? {
+                    ::core::option::Option::Some(value) => value,
+                    ::core::option::Option::None => #default,
+                }
+            },
+            None => quote!(#p::constants::get::<#ty>(&path)?),
+        };
+        let checks = f.ranges.iter().map(|r| {
+            let (member, min, max) = (&r.member, &r.min, &r.max);
+            let suffix: String = member.iter().map(|m| format!(".{}", m.unraw())).collect();
+            quote! {
+                #p::constants::check_range(
+                    &::std::format!("{path}{}", #suffix),
+                    &value #(.#member)*,
+                    #min..=#max,
+                )?;
+            }
+        });
+        quote! {
+            #ident: {
+                let path = at(#name);
+                let value: #ty = #read;
+                #(#checks)*
+                value
+            }
+        }
     });
     let bind_fields = inputs.iter().map(|f| {
         let (ident, ty) = (&f.ident, &f.ty);
@@ -204,8 +248,17 @@ fn block_struct(mut item: ItemStruct) -> syn::Result<TokenStream2> {
     let names = inputs
         .iter()
         .chain(modports.iter())
+        .chain(constants.iter())
         .map(|f| &f.ident)
         .collect::<Vec<_>>();
+    // The constants and their ranges, for the impl's counts.
+    let constant_names = constants.iter().map(|f| &f.ident);
+    let constant_ranges = constants.iter().flat_map(|f| {
+        f.ranges.iter().map(|r| {
+            let (ident, member, min, max) = (&f.ident, &r.member, &r.min, &r.max);
+            quote!(#ident #(.#member)* = #min..=#max)
+        })
+    });
     let sig_doc = format!("The signals of the assertion block [`{name}`], bound and sampled.");
 
     Ok(quote! {
@@ -216,6 +269,7 @@ fn block_struct(mut item: ItemStruct) -> syn::Result<TokenStream2> {
         #vis struct #sig {
             #(#input_fields,)*
             #(#modport_fields,)*
+            #(#constant_fields,)*
             __verald: #bind,
         }
 
@@ -250,6 +304,7 @@ fn block_struct(mut item: ItemStruct) -> syn::Result<TokenStream2> {
                 ::core::result::Result::Ok(Self {
                     #(#input_zeros,)*
                     #(#modport_binds,)*
+                    #(#constant_reads,)*
                     __verald: members,
                 })
             }
@@ -272,7 +327,11 @@ fn block_struct(mut item: ItemStruct) -> syn::Result<TokenStream2> {
         #[allow(unused_macros)]
         macro_rules! #mac {
             ($($t:tt)*) => {
-                #[#p::__assertions_impl(#(#names),*)]
+                #[#p::__assertions_impl(
+                    signals(#(#names),*),
+                    constants(#(#constant_names),*),
+                    ranges(#(#constant_ranges),*)
+                )]
                 $($t)*
             };
         }
@@ -480,9 +539,55 @@ fn take_named(item: &mut ItemImpl, kinds: &HashMap<String, Kind>) -> Named {
     named
 }
 
+/// What the struct's expansion tells the impl's: the bare names that are
+/// signals or constants, the constants among them, and their ranges.
+struct ImplArgs {
+    names: Vec<String>,
+    constants: Constants,
+}
+
+impl Parse for ImplArgs {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        let mut args = ImplArgs {
+            names: Vec::new(),
+            constants: Constants::default(),
+        };
+        while !input.is_empty() {
+            let key: Ident = input.parse()?;
+            let content;
+            syn::parenthesized!(content in input);
+            if key == "ranges" {
+                let mut ranges = Vec::new();
+                member_ranges(&content, &mut ranges)?;
+                for r in ranges {
+                    // One too wide for a count can be no count's.
+                    if let (Ok(min), Ok(max)) = (r.min.base10_parse(), r.max.base10_parse()) {
+                        args.constants.insert_range(&r.member, min, max);
+                    }
+                }
+            } else {
+                let names = Punctuated::<Ident, Token![,]>::parse_terminated(&content)?;
+                for name in names {
+                    if key == "constants" {
+                        args.constants.insert(&name);
+                    } else {
+                        args.names.push(name.to_string());
+                    }
+                }
+            }
+            if !input.is_empty() {
+                input.parse::<Token![,]>()?;
+            }
+        }
+        Ok(args)
+    }
+}
+
 pub(crate) fn assertions_impl(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStream2> {
-    let names: Punctuated<Ident, Token![,]> = Punctuated::parse_terminated.parse2(attr)?;
-    let signals: Vec<String> = names.iter().map(Ident::to_string).collect();
+    let ImplArgs {
+        names: signals,
+        constants,
+    } = syn::parse2(attr)?;
     let mut item: ItemImpl = syn::parse2(item)?;
     if let Some((_, path, _)) = &item.trait_ {
         return Err(syn::Error::new(
@@ -516,7 +621,8 @@ pub(crate) fn assertions_impl(attr: TokenStream2, item: TokenStream2) -> syn::Re
             methods.push((method.sig.ident.clone(), kind));
         }
     }
-    let named = take_named(&mut item, &kinds);
+    let mut named = take_named(&mut item, &kinds);
+    named.constants = constants;
 
     let mut generated: Vec<ImplItemFn> = Vec::new();
     let mut items = TokenStream2::new();
@@ -578,6 +684,17 @@ pub(crate) fn assertions_impl(attr: TokenStream2, item: TokenStream2) -> syn::Re
             }
         }
     }
+    // The counts' checks when the block is bound.
+    let count_checks = named.constants.take_checks();
+    generated.push(syn::parse_quote! {
+        #[doc(hidden)]
+        fn __verald_check_counts(
+            #h: &#a::History<#sig>,
+        ) -> ::core::result::Result<(), ::std::string::String> {
+            #(#count_checks)*
+            ::core::result::Result::Ok(())
+        }
+    });
     let mut depth = 0;
     // A property's generated methods are its own.
     let all = item
@@ -592,7 +709,13 @@ pub(crate) fn assertions_impl(attr: TokenStream2, item: TokenStream2) -> syn::Re
         })
         .chain(generated.iter_mut().map(|m| (m, Kind::Assert)));
     for (method, kind) in all {
-        depth = depth.max(rewrite::rewrite_names(method, &signals, &kinds, kind)?);
+        depth = depth.max(rewrite::rewrite_names(
+            method,
+            &signals,
+            &named.constants,
+            &kinds,
+            kind,
+        )?);
         // The current samples, as the names were rewritten to read them,
         // in a method given them.
         let takes_samples = method.sig.inputs.iter().any(|input| {
@@ -639,6 +762,12 @@ pub(crate) fn assertions_impl(attr: TokenStream2, item: TokenStream2) -> syn::Re
             type Signals = #sig;
             type State = #state_ty;
             const PAST: usize = #depth;
+
+            fn check_counts(
+                #h: &#a::History<#sig>,
+            ) -> ::core::result::Result<(), ::std::string::String> {
+                Self::__verald_check_counts(#h)
+            }
 
             #[inline]
             fn check(

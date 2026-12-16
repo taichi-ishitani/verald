@@ -4,8 +4,6 @@
 
 use std::cell::RefCell;
 
-use veryl_component::Value;
-
 use crate::TestError;
 use crate::executor::TaskId;
 use crate::signals::{ClockState, Reset, ResetState};
@@ -14,18 +12,12 @@ use crate::signals::{ClockState, Reset, ResetState};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Phase {
     /// Before `start`: the test module registers clocks, resets and
-    /// interfaces (with the host layer) and gives options and settings.
+    /// interfaces (with the host layer) and gives options and constants.
     Setup,
     /// From `start` until the main task returns or an error ends the run.
     Running,
     /// After the end of the run phase.
     Ended,
-}
-
-pub(crate) struct Setting {
-    pub(crate) key: String,
-    pub(crate) value: Value,
-    pub(crate) read: bool,
 }
 
 /// How the run phase ended, as handed to the end handler.
@@ -53,7 +45,6 @@ pub(crate) struct State {
     /// host layer's registrations at `start`, in the order registered.
     pub(crate) clocks: Vec<ClockState>,
     pub(crate) resets: Vec<ResetState>,
-    pub(crate) settings: Vec<Setting>,
     /// The edges of the master clock the run phase must end within; 0 for
     /// no limit.
     pub(crate) timeout: u64,
@@ -78,7 +69,6 @@ impl State {
             phase: Phase::Setup,
             clocks: Vec::new(),
             resets: Vec::new(),
-            settings: Vec::new(),
             timeout: DEFAULT_TIMEOUT,
             master_clock_name: None,
             master_clock: None,

@@ -65,7 +65,7 @@ pub mod __private {
 ///
 /// The component is the host layer's (`host::component!`) with the runtime
 /// as its subscriber, and the testbench's own methods: `start(test)`,
-/// `set_master_clock`, `option` and `set`.
+/// `set_master_clock` and `option`.
 ///
 /// The crate must depend on `veryl-component` directly: its derives name
 /// `::veryl_component`.
@@ -84,7 +84,7 @@ macro_rules! component {
     ) => {
         $crate::host::component! {
             /// The Verald testbench: the test module registers clocks,
-            /// resets and interfaces, gives options and settings, then starts
+            /// resets and interfaces, gives options and constants, then starts
             /// a test.
             $vis struct $ty { $($field: $sub,)* runtime: $crate::testbench::Runtime<$tb> }
 
@@ -119,16 +119,6 @@ macro_rules! component {
                 value: ::veryl_component::Value,
             ) -> ::veryl_component::Result<()> {
                 $crate::testbench::option::<$tb>(ctx, key, value)
-            }
-
-            /// Gives a setting of the testbench, read when the test starts.
-            fn set(
-                &mut self,
-                ctx: &mut ::veryl_component::SimCtx,
-                key: ::std::string::String,
-                value: ::veryl_component::Value,
-            ) -> ::veryl_component::Result<()> {
-                $crate::testbench::set(ctx, key, value)
             }
         }
     };

@@ -4,7 +4,9 @@
 //!
 //! An assertion block is a struct and an impl marked `#[assertions]`: the
 //! struct's `#[clock]`, `#[reset]`, `#[input]` and `#[modport]` fields are
-//! the signals it reads, its other fields auxiliary state; the impl holds
+//! the signals it reads, its `#[constant]` fields values the test module
+//! gives (`tb.set("limit", 4)`; with a range, `#[constant(range = 1..=16)]`,
+//! they count in `delay` and the like), its other fields auxiliary state; the impl holds
 //! the properties (`#[assert]`), the hooks (`#[on_clock]`, `#[on_reset]`)
 //! and helpers; a helper marked `#[check]` may `check!`, and is called
 //! from hooks and other `#[check]` helpers. A property's sequences over cycles are written in
@@ -78,7 +80,8 @@ pub trait AssertionSignals: Sized {
     /// The block's name, as `bind_to_instance` takes it.
     const NAME: &'static str;
     /// Binds every member at `path` (`<path>.<member>`, or the member's
-    /// name at the root).
+    /// name at the root), and reads the constants, given under the same
+    /// names.
     fn bind<S: Ports + ?Sized>(signals: &S, path: &str) -> Result<Self, HostError>;
     /// The clock the block is evaluated at.
     fn clock(&self) -> ClockPort;
@@ -97,6 +100,10 @@ pub trait AssertionBlock: Default + 'static {
     type State: Default;
     /// How many edges back `past` reads, at most.
     const PAST: usize;
+    /// Checks, when the block is bound, the counts made of constants that
+    /// may be empty ranges (`delay(m..=n)` with `m` over `n`).
+    #[doc(hidden)]
+    fn check_counts(signals: &History<Self::Signals>) -> Result<(), String>;
     /// Steps every property by one edge, reporting the ones that fail.
     fn check(&self, state: &mut Self::State, signals: &History<Self::Signals>, report: &Report<'_>);
     /// Runs the `#[on_clock]` hooks, after the properties.
@@ -233,7 +240,7 @@ pub mod __private {
     pub use crate::temporal::{Antecedent, Consequent, Failed, Out, States};
     pub use verald_assertion_macros::__assertions_impl;
     pub use verald_host::{
-        ClockPort, HostError, InputOnly, InputVariable, Modport, Ports, ResetPort, failed,
-        load_modport, load_variable, time,
+        ClockPort, HostError, InputOnly, InputVariable, Modport, Ports, ResetPort, constants,
+        failed, load_modport, load_variable, time,
     };
 }

@@ -17,16 +17,19 @@ pub struct Instance<B: AssertionBlock> {
 
 impl<B: AssertionBlock> Instance<B> {
     fn bind(path: &str, label: String) -> Result<Self, HostError> {
+        let error = |e: &dyn std::fmt::Display| HostError::new(format!("binding `{label}`: {e}"));
         // The current samples and the `B::PAST` before them.
         let ring = (0..=B::PAST)
             .map(|_| B::Signals::bind(&Registered, path))
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| HostError::new(format!("binding `{label}`: {e}")))?;
+            .map_err(|e| error(&e))?;
+        let signals = History::new(ring);
+        B::check_counts(&signals).map_err(|e| error(&e))?;
         Ok(Instance {
             label,
             block: B::default(),
             state: B::State::default(),
-            signals: History::new(ring),
+            signals,
         })
     }
 

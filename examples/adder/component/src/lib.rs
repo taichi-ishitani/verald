@@ -37,8 +37,8 @@ impl Testbench for Adder {
             return Err(format!("no test `{}`", start.test_name()).into());
         }
         let count = start
-            .setting("count")
-            .ok_or("setting `count` is missing")?
+            .constant("count")
+            .ok_or("constant `count` is missing")?
             .as_u64()
             .map_err(|e| TestError::new(e.to_string()))?;
         let rst = start.reset_handle("rst")?;

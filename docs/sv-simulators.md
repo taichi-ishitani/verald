@@ -248,7 +248,7 @@ All are non-`context` functions that return at once.
 | `verald_init(label, table, seed, vector_width)` | loads the table, takes the seed and the vectors' width (`VERALD_MAX_W`); creates the testbench and calls `on_init` |
 | `verald_set_clock(name, key)`, `verald_set_reset(name, key)` | binds a name the testbench looks up to a clock or a reset |
 | `verald_set_modport(name, key)`, `verald_set_input(name, key)`, `verald_set_output(name, key)` | binds a name to a `signal_map` entry |
-| `verald_set(key, value)`, `verald_option(key, value)` | the test's settings and the framework's options |
+| `verald_set(key, value)`, `verald_option(key, value)` | the test's constants and the framework's options |
 | `verald_start(test, time)` | starts the test; not zero if it could not (no such test, a failed build) |
 | `verald_sample(key, in)` | a `signal_map` entry's inputs, before the hook |
 | `verald_on_clock(clock, time)`, `verald_on_reset(clock, time)` | the hooks |
@@ -278,7 +278,7 @@ each port's words for direct access.
 
 What the prototype leaves out:
 
-- Settings and options are 64-bit integers only (no strings, nothing
+- Constants and options are 64-bit integers only (no strings, nothing
   wider).
 - Runtime arguments: the host gives none. Taking them from the
   simulator's plusargs (`+VERALD_TESTNAME=..`) is left for later.

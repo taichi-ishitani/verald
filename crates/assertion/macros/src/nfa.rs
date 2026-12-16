@@ -8,9 +8,10 @@
 //! states, or to the match. Every loop passes through a tick or a chain, so
 //! a visit ends.
 
+use proc_macro2::TokenStream as TokenStream2;
 use syn::{Expr, Ident};
 
-use crate::seq::Count;
+use crate::count::Count;
 
 /// A condition as rewritten, and as written (for reports and spans).
 #[derive(Clone)]
@@ -51,6 +52,8 @@ pub(crate) enum Trans {
     Chain(usize),
     /// The sequence matched.
     Accept,
+    /// The transition, where a constant's value allows it.
+    When(TokenStream2, Box<Trans>),
 }
 
 pub(crate) struct State {
@@ -90,6 +93,10 @@ impl Nfa {
         let mut ticked: Vec<usize> = Vec::new();
         for state in &self.states {
             for t in &state.trans {
+                let t = match t {
+                    Trans::When(_, t) => t,
+                    t => t,
+                };
                 let targets: Vec<usize> = match t {
                     Trans::Branch {
                         then, otherwise, ..

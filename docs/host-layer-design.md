@@ -265,6 +265,14 @@ testbench has them too:
   clock and reset members are registered as `<name>.<member>`; a
   registered reset is tracked (`track_reset`). `Registered` implements
   `Ports` over the table. The table is made afresh at `on_init`.
+- **The constants** (`constants`): `set(key, value)`, a value given once per
+  key before `start`, kept as given until a subscriber reads it typed
+  (`Packed`): the test's `setup`, or an assertion block's `#[constant]`
+  field. It converts by its value, not its width (`Packed::from_value`
+  would reject the 32 bits a literal `7` comes with for a `u8`): read at
+  the widest width the type takes, it must pack back into the same bits.
+  A constant no subscriber read once all have started fails the start, as
+  a misspelt one; the runtime checks it before any of its tasks runs.
 - **The start**: the test module's `start` ends the registrations (one
   after it is an error) and calls `on_start` of every subscriber, in
   order: the assertions bind their blocks, the runtime starts its test.
@@ -292,13 +300,13 @@ verald_host::component! {
 - The component struct holds one field per subscriber; each hook enters the
   context and calls them in order (`on_finish` calls every one, returning
   the first error).
-- The registration methods are the layer's and generated for every
+- The registration methods and `set` are the layer's and generated for every
   component. `start` is given by the caller, which knows whether it takes
   a test's name; it goes through `entry::start`, which closes the
   registrations and calls the subscribers' `on_start`.
 - The runtime's `component!` / `export!` are this with the runtime as the
   subscriber and the testbench's own methods (`start(test)`,
-  `set_master_clock`, `option`, `set`).
+  `set_master_clock`, `option`).
 - With the assertions, `verald::export!` takes them, before the
   testbench, or alone (a DUT with `$tb::clock_gen` and no testbench):
 

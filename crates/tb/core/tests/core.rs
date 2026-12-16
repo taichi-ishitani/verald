@@ -175,7 +175,7 @@ impl Test for BasicTest {
         Ok(BasicConfig {
             env: EnvConfig {
                 clk: Clocks::clock(&Registered, "clk")?,
-                counters: setup_context.get_or("counters", 2)?,
+                counters: setup_context.get_or::<u32>("counters", 2)? as usize,
                 broken: false,
             },
             cycles: setup_context.get_or("cycles", 3)?,
@@ -287,7 +287,7 @@ fn a_test_runs_until_its_run_returns_then_checks_children_first() {
 }
 
 #[test]
-fn settings_reach_the_setup() {
+fn constants_reach_the_setup() {
     let (mut sim, mut tb) = setup();
     sim.call(&mut tb, "set", &[str("cycles"), Value::from(1u64)])
         .unwrap();

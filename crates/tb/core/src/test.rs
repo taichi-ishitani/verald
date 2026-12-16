@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use verald_tb_runtime::host::{Packed, constants};
 use verald_tb_runtime::{RunEnd, Start, TestError, Testbench, yield_now};
 use veryl_component::Value;
 
@@ -122,70 +123,22 @@ impl<T: Test> Spec<T> for BundledSpecs<T> {
     }
 }
 
-/// A value `SetupContext::get` converts a setting into.
-pub trait FromSetting: Sized {
-    fn from_setting(value: &Value) -> Result<Self, String>;
-}
-
-macro_rules! unsigned_setting {
-    ($($ty:ty),*) => {$(
-        impl FromSetting for $ty {
-            fn from_setting(value: &Value) -> Result<Self, String> {
-                let v = value.as_u64().map_err(|e| e.to_string())?;
-                <$ty>::try_from(v).map_err(|_| format!("{v} does not fit `{}`", stringify!($ty)))
-            }
-        }
-    )*};
-}
-
-unsigned_setting!(u8, u16, u32, u64, usize);
-
-impl FromSetting for i64 {
-    fn from_setting(value: &Value) -> Result<Self, String> {
-        value.as_i64().map_err(|e| e.to_string())
-    }
-}
-
-impl FromSetting for bool {
-    fn from_setting(value: &Value) -> Result<Self, String> {
-        value.as_bool_strict().map_err(|e| e.to_string())
-    }
-}
-
-impl FromSetting for String {
-    fn from_setting(value: &Value) -> Result<Self, String> {
-        value
-            .as_str()
-            .map(str::to_string)
-            .map_err(|e| e.to_string())
-    }
-}
-
-/// What a test's `setup` is given: the settings the test module passed with
+/// What a test's `setup` is given: the constants the test module passed with
 /// `tb.set(key, value)`, and logging.
 pub struct SetupContext<'a> {
     start: &'a Start,
 }
 
 impl SetupContext<'_> {
-    /// The setting `key`, typed; an error if it is missing or does not
+    /// The constant `key`, typed; an error if it is missing or does not
     /// convert.
-    pub fn get<V: FromSetting>(&self, key: &str) -> Result<V, TestError> {
-        let value = self
-            .start
-            .setting(key)
-            .ok_or_else(|| TestError::new(format!("setting `{key}` is not given")))?;
-        V::from_setting(&value).map_err(|e| TestError::new(format!("setting `{key}`: {e}")))
+    pub fn get<V: Packed>(&self, key: &str) -> Result<V, TestError> {
+        Ok(constants::get(key)?)
     }
 
-    /// The setting `key`, typed, or `default` if it is not given.
-    pub fn get_or<V: FromSetting>(&self, key: &str, default: V) -> Result<V, TestError> {
-        match self.start.setting(key) {
-            Some(value) => {
-                V::from_setting(&value).map_err(|e| TestError::new(format!("setting `{key}`: {e}")))
-            }
-            None => Ok(default),
-        }
+    /// The constant `key`, typed, or `default` if it is not given.
+    pub fn get_or<V: Packed>(&self, key: &str, default: V) -> Result<V, TestError> {
+        Ok(constants::find(key)?.unwrap_or(default))
     }
 
     /// The name the test runs under.

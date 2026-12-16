@@ -5,7 +5,8 @@
 > properties over cycles (`seq!` with `delay`, `let`, `wait`, `happen`,
 > `repeat`, `throughout`, `until` and `ended`, implication by `if`,
 > `eventually`, `never`, `past` and the functions on values), the reports
-> at the end, auxiliary state and `check!`, bound with `bind_to_instance`,
+> at the end, auxiliary state and `check!`, constants from the test module
+> (`#[constant]`), bound with `bind_to_instance`,
 > in `verald-assertion`, with named sequences and properties within an impl.
 > `#[cover]` waits for coverage (see [Deferred items](#deferred-items)).
 > It records what has been decided about SVA-like assertions for Veryl's
@@ -172,9 +173,87 @@ impl BridgeAssertions {
 - The struct comes before its impl, in the same module: the impl's
   expansion learns from the struct's which bare names are signals.
 - Methods of the impl may call each other.
+- Constants from the test module are fields marked `#[constant]` (see
+  [Constants](#constants)).
 - Field types are those of clocking blocks, the component SDK's `Packed`
   types (see
   [host-layer-design.md](host-layer-design.md#values-and-typed-variables)).
+
+### Constants
+
+A value of the design (a Veryl parameter, a limit) reaches a block through
+`set`, as a testbench's constants do:
+
+```rust
+#[assertions]
+#[derive(Default)]
+struct BusAssertions {
+    #[clock] clk: Clock,
+    #[modport] bus: BusMon,
+    #[constant] max_addr: u8,
+    #[constant(default = 16)] max_outstanding: u32,
+    outstanding: u32,
+}
+
+#[assertions]
+impl BusAssertions {
+    #[assert]
+    fn addr_in_range(&self) {
+        if bus.valid {
+            bus.addr <= max_addr;
+        }
+    }
+}
+```
+
+```veryl
+tb.set("max_addr", MAX_ADDR);
+tb.bind_to_instance("", "BusAssertions");
+```
+
+- A constant is named by its bare name, as a signal is, in properties,
+  hooks and helpers, and is bound as one: the key is `<path>.<member>`, the
+  member's name alone at the root. Instances of a block so have values of
+  their own, and a block at the root may share a key with the testbench.
+- It is read and converted once, when the block is bound at `start`, so it
+  costs nothing per edge, and a reset does not change it (auxiliary state is
+  re-initialized). Its type is a `Packed` one, as a signal's: an integer, an
+  enum or a struct `import!` generates (`tb.set("config", CONFIG)`). Not a
+  string: no use is seen for one in a property.
+- One not given, without a `default`, or that does not convert fails the
+  start; so does a constant that neither a block nor the testbench reads.
+- `range = m..=n` declares the values it may take, and a struct's members
+  each theirs, by path; a value out of them fails the start:
+
+  ```rust
+  #[constant(range = 1..=16, default = 4)] max_wait: u32,
+  #[constant(range(timing.latency = 1..=8, max_burst = 1..=16))] config: bus_pkg::Config,
+  ```
+
+- The attribute is not `#[const]`: `const` is a keyword, which rustc rejects
+  as an attribute's name before any macro sees it.
+
+### Constants as counts
+
+A constant with a range counts in `delay`, `repeat`, `happen` and `past`,
+alone or as a bound: `delay(1..=max_wait)`, `repeat(config.max_burst, b)`,
+`past(x, config.timing.latency)`.
+
+- The range is what is known at compile time, and sizes what is generated:
+  a delay's states and a repetition's copies by its upper end, as the same
+  literal would, and the samples `past` keeps. The value then narrows them
+  at run time: a delay's arrivals are a mask made of it, and a
+  repetition's copies test it before going on. So a range costs by its
+  upper end; a `repeat` of a large one generates as many copies.
+- What the range decides is decided at compile time (whether a count may be
+  0, whether a copy is always reached), and a literal is a range of one
+  value, so the code of literals tests nothing.
+- A repetition's count, a range's end in one, and `past`'s count are 1 or
+  more, so a constant there has a range from 1. A range two constants make
+  empty (`delay(m..=n)`, `m` over `n`) fails the start.
+- Considered: an upper bound alone (`max = 16`). Whether a count may be 0
+  changes the NFA too (what follows goes on at the same cycle), so both
+  ends are declared.
 
 ## Temporal syntax
 
@@ -276,7 +355,7 @@ its type inferred. The type is `Clone + PartialEq + Default` (attempts
 with equal values merge).
 
 **`past` and the functions built on it read signals only**: `past(x, n)`
-evaluates `x` over the samples of `n` edges before (`n` a literal), so `x`
+evaluates `x` over the samples of `n` edges before (`n` a literal, or a constant with a range), so `x`
 names the block's signals, not its auxiliary state or `let`s. Before `n`
 edges have passed, the samples are zeros, as SVA's initial values. The
 samples are taken at every edge of the clock, during the reset too, as
