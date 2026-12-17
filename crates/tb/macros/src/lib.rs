@@ -42,7 +42,8 @@ pub(crate) fn core() -> TokenStream2 {
 /// takes `#[component(sequencer)]`; `#[component(agent(monitor = M,
 /// sequencer = S, driver = D))]` generates an agent's parts and
 /// `create_agent_components`. `default_build` in either generates the
-/// `Component` too.
+/// `Component` too. The struct may have type parameters, their bounds
+/// written on it, which everything generated takes.
 #[proc_macro_attribute]
 pub fn component(attr: TokenStream, item: TokenStream) -> TokenStream {
     expand(component::component(attr.into(), item.into()))

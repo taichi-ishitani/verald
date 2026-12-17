@@ -309,17 +309,6 @@ fn on_struct(args: Args, mut item: ItemStruct) -> syn::Result<TokenStream2> {
     let core = core();
     let name = item.ident.clone();
     let generics = item.generics.clone();
-    if !generics.params.is_empty()
-        && (args.agent.is_some()
-            || args.test.is_some()
-            || args.sequencer.is_some()
-            || kind == "test")
-    {
-        return Err(syn::Error::new(
-            generics.span(),
-            format!("a {kind} generated or registered by `#[component]` has no type parameters"),
-        ));
-    }
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let context = take_context(&mut item)?;
     let has_context = has_context(&name, &generics, &context)?;
@@ -339,12 +328,15 @@ fn on_struct(args: Args, mut item: ItemStruct) -> syn::Result<TokenStream2> {
     }
     // A test is the target of its own specs; one not a base may be
     // registered.
-    let registrable =
-        (kind == "test" && !base).then(|| quote!(impl #core::__private::Registrable for #name {}));
+    let registrable = (kind == "test" && !base).then(|| {
+        quote! {
+            impl #impl_generics #core::__private::Registrable for #name #ty_generics #where_clause {}
+        }
+    });
     let spec_target = (kind == "test").then(|| {
         quote! {
             #registrable
-            impl #core::__private::SpecTarget for #name {
+            impl #impl_generics #core::__private::SpecTarget for #name #ty_generics #where_clause {
                 type Target = Self;
                 fn __target(&mut self) -> &mut Self {
                     self
@@ -481,6 +473,8 @@ fn agent_struct(
 ) -> syn::Result<TokenStream2> {
     let core = core();
     let name = item.ident.clone();
+    let generics = item.generics.clone();
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let vis = item.vis.clone();
     let AgentArgs {
         monitor,
@@ -528,7 +522,7 @@ fn agent_struct(
     });
     let component = default_build.then(|| {
         quote! {
-            impl #core::Component for #name {
+            impl #impl_generics #core::Component for #name #ty_generics #where_clause {
                 type Context = <#monitor as #core::Component>::Context;
                 const KIND: #core::Kind = #core::Kind::Agent;
                 const PASSIVE: bool = true;
@@ -556,7 +550,7 @@ fn agent_struct(
         #extra
         #component
 
-        impl #name {
+        impl #impl_generics #name #ty_generics #where_clause {
             /// Makes the agent's monitor, sequencer and driver from its
             /// context, and connects them: the driver when active, the
             /// sequencer when active or kept when passive.
@@ -633,6 +627,8 @@ fn sequencer_struct(
 ) -> syn::Result<TokenStream2> {
     let core = core();
     let name = item.ident.clone();
+    let generics = item.generics.clone();
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let hidden = format_ident!("{SEQUENCER_FIELD}");
     let SequencerArgs {
         item: req,
@@ -665,7 +661,7 @@ fn sequencer_struct(
         Some(request) => (
             quote!((#core::__private::SequencerCore<#req, #rsp>, #core::AnalysisFifo<#request>)),
             quote! {
-                impl #core::ReactiveSequencer for #name {
+                impl #impl_generics #core::ReactiveSequencer for #name #ty_generics #where_clause {
                     type Request = #request;
                     fn __requests(&self) -> &#core::AnalysisFifo<#request> {
                         &self.#hidden.1
@@ -710,7 +706,7 @@ fn sequencer_struct(
         };
         let forwards = sequencer_forwards();
         quote! {
-            impl #core::Component for #name {
+            impl #impl_generics #core::Component for #name #ty_generics #where_clause {
                 type Context = #context_ty;
                 const KIND: #core::Kind = #core::Kind::Sequencer;
                 const PASSIVE: bool = true;
@@ -736,7 +732,7 @@ fn sequencer_struct(
 
         #reactive
 
-        impl #core::Sequencer for #name {
+        impl #impl_generics #core::Sequencer for #name #ty_generics #where_clause {
             type Item = #req;
             type Response = #rsp;
             fn __core(&self) -> &#core::__private::SequencerCore<#req, #rsp> {
@@ -744,7 +740,7 @@ fn sequencer_struct(
             }
         }
 
-        impl #name {
+        impl #impl_generics #name #ty_generics #where_clause {
             #[doc(hidden)]
             fn __verald_attach(
                 this: &::std::rc::Rc<::core::cell::RefCell<Self>>,
@@ -832,6 +828,8 @@ fn test_struct(
 ) -> syn::Result<TokenStream2> {
     let core = core();
     let name = item.ident.clone();
+    let generics = item.generics.clone();
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let TestArgs {
         base,
         pre_run,
@@ -871,7 +869,7 @@ fn test_struct(
         },
         Some(Step::Method) => {
             let method = Ident::new(method, Span::call_site());
-            quote!(<#name>::#method(self, run_context).await)
+            quote!(<#name #ty_generics>::#method(self, run_context).await)
         }
         None => fallback,
     };
@@ -894,7 +892,7 @@ fn test_struct(
         #item
         #declared
 
-        impl #core::Component for #name {
+        impl #impl_generics #core::Component for #name #ty_generics #where_clause {
             type Context = <#base as #core::Component>::Context;
             const KIND: #core::Kind = #core::Kind::Test;
 
@@ -934,7 +932,7 @@ fn test_struct(
             }
         }
 
-        impl #core::Test for #name {
+        impl #impl_generics #core::Test for #name #ty_generics #where_clause {
             fn setup(
                 setup_context: &mut #core::SetupContext,
             ) -> ::core::result::Result<Self::Context, #core::__private::TestError> {
@@ -956,10 +954,10 @@ fn test_struct(
             }
         }
 
-        impl #core::__private::Registrable for #name {}
+        impl #impl_generics #core::__private::Registrable for #name #ty_generics #where_clause {}
 
         /// Its specs are written for the base.
-        impl #core::__private::SpecTarget for #name {
+        impl #impl_generics #core::__private::SpecTarget for #name #ty_generics #where_clause {
             type Target = <#base as #core::__private::SpecTarget>::Target;
             fn __target(&mut self) -> &mut Self::Target {
                 #core::__private::SpecTarget::__target(&mut self.base)
@@ -971,14 +969,14 @@ fn test_struct(
             }
         }
 
-        impl ::core::ops::Deref for #name {
+        impl #impl_generics ::core::ops::Deref for #name #ty_generics #where_clause {
             type Target = #base;
             fn deref(&self) -> &#base {
                 &self.base
             }
         }
 
-        impl ::core::ops::DerefMut for #name {
+        impl #impl_generics ::core::ops::DerefMut for #name #ty_generics #where_clause {
             fn deref_mut(&mut self) -> &mut #base {
                 &mut self.base
             }
@@ -1153,40 +1151,31 @@ struct SequenceArgs {
     proxy: bool,
 }
 
-impl Parse for SequenceArgs {
-    fn parse(input: ParseStream) -> syn::Result<Self> {
-        let metas = Punctuated::<Meta, Token![,]>::parse_terminated(input)?;
-        let mut sequencer = None;
-        let mut base = None;
-        let mut proxy = false;
-        for meta in metas {
-            match meta {
-                Meta::Path(path) if path.is_ident("proxy") => proxy = true,
-                Meta::NameValue(nv) if nv.path.is_ident("sequencer") => {
-                    let expr = nv.value;
-                    sequencer = Some(syn::parse2::<Type>(quote!(#expr))?);
-                }
-                Meta::NameValue(nv) if nv.path.is_ident("base") => {
-                    let expr = nv.value;
-                    base = Some(syn::parse2::<Type>(quote!(#expr))?);
-                }
-                other => {
-                    return Err(syn::Error::new(
-                        other.span(),
-                        "expected `sequencer = ..`, `base = ..` or `proxy`",
-                    ));
-                }
-            }
+/// The types are parsed as types, not as a `Meta`'s expressions, so that
+/// they may have arguments (`sequencer = BusSequencer<P>`).
+fn sequence_args(attr: TokenStream2) -> syn::Result<SequenceArgs> {
+    let (mut sequencer, mut base, mut proxy) = (None, None, false);
+    let parser = syn::meta::parser(|meta| {
+        if meta.path.is_ident("proxy") {
+            proxy = true;
+        } else if meta.path.is_ident("sequencer") {
+            sequencer = Some(meta.value()?.parse::<Type>()?);
+        } else if meta.path.is_ident("base") {
+            base = Some(meta.value()?.parse::<Type>()?);
+        } else {
+            return Err(meta.error("expected `sequencer = ..`, `base = ..` or `proxy`"));
         }
-        let sequencer = sequencer.ok_or_else(|| {
-            syn::Error::new(Span::call_site(), "`#[sequence]` needs `sequencer = ..`")
-        })?;
-        Ok(SequenceArgs {
-            sequencer,
-            base,
-            proxy,
-        })
-    }
+        Ok(())
+    });
+    syn::parse::Parser::parse2(parser, attr)?;
+    let sequencer = sequencer.ok_or_else(|| {
+        syn::Error::new(Span::call_site(), "`#[sequence]` needs `sequencer = ..`")
+    })?;
+    Ok(SequenceArgs {
+        sequencer,
+        base,
+        proxy,
+    })
 }
 
 pub(crate) fn sequence(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStream2> {
@@ -1194,7 +1183,7 @@ pub(crate) fn sequence(attr: TokenStream2, item: TokenStream2) -> syn::Result<To
         sequencer,
         base,
         proxy,
-    } = syn::parse2(attr)?;
+    } = sequence_args(attr)?;
     let mut item: ItemStruct = syn::parse2(item)?;
     let core = core();
     let name = item.ident.clone();

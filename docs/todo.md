@@ -27,6 +27,8 @@ From [design.md](design.md#todo) and [Taken from UVM](design.md#taken-from-uvm).
 - A sequencer's own methods sending items (a sequence id per call, as
   UVM's `execute_item`), so that a VIP's API needs no proxy
   ([TODO](design.md#verald)).
+- Generic `#[sequence]` structs, for sequences shared over a generic
+  sequencer ([Components](design.md#components)).
 - Ports put in by the attribute (a driver's `#[seq_item_port]`, a
   monitor's `#[analysis_port]`), once Rust's `default_field_values` is
   stable.

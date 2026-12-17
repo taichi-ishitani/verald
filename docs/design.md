@@ -231,12 +231,32 @@ Decided:
   holding only its context is built from it, its `build` generated:
   `scope.create_instance::<ApbSequencer>("sequencer", context.clone())?`;
   one with other fields names its `Context` in the attribute.
-- A component's struct may have type parameters (the register model's
-  subscriber, generic over its model), which `#[component(..)]` carries
-  to what it implements; on a generic impl the kinds are checked where
-  `KIND` is evaluated, as a free constant cannot name the parameters. A
-  test, an agent and a sequencer, which the attribute registers or
-  generates whole, have none.
+- A component's struct may have type parameters (an env or a test over
+  its scoreboard, the register model's subscriber over its model), which
+  `#[component(..)]` carries to everything it implements or generates, for
+  every kind:
+
+  ```rust
+  #[component(test, base)]
+  pub struct RegTest<S: RegBoard> { env: Instance<RegEnv<S>>, .. }
+
+  #[component(test(base = RegTest<StrictScoreboard>, run = WriteReadScenario))]
+  pub struct StrictTest {}
+  register_test!(StrictTest);
+
+  // a generic test is registered with its types given, under a name
+  register_test!(OtherTest, WriteReadTest<StrictScoreboard>, ());
+  ```
+
+  - The bounds are written on the struct too, not on the `impl Component`
+    only: the generated impls take the struct's.
+  - On a generic impl the kinds are checked where `KIND` is evaluated, as
+    a free constant cannot name the parameters.
+  - A component's seed takes its type name, its type arguments included,
+    so another scoreboard changes the random numbers of the env and the
+    test generic over it, not those of the other components.
+  - A sequence's struct has none yet; its `sequencer` and `base` may be
+    types with arguments.
 - A component's configuration and status travel together as an
   `InstanceContext<C, S>`: the configuration `C`, fixed after construction
   and shared with `Rc`, and the status `S`, written by the components
@@ -560,7 +580,7 @@ impl Scenario for WriteReadAll {
 }
 
 // a test made of the base and a scenario for some of its steps
-#[component(test(base = RegTest, run = WriteReadAll))]
+#[component(test(base = RegTest, run = WriteReadScenario))]
 pub struct WriteReadAllTest {}
 
 register_test!(WriteReadAllTest);
