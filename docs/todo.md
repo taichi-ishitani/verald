@@ -73,7 +73,6 @@ From [design.md](design.md#todo) and [Taken from UVM](design.md#taken-from-uvm).
 From [design.md](design.md#for-the-vips): a common library for VIPs (as
 tvip's), not the framework.
 
-- An ID manager (`tue_id_manager`).
 - A sequence item dispatcher (`tue_sequence_item_dispatcher`).
 - An address allocator (`tue_address_allocator`).
 

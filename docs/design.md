@@ -1932,7 +1932,7 @@ what VIPs keep writing; Verald takes these in:
 | the register model extensions (`tue_reg*`) | corrections to UVM's RAL, taken as the register model's own behaviour (see [ral-design.md](ral-design.md#what-tue-and-rggen-sv-ral-correct)) |
 | plusarg macros | not needed: runtime arguments are read typed (`runtime_arg_value`) |
 | automatic phase objection for UVM before 1.2 | not taken: no objections |
-| `tue_id_manager`, `tue_sequence_item_dispatcher`, `tue_address_allocator` | parts for VIPs, not the framework (see [TODO](#todo)) |
+| `tue_sequence_item_dispatcher`, `tue_address_allocator` | parts for VIPs, not the framework (see [TODO](#todo)) |
 
 ## Open questions
 
@@ -1985,8 +1985,6 @@ The UVM features left for later are listed under
 Parts that belong to a common library for VIPs (as tvip's), not to the
 framework:
 
-- An ID manager (tue's `tue_id_manager`): hands out IDs and makes a caller
-  wait while all are in use, until one is released (AXI's IDs).
 - A sequence item dispatcher (`tue_sequence_item_dispatcher`): a sequence
   that sends each item to the sequencer it selects for it (by address, for
   example), among sequencers of one type (`Vec<SequencerHandle<T>>`).
