@@ -1364,6 +1364,20 @@ Decided:
   Dropping the scope drops them: a reset that stops a driver's `run`
   (see [Resets of components](#resets-of-components)) also drops what it
   forked, with no `disable fork`.
+- A forked task returns `Result<(), TestError>`, and `fork_scope` returns
+  `Result<R, TestError>`, `R` the body's output (the body need not return
+  a `Result`): `Ok` when the body and every forked task have ended; at the
+  first error of a forked task, that error at once, the body and the other
+  tasks dropped, as `try_join` does. A caller returns the scope's result or
+  applies `?` to it, rather than collecting the tasks' errors itself.
+  - Only the first error is returned. Dropping the rest loses nothing: a
+    `TestError` is fatal, ending the run phase and dropping every task
+    anyway.
+  - Waiting for the other tasks before returning the error was rejected: a
+    driver's threads never end, so the error would never be returned and
+    the test would run on to its timeout.
+  - The error type is `TestError`, not a generic one: every error in a test
+    is one, so the scope's result is returned as is.
 - There is no detached spawn: a task is needed apart from its starter only
   when the starter returns first, and the code that starts work (a
   component's `run`, the test's `run`) lasts as long as the work. Added if a
@@ -1411,6 +1425,8 @@ Decided:
   }
 
   impl DelayStage {
+      // The scope's result is the run's: the body never ends, so it ends
+      // only with a forked task's error.
       async fn run(&mut self, ready: &Fifo<Request>) -> Result<Infallible, TestError> {
           fork_scope(async |scope| loop {
               let req = self.requests.get().await;
@@ -1422,9 +1438,15 @@ Decided:
   }
 
   /// The forked task: waits `delay` cycles, then queues the request.
-  async fn delayed_push(clk: &Clock, delay: u32, req: Request, ready: &Fifo<Request>) {
+  async fn delayed_push(
+      clk: &Clock,
+      delay: u32,
+      req: Request,
+      ready: &Fifo<Request>,
+  ) -> Result<(), TestError> {
       clk.wait(delay).await;
       ready.push(req);
+      Ok(())
   }
 
   impl ExecStage {

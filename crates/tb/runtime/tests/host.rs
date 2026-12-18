@@ -119,7 +119,7 @@ impl Testbench for Tests {
                         }
                         got
                     })
-                    .await;
+                    .await?;
                     log(collected.join(" "));
                     Ok(())
                 });
@@ -186,9 +186,15 @@ impl Testbench for Tests {
     }
 }
 
-async fn delayed_push(clk: &Clock, delay: u64, req: &'static str, ready: &Fifo<&'static str>) {
+async fn delayed_push(
+    clk: &Clock,
+    delay: u64,
+    req: &'static str,
+    ready: &Fifo<&'static str>,
+) -> Result<(), TestError> {
     clk.wait(delay).await;
     ready.push(req);
+    Ok(())
 }
 
 struct DropLog(&'static str);
