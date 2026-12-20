@@ -28,6 +28,19 @@ impl BusItem {
     }
 }
 
+/// A variation of `BusItem`: data at the corners, all zeros or all ones.
+/// Attached to an item (`with_constraints`), it applies on top of the
+/// item's own constraints.
+#[constraints(for BusItem)]
+pub struct CornerData;
+
+#[constraints(for BusItem)]
+impl CornerData {
+    fn corner_data() {
+        data.inside([0x0000, 0xffff]);
+    }
+}
+
 impl BusItem {
     pub fn new(write: bool, addr: u8, data: u16) -> Self {
         BusItem {

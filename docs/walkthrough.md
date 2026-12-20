@@ -854,8 +854,24 @@ pub struct RandomAccess {
 
 impl Sequence for RandomAccess {
     async fn body(&mut self, _run_context: &mut RunContext) -> Result<(), TestError> {
-        for _ in 0..self.count {
+        // Fills every register first: an inline constraint makes each
+        // transfer a write to the given address.
+        for addr in 0..self.config().regs {
             let mut item = BusItem::default();
+            self.start_item(&mut item).await?;
+            randomize_with!(item, &self.config(), {
+                write == true;
+                addr == local::addr;
+            })?;
+            self.finish_item(item).await?;
+        }
+        // Then random transfers, one in four with its data at the corners.
+        for i in 0..self.count {
+            let mut item = if i % 4 == 0 {
+                BusItem::default().with_constraints(CornerData)
+            } else {
+                BusItem::default()
+            };
             self.start_item(&mut item).await?;
             self.randomize_item(&mut item)?;
             self.finish_item(item).await?;
@@ -868,7 +884,28 @@ impl Sequence for RandomAccess {
 - `BusItem`'s constraints read the agent's configuration
   (`addr < context.regs`). `self.randomize_item(&mut item)` randomizes the
   item under the sequencer's configuration, the one its `#[context]`
-  holds.
+  holds; `self.config()` is that configuration.
+- `randomize_with!` adds constraints for one call, as SV's
+  `randomize() with`: the item, its configuration, then the constraints.
+  A single identifier is a field of the item; `local::addr` is the
+  caller's variable, as SV's `local::`.
+- `CornerData` is a constraint set, which the VIP provides beside the
+  item: a variation of `BusItem` defined outside it, as an SV subclass
+  adding a constraint. Attached with `with_constraints`, it applies on
+  every randomization of that item, together with the item's own
+  constraints:
+
+  ```rust
+  #[constraints(for BusItem)]
+  pub struct CornerData;
+
+  #[constraints(for BusItem)]
+  impl CornerData {
+      fn corner_data() {
+          data.inside([0x0000, 0xffff]);
+      }
+  }
+  ```
 - A failure to solve is a `RandError`, which `?` turns into the test's
   fatal error, naming the conflicting constraints.
 

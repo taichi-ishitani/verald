@@ -136,8 +136,9 @@ pub struct ReverseTest {}
 
 register_test!(ReverseTest);
 
-/// Random writes and reads, `count` of them, each randomized under the
-/// agent's configuration (so within its registers).
+/// A write of random data to every register, then random writes and
+/// reads, `count` of them, one in four with its data at the corners; each
+/// randomized under the agent's configuration (so within its registers).
 #[sequence(sequencer = BusSequencer, base = BusSeqBase)]
 pub struct RandomAccess {
     count: u16,
@@ -145,8 +146,24 @@ pub struct RandomAccess {
 
 impl Sequence for RandomAccess {
     async fn body(&mut self, _run_context: &mut RunContext) -> Result<(), TestError> {
-        for _ in 0..self.count {
+        // Fills every register first: an inline constraint makes each
+        // transfer a write to the given address.
+        for addr in 0..self.config().regs {
             let mut item = BusItem::default();
+            self.start_item(&mut item).await?;
+            randomize_with!(item, &self.config(), {
+                write == true;
+                addr == local::addr;
+            })?;
+            self.finish_item(item).await?;
+        }
+        // Then random transfers, one in four with its data at the corners.
+        for i in 0..self.count {
+            let mut item = if i % 4 == 0 {
+                BusItem::default().with_constraints(CornerData)
+            } else {
+                BusItem::default()
+            };
             self.start_item(&mut item).await?;
             self.randomize_item(&mut item)?;
             self.finish_item(item).await?;
