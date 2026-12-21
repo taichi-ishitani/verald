@@ -669,7 +669,71 @@ pub fn own_doms(p: &Problem, items: &[&Item], vars: &[VarId]) -> HashMap<VarId, 
             *cur = meet(cur, &d);
         }
     }
+    // An `if`: the values each branch leaves, joined.
+    for it in items {
+        if !matches!(it, Item::If(..)) {
+            continue;
+        }
+        let mut vs = Vec::new();
+        item_vars(it, &mut vs);
+        vs.sort_unstable();
+        vs.dedup();
+        for id in vs {
+            let Some(cur) = out.get_mut(&id) else {
+                continue;
+            };
+            if let Some(d) = implied(it, id, &full(p.vars[id].ty)) {
+                *cur = meet(cur, &d);
+            }
+        }
+    }
     out
+}
+
+/// The values of variable `id` (of the values `full`) where item `it`
+/// holds, as far as its items on `id` alone tell; `None` where they tell
+/// nothing. An `if` gives those of either branch, each narrowed by its
+/// condition where that is on `id` alone, and nothing where a branch
+/// tells nothing.
+fn implied(it: &Item, id: VarId, full: &Dom) -> Option<Dom> {
+    let alone = |e: &Expr| {
+        let mut vs = Vec::new();
+        e.vars(&mut vs);
+        !vs.is_empty() && vs.iter().all(|v| *v == id)
+    };
+    match it {
+        Item::Hard(e, _) if alone(e) => cond_dom(e, id, full),
+        Item::If(c, a, b) => {
+            let (yes, no) = if alone(c) {
+                let yes = cond_dom(c, id, full);
+                let no = yes.as_ref().and_then(|d| complement(d, full));
+                (yes, no)
+            } else {
+                (None, None)
+            };
+            let branch = |items: &[Item], cond: Option<Dom>| {
+                items
+                    .iter()
+                    .fold(cond, |d, it| match (d, implied(it, id, full)) {
+                        (Some(d), Some(x)) => Some(meet(&d, &x)),
+                        (d, x) => d.or(x),
+                    })
+            };
+            let (a, b) = (branch(a, yes)?, branch(b, no)?);
+            if a.is_empty() {
+                return Some(b);
+            }
+            if b.is_empty() {
+                return Some(a);
+            }
+            let hull = range(
+                a[0].0.clone().min(b[0].0.clone()),
+                a[a.len() - 1].1.clone().max(b[b.len() - 1].1.clone()),
+            );
+            Some(join(a, b).unwrap_or(hull))
+        }
+        _ => None,
+    }
 }
 
 /// The rounds of `propagate`: a pair of items narrowing each other by one

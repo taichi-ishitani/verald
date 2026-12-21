@@ -545,8 +545,9 @@ solved without optimizing it.
    **All at once** (before the SAT instance is built): without a
    `solve_before` or a `dist` left, the variables left are drawn
    together, each uniformly from its own domain (the top-level hard
-   items on it alone and an enum's variants, narrowed by the items tied
-   to others: see [Ranges propagated](#ranges-propagated)), and every item is checked
+   items on it alone, the values the branches of an `if` leave it, and
+   an enum's variants, narrowed by the items tied to others: see
+   [Ranges propagated](#ranges-propagated)), and every item is checked
    by the evaluator, a `soft` one included; up to 32 tries, at a few
    microseconds each against hundreds for bit-blasting and solving. A
    draw that holds is the solution, uniform over the solutions in the
@@ -650,6 +651,19 @@ per plan, in `Prep`):
   exact: `+`, `-` and `*` do not overflow), so the draws are as uniform
   as before; `tests.rs` checks every solution of small random problems
   is kept.
+- **An `if`** narrows the own domain of a variable its branches bound
+  (`domain::implied`): each branch gives the values its items on the
+  variable alone leave (an `if` in it, the same way), with the
+  condition's where that is on the variable alone (its complement for
+  `else`), and the domain is those of either branch; a branch telling
+  nothing of the variable narrows nothing. `if op == Message { length
+  == 0 } else { length >= 1; length <= 16; }` leaves `length` 0 to 16,
+  where the items on it alone, all under the `if`, left it its type's
+  range. The SAT instance declares it with 5 bits instead of 32: a
+  request with three fields bounded so, drawn without `solve_before`,
+  went from 299 µs a run to 92 µs; the benchmark's patterns stay as
+  they were. `tests.rs` checks every solution of small random problems
+  with nested `if`s is kept.
 - The form of the items was weighed against narrowing down an
   expression's tree, from the condition to each operand (as HC4 does):
   that one reads more operations backwards (shifts, divisions), but a

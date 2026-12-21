@@ -536,6 +536,108 @@ fn before_domains_hold_the_solutions() {
 }
 
 #[test]
+fn if_domains_hold_the_solutions() {
+    // Every solution's values are in the domains an `if` gives, each
+    // branch joined, nested ones included, and they are narrowed.
+    let mut r = SplitMix64::new(0x1f0e);
+    let mut narrowed = 0;
+    for _ in 0..3000 {
+        let vars: Vec<Ty> = (0..3)
+            .map(|_| {
+                let w = 2 + r.below(3) as u32;
+                if r.below(2) == 0 {
+                    Ty::unsigned(w)
+                } else {
+                    Ty::signed(w)
+                }
+            })
+            .collect();
+        // A comparison of one variable with a constant, or any condition.
+        let cond = |r: &mut SplitMix64| {
+            if r.below(3) != 0 {
+                let id = r.below(3) as usize;
+                let ops = [
+                    BinOp::Eq,
+                    BinOp::Ne,
+                    BinOp::Lt,
+                    BinOp::Le,
+                    BinOp::Gt,
+                    BinOp::Ge,
+                ];
+                let op = ops[r.below(6) as usize];
+                let k = Expr::konst(BigInt::from(r.below(11) as i64 - 4));
+                Expr::bin(op, Expr::Var(id, vars[id]), k)
+            } else {
+                random_expr(r, &vars, 2)
+            }
+        };
+        fn branch(
+            r: &mut SplitMix64,
+            cond: &dyn Fn(&mut SplitMix64) -> Expr,
+            depth: u32,
+        ) -> Vec<Item> {
+            (0..r.below(3))
+                .map(|_| {
+                    if depth > 0 && r.below(3) == 0 {
+                        Item::If(
+                            cond(r),
+                            branch(r, cond, depth - 1),
+                            branch(r, cond, depth - 1),
+                        )
+                    } else {
+                        Item::Hard(cond(r), 0)
+                    }
+                })
+                .collect()
+        }
+        let items: Vec<Item> = (0..1 + r.below(3))
+            .map(|_| {
+                Item::If(
+                    cond(&mut r),
+                    branch(&mut r, &cond, 1),
+                    branch(&mut r, &cond, 1),
+                )
+            })
+            .collect();
+        let p = problem(&vars, items);
+        let all = |t: Ty| -> Vec<BigInt> {
+            let mut out = Vec::new();
+            let mut x = t.min();
+            while x <= t.max() {
+                out.push(x.clone());
+                x += 1;
+            }
+            out
+        };
+        let items: Vec<&Item> = p.items.iter().collect();
+        let doms = own_doms(&p, &items, &[0, 1, 2]);
+        for a in all(vars[0]) {
+            for b in all(vars[1]) {
+                for c in all(vars[2]) {
+                    let v = vec![a.clone(), b.clone(), c.clone()];
+                    if !check(&p, &v) {
+                        continue;
+                    }
+                    for (id, x) in v.iter().enumerate() {
+                        assert!(
+                            contains(&doms[&id], x),
+                            "{x} of v{id} left out of {:?}: {:?}",
+                            doms[&id],
+                            p.items
+                        );
+                    }
+                }
+            }
+        }
+        narrowed += (0..3).any(|id| {
+            doms[&id].first().map(|f| f.0.clone()) != Some(vars[id].min())
+                || doms[&id].last().map(|l| l.1.clone()) != Some(vars[id].max())
+        }) as usize;
+    }
+    assert!(narrowed > 500, "{narrowed}");
+}
+
+#[test]
 fn propagated_domains_hold_the_solutions() {
     // Every solution's values are in the domains narrowed by propagating
     // the ranges through the linear comparisons, and they are narrowed.
