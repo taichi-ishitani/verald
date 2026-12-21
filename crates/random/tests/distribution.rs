@@ -18,8 +18,8 @@ use verald_random::randomize_with;
 use std::collections::BTreeMap;
 
 use patterns::{
-    Aligned, Alone, Array, BusReq, Cmd, Div, MaskFixed, MaskTied, ModConst, ModOdd, Narrow, Op,
-    Pair, Req, ReqOrder, Spans, Sum, SumTied,
+    Aligned, Alone, Array, BusReq, Cmd, Div, MaskFixed, MaskTied, ModConst, ModOdd, Narrow, Near,
+    Op, Ordered, Pair, Req, ReqOrder, SmallPoset, Sorted, Spaced, Spans, Sum, SumTied,
 };
 
 /// Counts of the values seen.
@@ -173,6 +173,109 @@ fn pair_is_uniform() {
     }
     let all = (0..8u8).flat_map(|x| (x + 1..8).map(move |y| (x, y)));
     pairs.assert_uniform("(x, y)", all);
+}
+
+#[test]
+fn ordered_is_uniform() {
+    let mut o = Ordered::default();
+    o.srandom(1);
+    let mut tuples = Counts::default();
+    let all: Vec<(u8, u8, u8, u8)> = (0..=9u8)
+        .flat_map(|a| (a + 1..=9).map(move |b| (a, b)))
+        .flat_map(|(a, b)| (b..=9).map(move |c| (a, b, c)))
+        .flat_map(|(a, b, c)| (c + 1..=9).map(move |d| (a, b, c, d)))
+        .filter(|t| t.1 != 4)
+        .collect();
+    for _ in 0..all.len() * 30 {
+        o.randomize().unwrap();
+        tuples.add((o.a, o.b, o.c, o.d));
+    }
+    tuples.assert_uniform("(a, b, c, d)", all);
+}
+
+#[test]
+fn spaced_is_uniform() {
+    let mut o = Spaced::default();
+    o.srandom(1);
+    let mut tuples = Counts::default();
+    let mut all = Vec::new();
+    for a in 0..=12u8 {
+        for b in a + 2..=12 {
+            for c in b + 2..=12 {
+                for d in c.saturating_sub(3)..=12 {
+                    all.push((a, b, c, d));
+                }
+            }
+        }
+    }
+    for _ in 0..all.len() * 30 {
+        o.randomize().unwrap();
+        tuples.add((o.a, o.b, o.c, o.d));
+    }
+    tuples.assert_uniform("(a, b, c, d)", all);
+}
+
+#[test]
+fn partial_order_is_uniform() {
+    let mut o = SmallPoset::default();
+    o.srandom(1);
+    let mut tuples = Counts::default();
+    let mut all = Vec::new();
+    for a in 0..=9u8 {
+        for b in 0..=9u8 {
+            for c in 0..=9u8 {
+                for d in 0..=9u8 {
+                    if a < b && c < b && c < d {
+                        all.push((a, b, c, d));
+                    }
+                }
+            }
+        }
+    }
+    for _ in 0..all.len() * 30 {
+        o.randomize().unwrap();
+        tuples.add((o.a, o.b, o.c, o.d));
+    }
+    tuples.assert_uniform("(a, b, c, d)", all);
+}
+
+#[test]
+fn cycle_of_orders_is_uniform() {
+    let mut o = Near::default();
+    o.srandom(1);
+    let mut tuples = Counts::default();
+    let mut all = Vec::new();
+    for x in 0..=9u8 {
+        for y in 0..=9u8 {
+            for z in 0..=9u8 {
+                if x <= y + 2 && y <= x + 2 && z > y {
+                    all.push((x, y, z));
+                }
+            }
+        }
+    }
+    for _ in 0..all.len() * 30 {
+        o.randomize().unwrap();
+        tuples.add((o.x, o.y, o.z));
+    }
+    tuples.assert_uniform("(x, y, z)", all);
+}
+
+#[test]
+fn sorted_is_uniform() {
+    let mut o = Sorted::default();
+    o.srandom(1);
+    let mut lists = Counts::default();
+    let all: Vec<Vec<u8>> = (0..8u8)
+        .flat_map(|a| (a..8).map(move |b| vec![a, b]))
+        .flat_map(|v| (v[1]..8).map(move |c| [v.clone(), vec![c]].concat()))
+        .flat_map(|v| (v[2]..8).map(move |d| [v.clone(), vec![d]].concat()))
+        .collect();
+    for _ in 0..all.len() * 30 {
+        o.randomize().unwrap();
+        lists.add(o.list.clone());
+    }
+    lists.assert_uniform("list", all);
 }
 
 /// The elements of a loop solved one by one, by its template: each

@@ -31,6 +31,7 @@
 
 mod blast;
 mod builder;
+mod chain;
 mod domain;
 mod hash;
 mod interval;

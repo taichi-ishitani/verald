@@ -547,7 +547,8 @@ solved without optimizing it.
    together, each uniformly from its own domain (the top-level hard
    items on it alone, the values the branches of an `if` leave it, and
    an enum's variants, narrowed by the items tied to others: see
-   [Ranges propagated](#ranges-propagated)), and every item is checked
+   [Ranges propagated](#ranges-propagated)), the variables the items
+   order in a line together (see [Chains](#chains)), and every item is checked
    by the evaluator, a `soft` one included; up to 32 tries, at a few
    microseconds each against hundreds for bit-blasting and solving. A
    draw that holds is the solution, uniform over the solutions in the
@@ -620,6 +621,52 @@ solved without optimizing it.
 Planned refinements: the way values are chosen (below). `Vec` elements
 whose constraints refer only to themselves are solved apart already,
 through loops over the elements (see [Loops in the IR](#loops-in-the-ir)).
+
+### Priorities
+
+No method samples every problem both cheaply and uniformly: drawing
+uniformly over the solutions is as hard as counting them, harder than
+finding one. Each exact method leans on a structure (a diagram's size,
+a tree of ties, an order's symmetry), and the general ones give up
+either uniformity (the SAT solver's model) or lightness (a decision
+diagram's preparation). The stages are ranked so:
+
+1. **The draw all at once** is the main way: a proposal that holds
+   every solution, drawn uniformly, and every item checked by the
+   evaluator. It is widened by proposals for the shapes constraints
+   take (the variables' own domains, [lattices](#lattices),
+   [chains](#chains)), each folding more items into what is drawn, so
+   that fewer draws miss.
+2. **An exact uniform sampler** of a finite problem (a decision diagram
+   of its solutions, as aplite's `UniformSampler` builds) is the next
+   best, for what the shapes miss: uniform, but with a preparation of
+   milliseconds per plan. Planned; see [Deferred items](#deferred-items).
+3. **The SAT solver** is the last resort: it always finds a solution
+   or the items that conflict, but its values are not uniform.
+
+Every call that reaches the SAT solver is one whose values may not be
+uniform, so widening the first two stages is how both the time and the
+distribution improve; which shapes to add first is decided by measuring
+which reach the SAT solver in real testbenches (`stats`,
+`solver_bench --misses`).
+
+Shapes are added under these rules, so that their number does not make
+choosing among them the cost:
+
+- **Uniformity does not depend on them.** A shape only gives a proposal
+  that holds every solution; the evaluator checks every item after. A
+  shape missed, or variables split otherwise, change how often a draw is
+  kept, not the distribution of those kept.
+- **Recognized once per plan**, in the preparation the plan cache keeps
+  (`Prep`), not per call.
+- **One classification of the items** (linear forms, the variables' own
+  domains, the orders between two variables), which each shape reads,
+  rather than each reading the items again.
+- **No trial solving:** a shape is recognized in time about linear in
+  the items, from their form alone.
+- **Disjoint variables:** each shape takes a set of variables the
+  others do not, so that the proposals multiply; the first shape to
+  claim a variable keeps it.
 
 ### Ranges propagated
 
@@ -720,6 +767,61 @@ values are those of the intervals the lattice allows.
   33 µs to 3.7 µs, `addr & 0xfff == 0` with the address and a length
   tied (`addr + len * 256 <= 0x10000`): 69 µs to 6.4 µs, both without
   SAT, and their values are uniform now.
+
+### Chains
+
+A list kept in order (`list[i] < list[i + 1]` over 16 elements below
+1000) left the draw all at once missing nearly always (about one draw in
+16! holds), and the SAT solver's values were far from uniform. The
+items of two variables that order them, each at least a constant gap
+above the other, join such variables in a chain, drawn together.
+
+- **The forms** (`chain::order`): a hard comparison (`<`, `<=`, `>`,
+  `>=`) whose sides' linear forms differ by two variables of one type,
+  one with coefficient 1 and the other -1, and a constant: `b - a >= g`,
+  a gap `g` (`a < b` gives 1, `a <= b` 0, `a + 4 <= b` 4, `b >= a - 3`
+  -3). Between two variables, the greatest gap is kept; the others are
+  checked after the draw.
+- **The chains** (`chain::chains`): the variables the orders join in a
+  line, each with one variable before it and one after it at most.
+  Orders that are not a line (a partial order: `a < b`, `c < b`, `c <
+  d`) are split into as few chains as possible, by a maximum matching
+  of each variable to one after it (Kuhn's augmenting paths, once per
+  plan): `a < b` and `c < d` here, `c < b` left out and checked after
+  the draw like any other item. A cycle of orders the matching keeps
+  (`x <= y + 2`, `y <= x + 2`) is not chained.
+- **The draw** (`Chain::draw`): with `lo` and `hi` the lowest and the
+  highest value of the variables' domains, the tuples with the first at
+  least `lo`, the last at most `hi` and each at least its gap above the
+  one before are one to one with the sets of `n` values of `0..m`, `m =
+  hi - lo - (the gaps' sum) + n`: `v[i] = lo + k[i] - i + (the gaps
+  before i)`, `k` increasing. A set drawn uniformly (Floyd's algorithm)
+  and sorted gives such a tuple uniformly. The other variables are drawn
+  from their domains as before; then each chained value is checked in
+  its domain and every item by the evaluator. The proposal holds every
+  solution, so a draw kept is uniform over them.
+- **Why sorting is uniform:** a line allows a single order of its
+  values. Sorting values drawn with repeats allowed would not be: a set
+  with a repeat comes up in fewer orders (`<=`) and, where several
+  orders are allowed (variables in a partial order), the number of
+  orders a set allows is not proportional to how often it comes up.
+  The gaps' change of variables turns repeats into distinct values.
+  Several chains are drawn independently of each other, so that values
+  shared across chains (`a == c` above) come as often as they should.
+- The list of 16 elements: 714 µs a run to 21 µs, every call drawn all
+  at once and its values uniform; `solver_bench`'s array of increasing
+  elements: about 330 µs to 16 µs. A grid of nine variables increasing
+  along its rows and its columns (`solver_bench`'s grid): 397 µs to 53
+  µs, its rows chains; a draw keeps its columns about one time in 12,
+  so that 6 calls in 100 still run out of tries and reach the SAT
+  solver. Orders far from a line are kept less often the more orders
+  are left out. `tests/distribution.rs` checks
+  chains with `<` and `>=`, with gaps (one negative), a list in
+  order by a loop with `<=`, a partial order and a cycle of orders,
+  against every solution. Without chains they
+  pass too (on so few values the draw all at once keeps enough draws);
+  a chain drawn with `<=` taken as `<`, or with its gaps dropped, fails
+  them.
 
 ### Choosing values (planned)
 
@@ -994,14 +1096,19 @@ the call and committed only on success.
   chosen first for the data under it, a request whose fields `if`s on
   its command chosen first decide, an address aligned by a constant
   remainder, a remainder of an odd modulus, bits fixed by masks, an
-  aligned address tied to a length, and an AXI4 request with tvip-axi's
-  constraints) and prints the
+  aligned address tied to a length, a partial order of four variables
+  and a grid of nine ordered along rows and columns, and an AXI4 request
+  with tvip-axi's constraints) and prints the
   time of a run and the table of stages. The problems for which the
   plan cache missed are recorded too, their items as short text
   (`Stats::plan_misses`); `solver_bench --misses` groups them by owner
   and variables and shows the items in which they differ (for the AXI4
   request, the 4 KB boundary item with each `burst_length` the size
-  phase fixed). Profiles by function are taken
+  phase fixed). With `stats`, `VERALD_SOLVER_OFF` turns off the shapes
+  it lists (names separated by commas: `chain`), for comparing a
+  shape's effect on the time and the distribution; without `stats` it
+  is not read, so that the environment does not change the values a
+  seed gives. Profiles by function are taken
   with samply on the benchmark built with debug information (see
   [Fixed costs](#fixed-costs)).
 - Distribution: `tests/distribution.rs` randomizes the same patterns
@@ -1035,6 +1142,15 @@ the call and committed only on success.
   flatten the same way; nested variable sizes (`Vec<Vec<T>>`) would need
   sizes solved per row and are out of scope
 - `randsequence`
+- the chains' proposal narrowed by their variables' own domains where
+  those differ much (`l[0] < 10`, `l[15] > 990` in a list kept in
+  order), which now leave the draw to miss
+- an exact uniform sampler of finite problems as the stage after the
+  draw all at once (see [Priorities](#priorities)), with a path that
+  sends every problem straight to it, so that its time and failures can
+  be measured over this crate's patterns while it is improved
+- which shapes reach the SAT solver in real testbenches (tvip-axi's,
+  rggen's), measured to choose the next shapes
 - reusing the CNF across calls (see [IR caching](#ir-caching))
 - choosing values as planned in [Choosing values](#choosing-values-planned):
   one by one for the variables tied to others without a `solve_before`
@@ -1192,6 +1308,31 @@ SV's:
   for each variable given those before it (see
   [Choosing values](#choosing-values-planned)); hashing may come later
   as an opt-in mode if a use needs uniformity over the solutions.
+- **Shapes as proposals, not a general counter:** variables tied by
+  items of two variables were tried with each domain cut into 64 runs
+  and the runs' pairs ruled out by interval arithmetic: the counts of a
+  tree of ties bound the solutions of each choice of runs, which is
+  drawn by them and checked, uniform. The list in order was kept one
+  draw in five; drawing again after 32 misses went to the SAT solver,
+  whose values skewed the tails. Cutting the runs where a draw failed
+  (adaptive rejection) made every call uniform, but paid for itself only
+  after about a thousand calls of one problem, rarer than that in a
+  test; masks (`d & mask == d`), which intervals do not follow, cut runs
+  to the limit (half a second). Sorting the chain is exact and light.
+- **No exact counting of a partial order's ties:** the solutions of
+  `a < c`, `b < c` fall into orders of their variables with ties (`a`
+  then `b` then `c`, `b` then `a` then `c`, `a` and `b` tied then `c`),
+  each with as many solutions as sets of that many values, so drawing
+  an order by those counts and sorted values is exact; but the orders
+  grow fast with the variables, and gaps other than 0 and 1 change the
+  counts. Sorting all of a partial order's values and taking an order
+  that fits is not uniform (see [Chains](#chains)).
+- **No Markov chains:** moving among the solutions one variable at a
+  time is light but only near uniform, its values tied from call to
+  call. Coupling from the past is exact for orders (their solutions
+  are a lattice, so two chains from the least and the greatest solution
+  tell when all have met), but takes a random time, and stopping it at
+  a limit skews its values as the fall back to SAT does.
 - **No SMT solver:** a bit-vector SMT solver also bit-blasts to SAT
   after word-level preprocessing, and returns one model, so it brings
   no uniformity and adds a fixed cost per call where the problems are

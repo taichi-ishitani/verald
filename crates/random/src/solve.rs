@@ -103,6 +103,34 @@ fn narrow() -> bool {
     }
 }
 
+/// Whether the shape `name` gives the draw all at once its proposal (see
+/// "Priorities" in `random-design.md`). With the `stats` feature,
+/// `VERALD_SOLVER_OFF` lists shapes to turn off, separated by commas
+/// (`chain`), to compare; without it every shape is on, so that the
+/// environment does not change the values a seed gives.
+fn shape_on(name: &str) -> bool {
+    #[cfg(feature = "stats")]
+    {
+        static OFF: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+        let off = OFF.get_or_init(|| {
+            std::env::var("VERALD_SOLVER_OFF")
+                .map(|v| {
+                    v.split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+        !off.iter().any(|s| s == name)
+    }
+    #[cfg(not(feature = "stats"))]
+    {
+        let _ = name;
+        true
+    }
+}
+
 fn sat_only() -> bool {
     #[cfg(test)]
     {
@@ -438,6 +466,9 @@ struct Prep {
     /// with a hard item reading it, an `if`'s branches included: those
     /// `domain::before_dom` reads.
     hard_on: HashMap<VarId, Vec<usize>>,
+    /// The variables of `rest_used` the items order in a line, drawn
+    /// together all at once (`chain::chains`).
+    chains: Vec<crate::chain::Chain>,
 }
 
 impl Prep {
@@ -525,7 +556,13 @@ impl Prep {
                 }
             }
         }
+        let chains = if shape_on("chain") {
+            crate::chain::chains(&rest_items, &rest_used)
+        } else {
+            Vec::new()
+        };
         Prep {
+            chains,
             alone,
             rest,
             rest_used,
@@ -696,6 +733,7 @@ fn solve_items(
             p,
             &items,
             &prep.rest_used,
+            &prep.chains,
             &prep.own,
             &none,
             &mut values,
@@ -916,7 +954,7 @@ fn solve_items(
         }
         let t = Timer::start();
         let none = HashMap::default();
-        let drawn = draw_joint(p, &items, &rest, &prep.own, &none, &mut values, rng);
+        let drawn = draw_joint(p, &items, &rest, &[], &prep.own, &none, &mut values, rng);
         t.stop("joint after");
         stats::mark("joint after drawn", !drawn);
         if drawn {
@@ -1040,7 +1078,7 @@ fn draw_before(
             )
         })
         .collect();
-    Some(draw_joint(p, items, &rest, own, &over, values, rng))
+    Some(draw_joint(p, items, &rest, &[], own, &over, values, rng))
 }
 
 /// The variables the hard items of `it` reading a variable of `firsts`,
@@ -1275,15 +1313,18 @@ fn encode_items(
 
 /// Draws the variables `ids` all at once, each uniformly from its domain
 /// in `over` or else its own (`doms`, as `domain::own_doms` gives them),
+/// those of a chain of `chains` together (`chain::Chain::draw`),
 /// and checks every item by the evaluator,
 /// `soft` ones included, up to `JOINT_TRIES` times; whether a draw held.
 /// A draw that holds is uniform over the solutions in the box of the
 /// domains (those keeping every `soft`). Not tried where a length's own
 /// domain passes its limit, which the SAT solver checks.
+#[allow(clippy::too_many_arguments)]
 fn draw_joint(
     p: &Problem,
     items: &[&Item],
     ids: &[VarId],
+    chains: &[crate::chain::Chain],
     doms: &HashMap<VarId, domain::Dom>,
     over: &HashMap<VarId, domain::Dom>,
     values: &mut [BigInt],
@@ -1298,9 +1339,15 @@ fn draw_joint(
             return false;
         }
     }
+    let chained: HashSet<VarId> = chains.iter().flat_map(|c| c.vars.iter().copied()).collect();
     for _ in 0..JOINT_TRIES {
         for id in ids {
-            values[*id] = domain::pick(dom(id), rng);
+            if !chained.contains(id) {
+                values[*id] = domain::pick(dom(id), rng);
+            }
+        }
+        if !chains.iter().all(|c| c.draw(&dom, values, rng)) {
+            continue;
         }
         let var = |v: VarId| values[v].clone();
         if items.iter().all(|it| holds(it, &var, true)) {

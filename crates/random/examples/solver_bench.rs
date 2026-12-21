@@ -18,8 +18,8 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use patterns::{
-    Aligned, Alone, Array, AxiConfig, AxiRequest, BusReq, Div, MaskFixed, MaskTied, ModConst,
-    ModOdd, Narrow, Pair, Req, ReqOrder, Spans, Sum, SumTied, WideAlone, WideMask, WideTied,
+    Aligned, Alone, Array, AxiConfig, AxiRequest, BusReq, Div, Grid, MaskFixed, MaskTied, ModConst,
+    ModOdd, Narrow, Pair, Poset, Req, ReqOrder, Spans, Sum, SumTied, WideAlone, WideMask, WideTied,
 };
 use verald_random::stats;
 
@@ -77,6 +77,8 @@ fn main() {
         .unwrap());
     case!("mask_tied", MaskTied::default(), |o| o.randomize().unwrap());
     case!("bus_req", BusReq::default(), |o| o.randomize().unwrap());
+    case!("poset", Poset::default(), |o| o.randomize().unwrap());
+    case!("grid", Grid::default(), |o| o.randomize().unwrap());
 
     for (name, mut run) in cases {
         let hit = |f: &String| match f.strip_prefix('=') {

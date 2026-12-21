@@ -305,7 +305,6 @@ pub(crate) fn pick(d: &Dom, rng: &mut SplitMix64) -> BigInt {
 }
 
 /// Whether `d` holds `x`.
-#[cfg(test)]
 pub(crate) fn contains(d: &Dom, x: &BigInt) -> bool {
     d.iter().any(|(lo, hi)| lo <= x && x <= hi)
         && d.lat.as_ref().is_none_or(|l| &l.val(&l.index(x)) == x)

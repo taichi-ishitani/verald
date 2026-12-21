@@ -133,6 +133,182 @@ impl Pair {
     }
 }
 
+/// Variables in a line, strictly and not, one bounded apart: drawn
+/// together, sorted, all at once (`chain.rs`).
+#[randomize]
+#[derive(Clone, Debug, Default)]
+pub struct Ordered {
+    #[rand]
+    pub a: u8,
+    #[rand]
+    pub b: u8,
+    #[rand]
+    pub c: u8,
+    #[rand]
+    pub d: u8,
+}
+
+#[constraints]
+impl Ordered {
+    fn order() {
+        a < b;
+        c >= b;
+        c < d;
+        d <= 9;
+        b != 4;
+    }
+}
+
+/// Variables in a line with gaps, one below the one before it: drawn
+/// together, sorted, all at once (`chain.rs`).
+#[randomize]
+#[derive(Clone, Debug, Default)]
+pub struct Spaced {
+    #[rand]
+    pub a: u8,
+    #[rand]
+    pub b: u8,
+    #[rand]
+    pub c: u8,
+    #[rand]
+    pub d: u8,
+}
+
+#[constraints]
+impl Spaced {
+    fn order() {
+        b >= a + 2;
+        c > b + 1;
+        d >= c - 3;
+        d <= 12;
+        c <= 12;
+    }
+}
+
+/// Variables in a partial order (an N: `a < b`, `c < b`, `c < d`): split
+/// into chains (`a < b`, `c < d`), `c < b` checked after the draw.
+#[randomize]
+#[derive(Clone, Debug, Default)]
+pub struct Poset {
+    #[rand]
+    pub a: u16,
+    #[rand]
+    pub b: u16,
+    #[rand]
+    pub c: u16,
+    #[rand]
+    pub d: u16,
+}
+
+#[constraints]
+impl Poset {
+    fn order() {
+        a < b;
+        c < b;
+        c < d;
+        b < 1000;
+        d < 1000;
+    }
+}
+
+/// A grid increasing along its rows and its columns (a partial order of
+/// nine variables): its rows chains, its columns checked after the draw.
+#[randomize]
+#[derive(Clone, Debug, Default)]
+pub struct Grid {
+    #[rand]
+    pub x: [u16; 9],
+}
+
+#[constraints]
+impl Grid {
+    fn order() {
+        x[8] < 1000;
+        x[0] < x[1];
+        x[1] < x[2];
+        x[3] < x[4];
+        x[4] < x[5];
+        x[6] < x[7];
+        x[7] < x[8];
+        x[0] < x[3];
+        x[3] < x[6];
+        x[1] < x[4];
+        x[4] < x[7];
+        x[2] < x[5];
+        x[5] < x[8];
+    }
+}
+
+/// The same in few values, for the distribution tests.
+#[randomize]
+#[derive(Clone, Debug, Default)]
+pub struct SmallPoset {
+    #[rand]
+    pub a: u8,
+    #[rand]
+    pub b: u8,
+    #[rand]
+    pub c: u8,
+    #[rand]
+    pub d: u8,
+}
+
+#[constraints]
+impl SmallPoset {
+    fn order() {
+        a < b;
+        c < b;
+        c < d;
+        b <= 9;
+        d <= 9;
+    }
+}
+
+/// Two variables within two of each other (a cycle of orders, not
+/// chained) and a third above one of them.
+#[randomize]
+#[derive(Clone, Debug, Default)]
+pub struct Near {
+    #[rand]
+    pub x: u8,
+    #[rand]
+    pub y: u8,
+    #[rand]
+    pub z: u8,
+}
+
+#[constraints]
+impl Near {
+    fn order() {
+        x <= y + 2;
+        y <= x + 2;
+        z > y;
+        z <= 9;
+        x <= 9;
+    }
+}
+
+/// The elements of a list in order, by a loop: a chain once unrolled.
+#[randomize]
+#[derive(Clone, Debug, Default)]
+pub struct Sorted {
+    #[rand]
+    pub list: Vec<u8>,
+}
+
+#[constraints]
+impl Sorted {
+    fn c() {
+        list.len() == 4;
+        for i in 0..list.len() {
+            list[i] < 8;
+            if i + 1 < list.len() {
+                list[i] <= list[i + 1];
+            }
+        }
+    }
+}
+
 /// Bus data wider than 128 bits, each element bounded alone: drawn from
 /// its domain, without SAT.
 #[randomize]

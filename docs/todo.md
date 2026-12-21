@@ -110,6 +110,12 @@ From [random-design.md](random-design.md#deferred-items).
   own, loops reading the index as a value, made independent.
 - Caching the IR where its inputs are all known (fields, literals,
   settings passed in, helper functions marked as pure such as `const fn`).
+- The chains' proposal narrowed by their variables' own domains where
+  those differ much.
+- An exact uniform sampler of finite problems as the stage after the
+  draw all at once, with a path straight to it for measuring.
+- Which shapes reach the SAT solver in real testbenches, measured to
+  choose the next shapes.
 - Reusing the CNF across calls.
 - Choosing values: one by one for the variables tied to others without
   a `solve_before` when the draw all at once misses; ranges by SAT; the
