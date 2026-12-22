@@ -141,7 +141,8 @@ pub struct Builder<'c> {
     pub(crate) lens: Vec<(String, VarId)>,
     frames: Vec<Frame>,
     origins: Vec<Origin>,
-    before: Vec<Vec<VarId>>,
+    /// The `solve_order` statements: each its groups' variables.
+    order: Vec<Vec<Vec<VarId>>>,
     this: Vec<Operand>,
     block: Vec<Rc<str>>,
     /// Whether an operand has been skipped (`Operand::skip`): until one
@@ -184,7 +185,7 @@ impl<'c> Builder<'c> {
                 then: Vec::new(),
             }],
             origins: Vec::new(),
-            before: Vec::new(),
+            order: Vec::new(),
             this: Vec::new(),
             block: Vec::new(),
             skipped: false,
@@ -236,7 +237,7 @@ impl<'c> Builder<'c> {
             paths: Rc::new(self.paths),
             items: frame.items,
             origins: self.origins,
-            before: self.before,
+            order: crate::order::Order(self.order),
             rand_off: self.rand_off,
             constraints: self.constraints,
             constraints_off: self.constraints_off,
@@ -329,7 +330,7 @@ impl<'c> Builder<'c> {
         if !rand {
             return Operand::Scalar(Expr::konst_ty(v.to_bigint(), ty));
         }
-        // Fixed by the size phase (`solve_before`'s first side): a
+        // Fixed by the size phase (ordered by `solve_order`): a
         // constant here.
         if let Some(Slot::Value(v)) = self.given() {
             let e = Expr::konst_ty(v.clone(), ty);
@@ -958,17 +959,41 @@ impl<'c> Builder<'c> {
         self.push(Item::Dist(x, out, o));
     }
 
-    pub fn solve_before(&mut self, a: Vec<Operand>, _b: Vec<Operand>) {
-        let mut ids = Vec::new();
-        for op in a {
-            let e = self.scalar_of(op);
-            match e {
-                Expr::Var(id, _) => ids.push(id),
-                Expr::Skip | Expr::Const(..) => {}
-                _ => self.fail("`solve_before` takes random variables"),
-            }
+    /// `solve_order(g1, g2, ..)`: the variables of each group chosen
+    /// together, after those of the groups before it. A `Vec` only says
+    /// that its elements come after (they are solved after the sizes and
+    /// the scalars ordered), so it may be only in the last group, with
+    /// other `Vec`s; a scalar fixed already (a constant) is left out.
+    pub fn solve_order(&mut self, groups: Vec<Vec<Operand>>) {
+        if groups.len() < 2 {
+            self.fail("`solve_order` takes two groups or more");
+            return;
         }
-        self.before.push(ids);
+        let last = groups.len() - 1;
+        let mut stmt = Vec::with_capacity(groups.len());
+        for (i, group) in groups.into_iter().enumerate() {
+            let lists = group
+                .iter()
+                .filter(|op| matches!(op, Operand::List { .. }))
+                .count();
+            if lists > 0 && (i != last || lists != group.len()) {
+                self.fail("`solve_order` takes a `Vec` only in its last group, with `Vec`s only");
+                return;
+            }
+            let mut ids = Vec::new();
+            for op in group {
+                match op {
+                    Operand::List { .. } | Operand::Scalar(Expr::Skip | Expr::Const(..)) => {}
+                    Operand::Scalar(Expr::Var(id, _)) => ids.push(id),
+                    _ => {
+                        self.fail("`solve_order` takes random variables and `Vec`s");
+                        return;
+                    }
+                }
+            }
+            stmt.push(ids);
+        }
+        self.order.push(stmt);
     }
 
     /// Starts an `if`; `Some(b)` when the condition is a constant, in which

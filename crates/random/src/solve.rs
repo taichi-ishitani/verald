@@ -12,6 +12,7 @@ use super::builder::{PathId, Paths};
 use super::domain::{self, item_vars};
 use super::ir::{BinOp, DistRange, Expr, Item, Origin, VarId, eval};
 use super::optimize::{self, optimize};
+use super::order::Order;
 use super::rng::SplitMix64;
 use super::sat::{Lit, SatSolver, SolveResult};
 use super::stats::{self, Timer};
@@ -52,9 +53,8 @@ pub struct Problem {
     pub paths: Rc<Paths>,
     pub items: Vec<Item>,
     pub origins: Vec<Origin>,
-    /// `solve_before(a, b)`: the variables of `a` are fixed before those
-    /// of `b`; only the order of the `a` side matters.
-    pub before: Vec<Vec<VarId>>,
+    /// The order `solve_order` gives: groups chosen in stages.
+    pub order: Order,
     /// Constants and variables turned off, for the report.
     pub rand_off: Vec<String>,
     pub constraints: Vec<String>,
@@ -71,7 +71,7 @@ impl Problem {
     }
 }
 
-/// Retries for picking a value of a `solve_before` or `dist` variable.
+/// Retries for picking the values of a `solve_order` stage or a `dist`.
 const PICK_TRIES: usize = 8;
 
 /// Tries for drawing the variables tied to others all at once, before the
@@ -251,11 +251,7 @@ fn solve_rest(
         paths: p.paths.clone(),
         vars: kept.iter().map(|&id| p.vars[id].clone()).collect(),
         items,
-        before: p
-            .before
-            .iter()
-            .map(|s| s.iter().map(|&id| map[id]).collect())
-            .collect(),
+        order: p.order.renumber(&map),
         bounded: p
             .bounded
             .iter()
@@ -306,7 +302,7 @@ fn renumber(it: &Item, map: &[usize]) -> Item {
 /// element (see "Loops in the IR" in `random-design.md`): its body reads
 /// its pass's leaves and constants only (not the index, for now), each of
 /// its leaves is read once in the problem (by it: no other item, other
-/// loop, other pass or `solve_before` reads it), and its passes' leaves
+/// loop, other pass or `solve_order` reads it), and its passes' leaves
 /// are alike (one type and domain at each position).
 fn independent_loops(p: &Problem) -> Vec<bool> {
     let mut reads: HashMap<VarId, usize> = HashMap::default();
@@ -314,7 +310,7 @@ fn independent_loops(p: &Problem) -> Vec<bool> {
     for it in &p.items {
         domain::item_vars(it, &mut vs);
     }
-    vs.extend(p.before.iter().flatten());
+    vs.extend(p.order.vars());
     for id in vs {
         *reads.entry(id).or_default() += 1;
     }
@@ -453,26 +449,33 @@ struct Prep {
     /// The variables of `used` not alone; sorted.
     rest_used: Vec<VarId>,
     /// The domains of those by the items on each alone
-    /// (`domain::own_doms`), for the draws all at once and `solve_before`.
+    /// (`domain::own_doms`), for the draws all at once and `solve_order`.
     own: HashMap<VarId, domain::Dom>,
     /// The ranges the items on each alone give them, for the bits they
     /// are declared with.
     bounds: HashMap<VarId, (BigInt, BigInt)>,
-    /// The variables of `rest_used` whose domains the `solve_before`
-    /// choices may narrow: read by a hard item reading a first side, or
-    /// under an `if` whose condition reads one (see `draw_before`).
-    tied_first: HashSet<VarId>,
+    /// The variables of `rest_used` whose domains the `solve_order`
+    /// choices may narrow: read by a hard item reading an ordered
+    /// variable, or under an `if` whose condition reads one (see
+    /// `draw_ordered`).
+    tied_ordered: HashSet<VarId>,
     /// For each variable, the items of `rest` (their positions there)
     /// with a hard item reading it, an `if`'s branches included: those
-    /// `domain::before_dom` reads.
+    /// `domain::ordered_dom` reads.
     hard_on: HashMap<VarId, Vec<usize>>,
     /// The variables of `rest_used` the items order in a line, drawn
     /// together all at once (`chain::chains`).
     chains: Vec<crate::chain::Chain>,
+    /// The variables of each `solve_order` stage.
+    stages: Vec<Vec<VarId>>,
+    /// Why the order cannot be followed: the statements disagree
+    /// (`order::merge`), or two groups they leave unordered are tied by
+    /// the items (`order::tied`).
+    order_error: Option<String>,
 }
 
 impl Prep {
-    /// The items of `items` (`rest`'s) `domain::before_dom` reads for `id`.
+    /// The items of `items` (`rest`'s) `domain::ordered_dom` reads for `id`.
     fn on<'a>(&'a self, items: &'a [&'a Item], id: VarId) -> impl Iterator<Item = &'a Item> + 'a {
         self.hard_on
             .get(&id)
@@ -489,9 +492,7 @@ impl Prep {
         for it in items {
             item_vars(it, &mut used);
         }
-        for b in &p.before {
-            used.extend(b);
-        }
+        used.extend(p.order.vars());
         used.extend(p.bounded.iter().map(|b| b.0));
         used.retain(|v| !defined.contains(v));
         used.sort_unstable();
@@ -512,7 +513,7 @@ impl Prep {
                 !vs.iter().any(|v| alone_ids.contains(v))
             })
             .collect();
-        // The variables the items, `solve_before` and the limits read but
+        // The variables the items, `solve_order` and the limits read but
         // for those defined, less those alone.
         let rest_used: Vec<VarId> = used
             .iter()
@@ -537,15 +538,15 @@ impl Prep {
         } else {
             HashMap::default()
         };
-        let firsts: HashSet<VarId> = p.before.iter().flatten().copied().collect();
-        let mut tied_first = HashSet::default();
-        if !firsts.is_empty() {
+        let ordered: HashSet<VarId> = p.order.vars().collect();
+        let mut tied_ordered = HashSet::default();
+        if !ordered.is_empty() {
             for it in &rest_items {
-                tied_to(it, &firsts, false, &mut tied_first);
+                tied_to(it, &ordered, false, &mut tied_ordered);
             }
         }
         let mut hard_on: HashMap<VarId, Vec<usize>> = HashMap::default();
-        if !firsts.is_empty() {
+        if !ordered.is_empty() {
             for (i, it) in rest_items.iter().enumerate() {
                 let mut vs = Vec::new();
                 domain::hard_vars(it, &mut vs);
@@ -561,6 +562,16 @@ impl Prep {
         } else {
             Vec::new()
         };
+        // The statements merged, and the groups they leave unordered
+        // checked untied.
+        let name = |id| p.var_name(id);
+        let (stages, order_error) = match crate::order::merge(&p.order, name) {
+            Ok(m) => (
+                m.stages(),
+                crate::order::tied(&m, &p.items, &p.origins, name),
+            ),
+            Err(e) => (Vec::new(), Some(e)),
+        };
         Prep {
             chains,
             alone,
@@ -568,8 +579,10 @@ impl Prep {
             rest_used,
             own,
             bounds,
-            tied_first,
+            tied_ordered,
             hard_on,
+            stages,
+            order_error,
         }
     }
 }
@@ -578,7 +591,7 @@ impl Prep {
 struct Key {
     vars: Vec<VarInfo>,
     items: Vec<Item>,
-    before: Vec<Vec<VarId>>,
+    order: Order,
     bounded: Vec<(VarId, BigInt, String)>,
 }
 
@@ -587,7 +600,7 @@ impl Key {
         Key {
             vars: p.vars.clone(),
             items: p.items.clone(),
-            before: p.before.clone(),
+            order: p.order.clone(),
             bounded: p.bounded.clone(),
         }
     }
@@ -597,7 +610,7 @@ impl Key {
         let mut h = rustc_hash::FxHasher::default();
         p.vars.hash(&mut h);
         p.items.hash(&mut h);
-        p.before.hash(&mut h);
+        p.order.hash(&mut h);
         p.bounded.hash(&mut h);
         h.finish()
     }
@@ -605,7 +618,7 @@ impl Key {
     fn matches(&self, p: &Problem) -> bool {
         self.vars == p.vars
             && self.items == p.items
-            && self.before == p.before
+            && self.order == p.order
             && self.bounded == p.bounded
     }
 }
@@ -699,6 +712,9 @@ fn solve_items(
     sat: &mut dyn FnMut() -> Box<dyn SatSolver>,
     timeout: Option<Duration>,
 ) -> Result<Vec<BigInt>, RandError> {
+    if let Some(e) = &prep.order_error {
+        return Err(RandError::build(&p.owner, e.clone()));
+    }
     let deadline = timeout.map(|t| Instant::now() + t);
     let defined: HashSet<VarId> = defs.iter().map(|d| d.0).collect();
 
@@ -723,10 +739,10 @@ fn solve_items(
         return Ok(values);
     }
 
-    // All at once, before the SAT solver: not with a `solve_before` (its
-    // first side is chosen first) or a `dist` (its weights), which the
+    // All at once, before the SAT solver: not with a `solve_order` (its
+    // stages are chosen in order) or a `dist` (its weights), which the
     // stages below keep.
-    if p.before.is_empty() && !items.iter().any(|it| has_dist(it)) && !sat_only() {
+    if p.order.is_empty() && !items.iter().any(|it| has_dist(it)) && !sat_only() {
         let t = Timer::start();
         let none = HashMap::default();
         let drawn = draw_joint(
@@ -751,17 +767,17 @@ fn solve_items(
         }
     }
 
-    // `solve_before` without the SAT solver: the first sides drawn in order
-    // from their domains, then the rest all at once. Where the rest is not
+    // `solve_order` without the SAT solver: the stages drawn in order from
+    // their domains, then the rest all at once. Where the rest is not
     // drawn, the choices go to the SAT solver as the first candidates, so
     // that one is dropped only where it leaves no solution (a miss alone
     // would weigh it by how much of the box its solutions fill).
-    let mut pre: Vec<(VarId, BigInt)> = Vec::new();
-    if !p.before.is_empty() && !items.iter().any(|it| has_dist(it)) && !sat_only() {
+    let mut pre: Vec<Vec<(VarId, BigInt)>> = Vec::new();
+    if !p.order.is_empty() && !items.iter().any(|it| has_dist(it)) && !sat_only() {
         let t = Timer::start();
-        let drawn = draw_before(p, &items, prep, &alone, &mut pre, &mut values, rng);
-        t.stop("joint before");
-        stats::mark("joint before drawn", drawn != Some(true));
+        let drawn = draw_ordered(p, &items, prep, &alone, &mut pre, &mut values, rng);
+        t.stop("joint ordered");
+        stats::mark("joint ordered drawn", drawn != Some(true));
         let solved = match drawn {
             Some(true) => true,
             // The choices as constants, by circuits smaller than the
@@ -777,7 +793,7 @@ fn solve_items(
             },
             None => false,
         };
-        stats::mark("solved before", !solved);
+        stats::mark("solved ordered", !solved);
         if solved {
             for (id, v) in p.vars.iter().enumerate() {
                 if !alone.contains_key(&id) && !used.contains(&id) {
@@ -787,7 +803,7 @@ fn solve_items(
             return Ok(values);
         }
     }
-    let mut pre = pre.into_iter().peekable();
+    let mut pre = pre.into_iter();
 
     let blast = Timer::start();
     // Made only here: most calls are solved before (variables alone, the
@@ -870,86 +886,112 @@ fn solve_items(
         }
     }
 
-    // `solve_before`: fix the variables in order, each by a value drawn
-    // from its own domain (the items on it alone) where it fits; a
-    // variable in several groups is fixed once.
+    // `solve_order`: fix the stages in order, each by a choice drawn from
+    // its variables' domains (given the stages before) where it fits, all
+    // of the stage at once, so that it is uniform over the choices that
+    // leave a solution.
     let own = &prep.own;
-    let mut fixed_before: HashSet<VarId> = HashSet::default();
-    let mut before_values: Vec<(VarId, BigInt)> = Vec::new();
-    let mut fixed_map: HashMap<VarId, BigInt> = alone.clone();
-    for group in &p.before {
-        for &id in group {
-            // A variable alone is drawn from its domain already, uniformly
-            // over the values that leave a solution.
-            if !fixed_before.insert(id) || alone.contains_key(&id) {
-                continue;
-            }
-            let v = &p.vars[id];
-            let dom = match own.get(&id) {
-                Some(d) => domain::before_dom(p, prep.on(&items, id), id, d, own, &fixed_map),
+    let mut ordered_values: Vec<(VarId, BigInt)> = Vec::new();
+    let mut fixed_ordered: HashMap<VarId, BigInt> = alone.clone();
+    // Whether the choices drawn before the SAT solver still hold: those of
+    // a stage were drawn given the stages before.
+    let mut pre_kept = true;
+    for stage in &prep.stages {
+        // A variable alone is drawn from its domain already, uniformly
+        // over the values that leave a solution.
+        let ids: Vec<VarId> = stage
+            .iter()
+            .copied()
+            .filter(|id| !alone.contains_key(id))
+            .collect();
+        let first = pre.next().filter(|_| pre_kept);
+        if ids.is_empty() {
+            continue;
+        }
+        let doms: Vec<domain::Dom> = ids
+            .iter()
+            .map(|&id| match own.get(&id) {
+                Some(d) => domain::ordered_dom(p, prep.on(&items, id), id, d, own, &fixed_ordered),
                 None => domain::Dom::default(),
-            };
-            // The choice drawn before the SAT solver, while the variables
-            // before it took theirs (the same domain, so the same draw).
-            let mut first = match pre.peek() {
-                Some((w, _)) if *w == id => pre.next().map(|(_, c)| c),
+            })
+            .collect();
+        // The domains hold every value left a solution, and one is (the
+        // assumptions so far hold): single values need no check.
+        let single: Option<Vec<BigInt>> = doms
+            .iter()
+            .map(|d| match &d[..] {
+                [(lo, hi)] if lo == hi => Some(lo.clone()),
                 _ => None,
+            })
+            .collect();
+        if let Some(vs) = single {
+            for (&id, v) in ids.iter().zip(vs) {
+                assume.extend(eq_lits(&bl, id, p.vars[id].ty, &v));
+                fixed_ordered.insert(id, v.clone());
+                ordered_values.push((id, v));
+            }
+            continue;
+        }
+        // The choice drawn before the SAT solver (the same domains, so the
+        // same draw).
+        let mut first = first.filter(|f| f.iter().map(|(id, _)| *id).eq(ids.iter().copied()));
+        let mut fixed = false;
+        for _ in 0..PICK_TRIES {
+            let cand: Vec<BigInt> = match first.take() {
+                Some(c) => c.into_iter().map(|(_, v)| v).collect(),
+                None => ids
+                    .iter()
+                    .zip(&doms)
+                    .map(|(&id, d)| {
+                        if d.is_empty() {
+                            random_value(&p.vars[id], rng)
+                        } else {
+                            domain::pick(d, rng)
+                        }
+                    })
+                    .collect(),
             };
-            // The domain holds every value left a solution, and one is (the
-            // assumptions so far hold): a single value needs no check.
-            if let [(lo, hi)] = &dom[..]
-                && lo == hi
-            {
-                assume.extend(eq_lits(&bl, id, v.ty, lo));
-                fixed_map.insert(id, lo.clone());
-                before_values.push((id, lo.clone()));
-                continue;
+            let n = assume.len();
+            for (&id, v) in ids.iter().zip(&cand) {
+                assume.extend(eq_lits(&bl, id, p.vars[id].ty, v));
             }
-            let mut fixed = false;
-            for _ in 0..PICK_TRIES {
-                let cand = if let Some(c) = first.take() {
-                    c
-                } else if dom.is_empty() {
-                    random_value(v, rng)
-                } else {
-                    domain::pick(&dom, rng)
-                };
-                let lits = eq_lits(&bl, id, v.ty, &cand);
-                let n = assume.len();
-                assume.extend(lits);
-                match stats::sat("sat before", bl.sat, &assume) {
-                    SolveResult::Sat => {
-                        fixed_map.insert(id, cand.clone());
-                        before_values.push((id, cand));
-                        fixed = true;
-                        break;
+            match stats::sat("sat ordered", bl.sat, &assume) {
+                SolveResult::Sat => {
+                    for (&id, v) in ids.iter().zip(cand) {
+                        fixed_ordered.insert(id, v.clone());
+                        ordered_values.push((id, v));
                     }
-                    SolveResult::Unsat => {
-                        assume.truncate(n);
-                        // The choices after it were drawn given this one.
-                        pre = Vec::new().into_iter().peekable();
-                    }
-                    SolveResult::Interrupted => return Err(RandError::timeout(p)),
+                    fixed = true;
+                    break;
                 }
+                SolveResult::Unsat => {
+                    assume.truncate(n);
+                    // The choices after it were drawn given this one.
+                    pre_kept = false;
+                }
+                SolveResult::Interrupted => return Err(RandError::timeout(p)),
             }
-            if !fixed {
-                let v = fix_to_model(&mut bl, &mut assume, id, v.ty, p)?;
-                fixed_map.insert(id, v.clone());
-                before_values.push((id, v));
+        }
+        if !fixed {
+            pre_kept = false;
+            for &id in &ids {
+                let v = fix_to_model(&mut bl, &mut assume, id, p.vars[id].ty, p)?;
+                fixed_ordered.insert(id, v.clone());
+                ordered_values.push((id, v));
             }
         }
     }
 
-    // The rest all at once, the first sides fixed (and so read as
+    // The rest all at once, the ordered variables fixed (and so read as
     // constants), as before the SAT instance: not with a `dist`.
-    if !before_values.is_empty() && dists.is_empty() {
+    if !ordered_values.is_empty() && dists.is_empty() {
         let rest: Vec<VarId> = prep
             .rest_used
             .iter()
             .copied()
-            .filter(|v| !before_values.iter().any(|(w, _)| w == v))
+            .filter(|v| !ordered_values.iter().any(|(w, _)| w == v))
             .collect();
-        for (id, v) in &before_values {
+        for (id, v) in &ordered_values {
             values[*id] = v.clone();
         }
         let t = Timer::start();
@@ -1011,37 +1053,40 @@ fn solve_items(
     Ok(values)
 }
 
-/// `solve_before` before the SAT solver: each first side not alone drawn
-/// in order from its domain (`domain::before_dom`, given those drawn so
-/// far), into `pre`, then the rest all at once (`draw_joint`); whether the
-/// rest was drawn, or `None` where the choices were not all made (a domain
-/// empty) or a length may pass its limit. `pre` holds the choices made,
-/// for the SAT solver to try first.
-fn draw_before(
+/// `solve_order` before the SAT solver: each stage's variables not alone
+/// drawn from their domains (`domain::ordered_dom`, given the stages
+/// before), into `pre` (a list per stage), then the rest all at once
+/// (`draw_joint`); whether the rest was drawn, or `None` where the choices
+/// were not all made (a domain empty) or a length may pass its limit.
+/// `pre` holds the choices made, for the SAT solver to try first.
+fn draw_ordered(
     p: &Problem,
     items: &[&Item],
     prep: &Prep,
     alone: &HashMap<VarId, BigInt>,
-    pre: &mut Vec<(VarId, BigInt)>,
+    pre: &mut Vec<Vec<(VarId, BigInt)>>,
     values: &mut [BigInt],
     rng: &mut SplitMix64,
 ) -> Option<bool> {
     let own = &prep.own;
     let mut fixed: HashMap<VarId, BigInt> = alone.clone();
-    for group in &p.before {
-        for &id in group {
+    for stage in &prep.stages {
+        let mut chosen = Vec::new();
+        for &id in stage {
             if fixed.contains_key(&id) {
                 continue;
             }
             let d = own.get(&id)?;
-            let dom = domain::before_dom(p, prep.on(items, id), id, d, own, &fixed);
+            let dom = domain::ordered_dom(p, prep.on(items, id), id, d, own, &fixed);
             if dom.is_empty() {
                 return None;
             }
-            let v = domain::pick(&dom, rng);
-            pre.push((id, v.clone()));
-            fixed.insert(id, v);
+            chosen.push((id, domain::pick(&dom, rng)));
         }
+        // Given to the stages after only: those of one stage are drawn
+        // together.
+        fixed.extend(chosen.iter().cloned());
+        pre.push(chosen);
     }
     let rest: Vec<VarId> = prep
         .rest_used
@@ -1061,7 +1106,7 @@ fn draw_before(
             return None;
         }
     }
-    for (id, v) in pre.iter() {
+    for (id, v) in pre.iter().flatten() {
         values[*id] = v.clone();
     }
     // The rest's domains given the choices (an item reading one, an `if`
@@ -1069,39 +1114,39 @@ fn draw_before(
     // choices may narrow.
     let over: HashMap<VarId, domain::Dom> = rest
         .iter()
-        .filter(|id| prep.tied_first.contains(id))
+        .filter(|id| prep.tied_ordered.contains(id))
         .map(|id| {
             let d = &own[id];
             (
                 *id,
-                domain::before_dom(p, prep.on(items, *id), *id, d, own, &fixed),
+                domain::ordered_dom(p, prep.on(items, *id), *id, d, own, &fixed),
             )
         })
         .collect();
     Some(draw_joint(p, items, &rest, &[], own, &over, values, rng))
 }
 
-/// The variables the hard items of `it` reading a variable of `firsts`,
+/// The variables the hard items of `it` reading a variable of `ordered`,
 /// or under an `if` (`under`) whose condition reads one, may narrow with
 /// those as constants (`domain::narrowed_by`), into `out`: those the
-/// `solve_before` choices may narrow (`domain::before_dom`).
-fn tied_to(it: &Item, firsts: &HashSet<VarId>, under: bool, out: &mut HashSet<VarId>) {
+/// `solve_order` choices may narrow (`domain::ordered_dom`).
+fn tied_to(it: &Item, ordered: &HashSet<VarId>, under: bool, out: &mut HashSet<VarId>) {
     match it {
         Item::Hard(e, _) => {
             let mut vs = Vec::new();
             e.vars(&mut vs);
-            if under || vs.iter().any(|v| firsts.contains(v)) {
+            if under || vs.iter().any(|v| ordered.contains(v)) {
                 let mut narrowed = Vec::new();
-                domain::narrowed_by(e, firsts, &mut narrowed);
+                domain::narrowed_by(e, ordered, &mut narrowed);
                 out.extend(narrowed);
             }
         }
         Item::If(c, a, b) => {
             let mut vs = Vec::new();
             c.vars(&mut vs);
-            let under = under || vs.iter().any(|v| firsts.contains(v));
+            let under = under || vs.iter().any(|v| ordered.contains(v));
             for i in a.iter().chain(b) {
-                tied_to(i, firsts, under, out);
+                tied_to(i, ordered, under, out);
             }
         }
         Item::Soft(..) | Item::Dist(..) => {}
@@ -1109,7 +1154,7 @@ fn tied_to(it: &Item, firsts: &HashSet<VarId>, under: bool, out: &mut HashSet<Va
     }
 }
 
-/// What a check of the first sides' choices by a circuit with them as
+/// What a check of the `solve_order` choices by a circuit with them as
 /// constants found.
 enum Fixed {
     /// A solution: the values of the variables declared.
@@ -1121,13 +1166,14 @@ enum Fixed {
     Soft,
 }
 
-/// `solve_before` by circuits with the first sides' choices as constants,
-/// where the draw all at once missed: much smaller than the circuit of the
-/// whole problem, with the choices assumed, where an operation on them
-/// folds (a division by a size chosen first). The whole choice is checked
-/// first (a solution with it has every prefix too); else each choice in
-/// order, given those before it, each redrawn while it leaves no solution
-/// (`PICK_TRIES`), so that a choice is dropped only where it leaves none.
+/// `solve_order` by circuits with its choices as constants, where the
+/// draw all at once missed: much smaller than the circuit of the whole
+/// problem, with the choices assumed, where an operation on them folds (a
+/// division by a size chosen first). The whole choice is checked first (a
+/// solution with it has every prefix too); else each stage's choice in
+/// order, given those before it, the stage's drawn again while it leaves
+/// no solution (`PICK_TRIES`), so that a choice is dropped only where it
+/// leaves none, and the stage stays uniform over those that leave one.
 /// Every `soft` item must hold, as in the draw all at once. `None` leaves
 /// the call to the stages (a `soft` item not kept, or the tries out).
 #[allow(clippy::too_many_arguments)]
@@ -1136,12 +1182,12 @@ fn solve_fixed(
     items: &[&Item],
     prep: &Prep,
     alone: &HashMap<VarId, BigInt>,
-    pre: &[(VarId, BigInt)],
+    pre: &[Vec<(VarId, BigInt)>],
     rng: &mut SplitMix64,
     sat: &mut dyn FnMut() -> Box<dyn SatSolver>,
     deadline: Option<Instant>,
 ) -> Result<Option<Vec<(VarId, BigInt)>>, RandError> {
-    let mut fixed: HashMap<VarId, BigInt> = pre.iter().cloned().collect();
+    let mut fixed: HashMap<VarId, BigInt> = pre.iter().flatten().cloned().collect();
     let mut check = |fixed: &HashMap<VarId, BigInt>, rng: &mut SplitMix64| {
         check_fixed(p, items, prep, fixed, rng, sat, deadline)
     };
@@ -1153,28 +1199,40 @@ fn solve_fixed(
     let model = match model {
         Some(m) => m,
         None => {
-            // In order: the choices kept while those before them are.
+            // Stage by stage: the choices kept while those before them are.
             let own = &prep.own;
             let mut before: HashMap<VarId, BigInt> = alone.clone();
+            // A stage's choice drawn again, given those before it.
+            let redraw = |stage: &[(VarId, BigInt)],
+                          before: &HashMap<VarId, BigInt>,
+                          rng: &mut SplitMix64| {
+                stage
+                    .iter()
+                    .map(|(id, _)| {
+                        let d = own.get(id)?;
+                        let dom = domain::ordered_dom(p, prep.on(items, *id), *id, d, own, before);
+                        (!dom.is_empty()).then(|| (*id, domain::pick(&dom, rng)))
+                    })
+                    .collect::<Option<Vec<_>>>()
+            };
             fixed.clear();
             let mut kept = true;
             let mut last = None;
-            for (id, first) in pre {
+            for stage in pre {
+                if stage.is_empty() {
+                    continue;
+                }
                 let mut cand = if kept {
-                    first.clone()
+                    stage.clone()
                 } else {
-                    let Some(d) = own.get(id) else {
-                        return Ok(None);
-                    };
-                    let dom = domain::before_dom(p, prep.on(items, *id), *id, d, own, &before);
-                    if dom.is_empty() {
-                        return Ok(None);
+                    match redraw(stage, &before, rng) {
+                        Some(c) => c,
+                        None => return Ok(None),
                     }
-                    domain::pick(&dom, rng)
                 };
                 let mut found = None;
                 for _ in 0..PICK_TRIES {
-                    fixed.insert(*id, cand.clone());
+                    fixed.extend(cand.iter().cloned());
                     match check(&fixed, rng)? {
                         Fixed::Sat(m) => {
                             found = Some(m);
@@ -1183,22 +1241,17 @@ fn solve_fixed(
                         Fixed::Soft => return Ok(None),
                         Fixed::Unsat => {
                             kept = false;
-                            let Some(d) = own.get(id) else {
-                                return Ok(None);
+                            cand = match redraw(stage, &before, rng) {
+                                Some(c) => c,
+                                None => return Ok(None),
                             };
-                            let dom =
-                                domain::before_dom(p, prep.on(items, *id), *id, d, own, &before);
-                            if dom.is_empty() {
-                                return Ok(None);
-                            }
-                            cand = domain::pick(&dom, rng);
                         }
                     }
                 }
                 let Some(m) = found else {
                     return Ok(None);
                 };
-                before.insert(*id, cand);
+                before.extend(cand);
                 last = Some(m);
             }
             match last {

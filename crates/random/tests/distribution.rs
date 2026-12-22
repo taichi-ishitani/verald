@@ -307,7 +307,7 @@ fn pair_in_order_is_uniform_given_the_first() {
     let mut ys: Vec<Counts<u8>> = (0..7).map(|_| Counts::default()).collect();
     for _ in 0..2800 {
         randomize_with!(o, {
-            solve_before([x], [y]);
+            solve_order([x], [y]);
         })
         .unwrap();
         xs.add(o.x);
@@ -367,7 +367,7 @@ fn first_side_is_uniform_however_narrow_its_solutions() {
     let mut xs = Counts::default();
     for _ in 0..2000 {
         randomize_with!(o, {
-            solve_before([x], [y]);
+            solve_order([x], [y]);
         })
         .unwrap();
         xs.add(o.x);
@@ -376,10 +376,10 @@ fn first_side_is_uniform_however_narrow_its_solutions() {
     xs.assert_uniform("x", 0..4);
 }
 
-/// First sides some of whose choices leave no solution, out of their
-/// domains' sight (under an `if`), and a rest the draw all at once misses
-/// (one value of `y` in a thousand): solved by circuits with the choices
-/// as constants.
+/// Ordered variables some of whose choices leave no solution, out of
+/// their domains' sight (under an `if`), and a rest the draw all at once
+/// misses (one value of `y` in a thousand): solved by circuits with the
+/// choices as constants.
 #[verald_random::randomize]
 #[derive(Clone, Debug, Default)]
 struct Holes {
@@ -408,8 +408,33 @@ impl Holes {
     }
 }
 
+/// The pairs of `Holes` that leave a solution.
+fn holes_pairs() -> impl Iterator<Item = (u8, u8)> {
+    (0..4u8)
+        .flat_map(|x| (0..4u8).map(move |z| (x, z)))
+        .filter(|&(x, z)| x != 1 && x + z != 5)
+}
+
 #[test]
-fn choices_without_a_solution_are_drawn_again() {
+fn a_group_is_uniform_over_its_choices_with_a_solution() {
+    // `x` and `z` together: uniform over the 10 pairs with a solution, so
+    // that `x == 0` (with 4 of them) comes more often than 2 or 3.
+    let mut o = Holes::default();
+    o.srandom(1);
+    let mut pairs = Counts::default();
+    for _ in 0..3000 {
+        randomize_with!(o, {
+            solve_order([x, z], [y]);
+        })
+        .unwrap();
+        assert_eq!(o.y % 1000, 7);
+        pairs.add((o.x, o.z));
+    }
+    pairs.assert_uniform("(x, z)", holes_pairs());
+}
+
+#[test]
+fn groups_in_order_are_drawn_again_without_a_solution() {
     // `x` uniform over those with a solution (0, 2, 3), and `z` given `x`
     // over those with one (`x + z != 5`).
     let mut o = Holes::default();
@@ -418,7 +443,7 @@ fn choices_without_a_solution_are_drawn_again() {
     let mut zs: Vec<Counts<u8>> = (0..4).map(|_| Counts::default()).collect();
     for _ in 0..3000 {
         randomize_with!(o, {
-            solve_before([x, z], [y]);
+            solve_order([x], [z], [y]);
         })
         .unwrap();
         assert_eq!(o.y % 1000, 7);
@@ -428,6 +453,52 @@ fn choices_without_a_solution_are_drawn_again() {
     xs.assert_uniform("x", [0, 2, 3]);
     zs[2].assert_uniform("z given x == 2", [0, 1, 2]);
     zs[3].assert_uniform("z given x == 3", [0, 1, 3]);
+}
+
+/// An operation and a length one value of which only one operation takes
+/// (as a message's length 0), and a count of beats by the length.
+#[verald_random::randomize]
+#[derive(Clone, Debug, Default)]
+struct OpLen {
+    #[rand]
+    op: u8,
+    #[rand]
+    length: u8,
+    #[rand]
+    beats: u8,
+}
+
+#[verald_random::constraints]
+impl OpLen {
+    fn c() {
+        op < 4;
+        if op == 0 {
+            length == 0;
+        } else {
+            length >= 1;
+            length <= 16;
+        }
+        beats == (length + 1) / 2;
+    }
+}
+
+#[test]
+fn op_and_length_together_are_uniform_over_their_pairs() {
+    // 49 pairs: the operation 0 with one of them, the others with 16 each.
+    let mut o = OpLen::default();
+    o.srandom(1);
+    let mut pairs = Counts::default();
+    for _ in 0..4900 {
+        randomize_with!(o, {
+            solve_order([op, length], [beats]);
+        })
+        .unwrap();
+        assert_eq!(o.beats, o.length.div_ceil(2));
+        pairs.add((o.op, o.length));
+    }
+    let all =
+        std::iter::once((0, 0)).chain((1..4u8).flat_map(|op| (1..=16u8).map(move |l| (op, l))));
+    pairs.assert_uniform("(op, length)", all);
 }
 
 #[test]
@@ -447,10 +518,10 @@ fn array_length_is_uniform() {
 /// `Req` in an order: the command and `id` (tied to nothing) uniform, and
 /// the variables the order chooses uniformly. Without an order, every
 /// solution is equally likely, and one is given by its command, `id`,
-/// address and length, so these are uniform each; with the beats first
-/// (`Before1`), the beats are, and the length is not (a beat count stands
-/// for more lengths or fewer); with the address and the length first
-/// (`Before2`), these are.
+/// address and length, so these are uniform each; with the command and
+/// the beats first (`Ordered1`), the beats are, and the length is not (a
+/// beat count stands for more lengths or fewer); with the command, the
+/// address and the length first (`Ordered2`), these are.
 fn req_is_uniform(order: ReqOrder) {
     let mut o = Req::default();
     o.srandom(1);
@@ -473,7 +544,7 @@ fn req_is_uniform(order: ReqOrder) {
     ];
     cmd.assert_uniform("cmd", cmds);
     id.assert_uniform("id", 0..16);
-    if order == ReqOrder::Before1 {
+    if order == ReqOrder::Ordered1 {
         beats.assert_uniform("beats", 1..=9);
     } else {
         len.assert_uniform("len", 1..=32);
@@ -488,12 +559,12 @@ fn req_is_uniform_without_order() {
 
 #[test]
 fn req_is_uniform_in_one_order() {
-    req_is_uniform(ReqOrder::Before1);
+    req_is_uniform(ReqOrder::Ordered1);
 }
 
 #[test]
 fn req_is_uniform_in_two_orders() {
-    req_is_uniform(ReqOrder::Before2);
+    req_is_uniform(ReqOrder::Ordered2);
 }
 
 /// The bits of `v` not in `fixed`, packed from the lowest.

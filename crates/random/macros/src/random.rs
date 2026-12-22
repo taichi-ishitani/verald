@@ -177,14 +177,16 @@ impl Cg {
                 let text = text_of(&quote!(#e));
                 Ok(quote! { { let __rv_l = #list; #b.unique(__rv_l, #loc, #text); } })
             }
-            Expr::Call(c) if is_ident(&c.func, "solve_before") => {
-                let [x, y] = args::<2>(c)?;
-                let (x, y) = (self.operand_list(x)?, self.operand_list(y)?);
-                Ok(quote! { {
-                    let __rv_x = #x;
-                    let __rv_y = #y;
-                    #b.solve_before(__rv_x, __rv_y);
-                } })
+            Expr::Call(c) if is_ident(&c.func, "solve_order") => {
+                if c.args.len() < 2 {
+                    return Err(err(c.span(), "expected two groups or more"));
+                }
+                let mut groups = quote!(let mut __rv_g = ::std::vec::Vec::new(););
+                for g in &c.args {
+                    let g = self.operand_list(g)?;
+                    groups.extend(quote!(__rv_g.push(#g);));
+                }
+                Ok(quote! { { #groups #b.solve_order(__rv_g); } })
             }
             _ => {
                 // A condition, or a call of a constraint function returning
@@ -701,7 +703,7 @@ impl Cg {
             let t = self.tmp();
             return Ok(quote!({ let #t = #a; #b.un(#rt::UnOp::BitNot, #t) }));
         }
-        for kw in ["soft", "unique", "solve_before"] {
+        for kw in ["soft", "unique", "solve_order"] {
             if is_ident(&c.func, kw) {
                 return Err(err(c.span(), format!("`{kw}` is a statement")));
             }

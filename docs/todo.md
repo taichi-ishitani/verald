@@ -102,7 +102,7 @@ From [random-design.md](random-design.md#deferred-items).
 - `randc`.
 - Multi-dimensional arrays (fixed-size only, if ever).
 - `randsequence`.
-- The values `solve_before` fixes in the size phase kept as given
+- The values `solve_order` fixes in the size phase kept as given
   variables instead of constants folded into the items, so that the
   elements phase's plan does not change with them (weighed against the
   folding they allow, such as an `if` decided while building).
@@ -118,12 +118,12 @@ From [random-design.md](random-design.md#deferred-items).
   choose the next shapes.
 - Reusing the CNF across calls.
 - Choosing values: one by one for the variables tied to others without
-  a `solve_before` when the draw all at once misses; ranges by SAT; the
+  a `solve_order` when the draw all at once misses; ranges by SAT; the
   optimization repeated where a pattern needs it.
-- The ranges given the `solve_before` choices for the draw all at once
+- The ranges given the `solve_order` choices for the draw all at once
   after stage 6 too.
 - Lattices: their fixed bits declared as constants in the circuit; a
-  stride by a variable (`addr % (1 << size) == 0`) without `solve_before`.
+  stride by a variable (`addr % (1 << size) == 0`) without `solve_order`.
 - Gates shared by their inputs (structural hashing), if a pattern
   repeats subexpressions.
 - Operations on a variable whose domain is a few values (all powers of

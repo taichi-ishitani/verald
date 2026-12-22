@@ -50,7 +50,7 @@ fn main() {
     case!("array", Array::default(), |o| o.randomize().unwrap());
     case!("spans", Spans::default(), |o| o.randomize().unwrap());
     case!("aligned", Aligned::default(), |o| o.randomize().unwrap());
-    case!("aligned_before", Aligned::default(), |o| o
+    case!("aligned_ordered", Aligned::default(), |o| o
         .randomize_size_first());
     {
         let cfg = AxiConfig::axi4();
@@ -59,16 +59,16 @@ fn main() {
             .unwrap());
     }
     case!("req", Req::default(), |o| o.randomize_in(ReqOrder::None));
-    case!("req_before1", Req::default(), |o| o
-        .randomize_in(ReqOrder::Before1));
-    case!("req_before2", Req::default(), |o| o
-        .randomize_in(ReqOrder::Before2));
+    case!("req_ordered1", Req::default(), |o| o
+        .randomize_in(ReqOrder::Ordered1));
+    case!("req_ordered2", Req::default(), |o| o
+        .randomize_in(ReqOrder::Ordered2));
     case!("wide_alone", WideAlone::default(), |o| o
         .randomize()
         .unwrap());
     case!("wide_tied", WideTied::default(), |o| o.randomize().unwrap());
     case!("wide_mask", WideMask::default(), |o| o.randomize().unwrap());
-    case!("wide_mask_before", WideMask::default(), |o| o
+    case!("wide_mask_ordered", WideMask::default(), |o| o
         .randomize_mask_first());
     case!("mod_const", ModConst::default(), |o| o.randomize().unwrap());
     case!("mod_odd", ModOdd::default(), |o| o.randomize().unwrap());

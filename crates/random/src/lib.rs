@@ -38,6 +38,7 @@ mod interval;
 mod ir;
 mod linear;
 mod optimize;
+mod order;
 #[cfg(feature = "veryl")]
 mod rand_enum;
 mod rng;
@@ -845,9 +846,9 @@ fn solve_and_write<T: RandStruct>(
         b.finish(owner).map(|p| (p, lens, slots))
     };
 
-    // Sizes first, if there are random `Vec`s; the first side of each
-    // `solve_before` is fixed with them, so that the elements' constraints
-    // read it as a constant.
+    // Sizes first, if there are random `Vec`s; the scalars `solve_order`
+    // orders are fixed with them, so that the elements' constraints read
+    // them as constants.
     let (p, lens, size_slots) = stats::time("ir size", || build(obj, Phase::Size, None))?;
     let mut given = None;
     if !lens.is_empty() {
@@ -860,7 +861,7 @@ fn solve_and_write<T: RandStruct>(
         let values = solve::solve(&mut p, &mut rng, &mut || new_solver(seed), timeout)?;
         // The lengths, and the scalars the elements phase reads as
         // constants; the other scalars are left free.
-        let first: HashSet<ir::VarId> = p.before.iter().flatten().copied().collect();
+        let first: HashSet<ir::VarId> = p.order.vars().collect();
         given = Some(
             size_slots
                 .into_iter()

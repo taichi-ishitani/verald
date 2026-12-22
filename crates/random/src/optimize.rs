@@ -77,9 +77,9 @@ impl Defs {
 
 pub fn optimize(p: &Problem) -> Optimized<'_> {
     // Variables whose value is drawn by a rule of its own, and so must not
-    // be computed: the first side of a `solve_before`, enums (their values
+    // be computed: the variables `solve_order` orders, enums (their values
     // are not a range), and the operands of a `dist`.
-    let mut keep: HashSet<VarId> = p.before.iter().flatten().copied().collect();
+    let mut keep: HashSet<VarId> = p.order.vars().collect();
     keep.extend((0..p.vars.len()).filter(|id| p.vars[*id].domain.is_some()));
     for it in &p.items {
         dist_vars(it, &mut keep);

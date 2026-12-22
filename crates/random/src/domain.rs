@@ -315,7 +315,7 @@ fn full(ty: Ty) -> Dom {
 }
 
 /// Whether `e` is variable `id` itself, or a cast of it keeping every value.
-/// The variables `before_dom` may narrow by the hard condition `e`, the
+/// The variables `ordered_dom` may narrow by the hard condition `e`, the
 /// variables of `fixed` read as constants: the one left where one is, or
 /// a variable alone on a side of a comparison whose other side does not
 /// read it (`x < e`).
@@ -873,14 +873,14 @@ pub fn propagate(p: &Problem, items: &[&Item], doms: &mut HashMap<VarId, Dom>) {
     }
 }
 
-/// The domain of variable `id` to draw a `solve_before` choice from,
-/// with the values `fixed` so far: its own domain (`own`, as `own_doms`
-/// gives it), narrowed by each top-level hard item read with the values
-/// fixed as constants, where it is then on `id` alone (as `cond_dom` reads
+/// The domain of variable `id` to draw its choice in a `solve_order`
+/// from, with the values of the stages before `fixed`: its own domain
+/// (`own`, as `own_doms` gives it), narrowed by each top-level hard item
+/// read with the values fixed as constants, where it is then on `id` alone (as `cond_dom` reads
 /// it), or compares `id` with an expression not reading it (`id == e`,
 /// `id < e`, ...), whose range bounds `id`, the other variables in the
 /// hulls of their own domains (`others`).
-pub fn before_dom<'a>(
+pub fn ordered_dom<'a>(
     p: &Problem,
     items: impl IntoIterator<Item = &'a Item>,
     id: VarId,
@@ -891,14 +891,14 @@ pub fn before_dom<'a>(
     let ty = p.vars[id].ty;
     let whole = full(ty);
     let mut dom = own.clone();
-    before_dom_items(items, id, ty, &whole, others, fixed, &mut dom);
+    ordered_dom_items(items, id, ty, &whole, others, fixed, &mut dom);
     dom
 }
 
 /// Narrows `dom` by the hard items of `items` on `id`, given the values
 /// `fixed`: an `if` whose condition they decide narrows it by the branch
 /// taken (a value chosen first, as a command, picks the branch).
-fn before_dom_items<'a>(
+fn ordered_dom_items<'a>(
     items: impl IntoIterator<Item = &'a Item>,
     id: VarId,
     ty: Ty,
@@ -933,7 +933,7 @@ fn before_dom_items<'a>(
                 // without takes `else`, left undecided here).
                 if let Some(v) = fix(c, fixed).as_const() {
                     let branch = if v.is_zero() { b } else { a };
-                    before_dom_items(branch, id, ty, whole, others, fixed, dom);
+                    ordered_dom_items(branch, id, ty, whole, others, fixed, dom);
                 }
             }
             _ => {}
@@ -942,7 +942,7 @@ fn before_dom_items<'a>(
 }
 
 /// The variables the hard items of `it` read (in an `if`'s branches too,
-/// not its condition), into `out`: those `before_dom` may narrow by it.
+/// not its condition), into `out`: those `ordered_dom` may narrow by it.
 pub(crate) fn hard_vars(it: &Item, out: &mut Vec<VarId>) {
     match it {
         Item::Hard(e, _) => e.vars(out),

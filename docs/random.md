@@ -141,11 +141,10 @@ Rules:
 - As in SV, a constraint cannot choose the size from the element values
   (e.g. picking the length so that `v.sum() == 100`); the size is
   fixed before the elements are solved.
-- The variables on the first side of a `solve_before` whose second side
-  names a `Vec` (`solve_before([kind, len], [v])`) are solved with the
-  sizes and then fixed, like them: the elements are solved with those
-  variables as constants. The other variables are solved again with the
-  elements. A constraint on the elements that hangs on such a variable
+- The scalars a `solve_order` orders (`solve_order([kind, len], [v])`)
+  are solved with the sizes and then fixed, like them: the elements are
+  solved with those variables as constants. The other variables are
+  solved again with the elements. A constraint on the elements that hangs on such a variable
   (`if kind == Kind::A { v[i] < 4; }`) is then a constraint on the
   elements alone, which is solved much faster (see "Variables alone" in
   `random-design.md`).
@@ -226,7 +225,8 @@ are:
 | `unique {a, b, c};` | `unique([a, b, c]);` or `unique(arr);` |
 | `let total = a + b;` (SV's `let` declaration) | `let total = a + b;` or `let total: u16 = a + b;` |
 | `foreach (arr[i]) arr[i] < 10;` | `for x in arr { x < 10; }` (see [loops](#loops) for the forms) |
-| `solve a before b;` | `solve_before([a], [b]);` |
+| `solve a before b;` | `solve_order([a], [b]);` |
+| `solve a, b before c;` | `solve_order([a, b], [c]);` (`a` and `b` chosen together) |
 | `arr.size()` | `arr.len()` |
 | `arr.sum()`, `product()`, `and()`, `or()`, `xor()` | the same names |
 
@@ -272,7 +272,7 @@ Notes:
   - `total w` — the range as a whole gets weight `w`, divided among its
     values (SV `:/`).
 - Ranges use Rust syntax: `lo..=hi` (inclusive) and `lo..hi` (exclusive).
-- **Built-in functions** (`bit_not`, `soft`, `unique`, `solve_before`)
+- **Built-in functions** (`bit_not`, `soft`, `unique`, `solve_order`)
   are recognized by name and called outside `{ }` like `#[constraint_fn]`
   functions. `bit_not(a)` is the bitwise complement at the width of `a`;
   Rust has no `~` operator, and `!` is the logical NOT here (see
@@ -883,8 +883,16 @@ not a goal.
 - **Enums** take only their listed variants.
 - **Uniformity:** the distribution of solutions is not guaranteed to be
   uniform over the whole solution space. `dist` weights are honored for
-  the variable they apply to. `solve_before` changes the order in which
-  variables are chosen, as in SV.
+  the variable they apply to.
+- **`solve_order(g1, g2, ..)`** (two groups or more) chooses the
+  variables of each group together, uniformly over their values that
+  leave a solution given the groups before, and the variables no group
+  names after. Several `solve_order`s are merged: they must agree (two
+  variables in order in one and in one group in another are an error,
+  as is a cycle), and groups none of them orders must not be tied by
+  the constraints (an error naming them and the constraints: write
+  their order). A `Vec` may be named only in the last group, with
+  `Vec`s only: its elements are chosen after the scalars anyway.
 - **Atomicity:** `randomize()` either writes all random fields and the
   updated hidden state, or changes nothing.
 

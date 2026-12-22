@@ -2,7 +2,7 @@
 
 use num_bigint::BigInt;
 
-use super::domain::{before_dom, cond_dom, contains, norm, own_doms, propagate};
+use super::domain::{cond_dom, contains, norm, ordered_dom, own_doms, propagate};
 use super::interval::range;
 use super::ir::{BinOp, Expr, Item, Origin, UnOp, eval};
 use super::optimize::{compute_defs, optimize};
@@ -407,9 +407,9 @@ fn optimizing_keeps_the_solutions() {
 }
 
 #[test]
-fn before_domains_hold_the_solutions() {
-    // Every value of a `solve_before` variable left a solution by the
-    // values fixed so far is in the domain it is drawn from.
+fn ordered_domains_hold_the_solutions() {
+    // Every value of a variable `solve_order` orders left a solution by
+    // the values fixed so far is in the domain it is drawn from.
     let mut r = SplitMix64::new(0xbef0);
     let (mut narrowed, mut points, mut with_if) = (0, 0, 0);
     for _ in 0..3000 {
@@ -498,7 +498,7 @@ fn before_domains_hold_the_solutions() {
             .collect();
         let items: Vec<&Item> = p.items.iter().collect();
         let own = own_doms(&p, &items, &[0, 1, 2]);
-        let dom = before_dom(&p, items.iter().copied(), id, &own[&id], &own, &fixed);
+        let dom = ordered_dom(&p, items.iter().copied(), id, &own[&id], &own, &fixed);
         let mut left: Vec<&BigInt> = sols
             .iter()
             .filter(|v| fixed.iter().all(|(f, x)| &v[*f] == x))
@@ -524,7 +524,7 @@ fn before_domains_hold_the_solutions() {
                 .copied()
                 .filter(|i| !matches!(i, Item::If(..)))
                 .collect();
-            let d = before_dom(&p, plain, id, &own[&id], &own, &fixed);
+            let d = ordered_dom(&p, plain, id, &own[&id], &own, &fixed);
             let plain_size: BigInt = d.iter().map(|(lo, hi)| hi - lo + 1).sum();
             with_if += (size < plain_size) as usize;
         }

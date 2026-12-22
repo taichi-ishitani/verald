@@ -378,7 +378,7 @@ impl WideMask {
     /// With the mask chosen first: a constant to the elements.
     pub fn randomize_mask_first(&mut self) {
         verald_random::randomize_with!(*self, {
-            solve_before([mask], [data]);
+            solve_order([mask], [data]);
         })
         .unwrap();
     }
@@ -488,8 +488,7 @@ pub struct BusReq {
 #[constraints]
 impl BusReq {
     fn c() {
-        solve_before([op, length], [beats]);
-        solve_before([op, beats], [data]);
+        solve_order([op], [length], [beats], [data]);
         if op == Op::Message {
             length == 0;
         } else {
@@ -550,7 +549,7 @@ impl Aligned {
     /// With the size chosen first.
     pub fn randomize_size_first(&mut self) {
         verald_random::randomize_with!(*self, {
-            solve_before([size], [addr]);
+            solve_order([size], [addr]);
         })
         .unwrap();
     }
@@ -629,7 +628,7 @@ pub enum Cmd {
 }
 
 /// A bus request: an enum, narrow and wide integers tied by arithmetic,
-/// and a `Vec` sized by them. The `solve_before` orders are given inline
+/// and a `Vec` sized by them. The `solve_order`s are given inline
 /// (see `REQ_*` in the users).
 #[randomize]
 #[derive(Clone, Debug, Default)]
@@ -670,14 +669,14 @@ impl Req {
     }
 }
 
-/// `Req` in each `solve_before` order: none, the data after the command
-/// and the beats, and also the beats after the command, the address and
-/// the length (the command in two groups).
+/// `Req` in each order: none, the data after the command and the beats
+/// together, and the command, the address and the length together, then
+/// the beats, then the data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReqOrder {
     None,
-    Before1,
-    Before2,
+    Ordered1,
+    Ordered2,
 }
 
 impl Req {
@@ -685,13 +684,12 @@ impl Req {
         use verald_random::randomize_with;
         match order {
             ReqOrder::None => self.randomize().unwrap(),
-            ReqOrder::Before1 => randomize_with!(*self, {
-                solve_before([cmd, beats], [data]);
+            ReqOrder::Ordered1 => randomize_with!(*self, {
+                solve_order([cmd, beats], [data]);
             })
             .unwrap(),
-            ReqOrder::Before2 => randomize_with!(*self, {
-                solve_before([cmd, addr, len], [beats]);
-                solve_before([cmd, beats], [data]);
+            ReqOrder::Ordered2 => randomize_with!(*self, {
+                solve_order([cmd, addr, len], [beats], [data]);
             })
             .unwrap(),
         }
@@ -842,7 +840,7 @@ impl AxiRequest {
         qos.inside([context.qos[0]..=context.qos[1]]);
     }
     fn c_valid_write_data() {
-        solve_before([access_type, burst_length], [data, strobe]);
+        solve_order([access_type, burst_length], [data, strobe]);
         if access_type == AccessType::Write {
             data.len() == burst_length;
             strobe.len() == burst_length;
@@ -861,7 +859,7 @@ impl AxiRequest {
         delay(start_delay, context.request_start_delay);
     }
     fn c_write_data_delay() {
-        solve_before([access_type, burst_length], [write_data_delay]);
+        solve_order([access_type, burst_length], [write_data_delay]);
         if access_type == AccessType::Write {
             write_data_delay.len() == burst_length;
         } else {
@@ -872,7 +870,7 @@ impl AxiRequest {
         }
     }
     fn c_response_ready_delay() {
-        solve_before([access_type, burst_length], [response_ready_delay]);
+        solve_order([access_type, burst_length], [response_ready_delay]);
         if access_type == AccessType::Write {
             response_ready_delay.len() == 1;
         } else {

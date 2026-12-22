@@ -10,6 +10,7 @@
 - [Pipeline](#pipeline)
 - [Macros](#macros)
 - [Arrays](#arrays)
+- [solve_order](#solve_order)
 - [Seeds](#seeds)
 - [IR caching](#ir-caching)
 - [Loops in the IR](#loops-in-the-ir)
@@ -31,7 +32,7 @@
 randomize()                             (run time)
   1. pre_randomize (the object's, then its random nested objects')
   2. if there are random `Vec`s: build the IR in the size phase and
-     solve it for the lengths and the first side of the `solve_before`s
+     solve it for the lengths and the scalars `solve_order` orders
   3. build the IR with those fixed: variables for the random
      fields, constants for the state + the type's constraints + the
      attached sets + per-call constraints
@@ -219,7 +220,7 @@ The macros are in `crates/random/macros/src/random.rs`.
    variables are solved together as one problem with the rest of the
    object. A constant index outside the array is an error.
 
-The first side of a `solve_before` is fixed with the sizes: its values
+The scalars `solve_order` orders are fixed with the sizes: their values
 from the size phase become constants of the elements phase (and are
 written back as such). An `if` on them is then folded, and the elements
 under it become variables alone (see "Variables alone" below), solved
@@ -235,6 +236,53 @@ per element: `(idx == 0 -> v_0 == 3) && (idx == 1 -> v_1 == 3) && ...`.
 
 Elements whose constraints refer only to themselves may be split into
 independent sub-problems (see [staged solver](#staged-solver)).
+
+## solve_order
+
+`solve_order(g1, g2, ..)` (two groups or more, each a list) orders the
+choice of the variables: those of a group are chosen together,
+uniformly over the tuples of their values that leave a solution given
+the groups before it, as SV's `solve a, b before c` leaves `a` and `b`
+unordered; the variables no group names are drawn after, all at once.
+Choosing the variables of a list one by one in the order written (as
+`solve_before`, which it replaced, did) weighs them otherwise: with
+`length` tied to `op` (`length == 0` only for one of four ops), `[op,
+length]` gives that op 1 draw in 49 (one of the 49 pairs), and `[op],
+[length]` a quarter.
+
+- **Statements merged** (`order::merge`): the variables one group of
+  any statement holds are one group, and a group comes before the next
+  of its statement. The problem keeps the statements as built, and the
+  plan merges them, so once per problem: merging them each time the IR
+  was built cost about 0.7 µs a build (aligned_ordered 8.1 µs a run to
+  9.2 µs). An error (`Invalid`): a
+  variable in two groups of a statement; two variables in order by one
+  statement and together by another (`solve_order([a], [b]);
+  solve_order([a, b], [c])`: the group asks them chosen together, the
+  first statement one after the other); an order in a cycle.
+- **Stages:** each group is in the first stage after every group before
+  it, and the groups of a stage are chosen together: `solve_order([a],
+  [b]); solve_order([c], [d], [e])` gives `{a, c}`, `{b, d}`, `{e}`.
+- **Groups left unordered must not be tied:** where the items tie two
+  groups no statement orders (through any variables but those of the
+  groups before both, constants when either is chosen), whichever stage
+  each is put in orders them, which the statements do not say: an error
+  naming the groups and the items tying them, so that their order is
+  written. Untied, their stages do not change the distribution. The plan
+  checks it (`order::tied`, a breadth-first search over the items for
+  each pair unordered), so once per problem.
+- **A `Vec`** says only that its elements come after: they are solved
+  in the elements phase, after the sizes and the scalars ordered. So it
+  may be only in the last group of a statement, with `Vec`s only, and
+  adds nothing to the order. A scalar that is a constant (not random,
+  or fixed by the size phase) is left out of its group.
+- **A group's choice drawn again:** drawn from the box of its variables'
+  ranges, and drawn again where it leaves no solution, it is uniform
+  over those that leave one. Drawing the whole choice again once failed
+  a distribution test: the test checked a list's variables chosen one by
+  one (`x` uniform over those with a solution, then `z` given `x`), and
+  the whole choice drawn again gave `x == 0`, with 4 of the 10 pairs, 4
+  draws in 10 instead of 1 in 3, which is what a group asks for.
 
 ## Seeds
 
@@ -270,16 +318,17 @@ and reused while the same problem comes back (`solve.rs`, `Plan`): the
 optimized items and definitions, the variables alone with the domains
 they are drawn from (or the error that leaves one no value), the items
 and variables left to the later stages, the variables' own domains (for
-the draws all at once and `solve_before`) and the ranges they are
-declared with. The key is the problem as built (its variables, items,
-`solve_before` groups and length limits; not the names only the reports
+the draws all at once and `solve_order`), the ranges they are declared
+with, and the stages of `solve_order` (or the error of its statements
+disagreeing, or of groups they leave unordered but tied). The key is the problem as built (its variables,
+items, `solve_order`'s groups and length limits; not the names only the reports
 read): its hash finds a plan, and a full comparison confirms it, so
 that a collision cannot reuse a wrong one; what is prepared depends on
 the key alone, so a plan reused gives what preparing it again would.
 The plans are kept per thread, at most 64 (the oldest dropped), not per
 object: a testbench usually makes a new object for each transaction.
 req went from 76 µs to 25 µs a run, the patterns solved without SAT by
-half or more, req_before1 from 215 µs to 151 µs.
+half or more, req_ordered1 from 215 µs to 151 µs.
 
 Keying on the inputs of the IR's building instead, which would skip the
 building as well, was left out: the constraints may run any Rust, and
@@ -356,8 +405,8 @@ element when the values are drawn.
   `elems`. The elements share no item, so drawing them apart keeps the
   distribution; ties within an element (a struct's fields), `soft` and
   `dist` are the small problem's, solved by the stages as any. A loop
-  reading a variable outside it, or with an element on the first side
-  of a `solve_before`, is unrolled into the problem, as now; so is one
+  reading a variable outside it is unrolled into the problem, as now;
+  so is one
   using `i` as a value, at first (each element would be a shape of its
   own), the IR still built once. A failure names the body's items,
   built once, so one origin each.
@@ -384,7 +433,7 @@ element when the values are drawn.
 - **In the solver:** a loop is independent where its body reads its
   pass's leaves and constants only and each of its leaves is read once
   in the problem (by it; not by another item, another loop, another
-  pass or a `solve_before`), its passes' leaves of one type and domain
+  pass or `solve_order`), its passes' leaves of one type and domain
   at each position. The rest of the problem (its other items, the
   loops tied to it unrolled) is solved first, without the independent
   loops' leaves and its variables numbered again, so that its plan
@@ -398,7 +447,7 @@ element when the values are drawn.
   constraints read the elements (`Delay`'s `min <= max` is an item
   outside the loop), a loop reading the index as a value, and one
   reading a variable outside. The plan of the rest still changes with
-  the values `solve_before` fixes in the size phase, folded as
+  the values `solve_order` fixes in the size phase, folded as
   constants into the items (the AXI4 request's `burst_length`, 1 to
   256, in its 4 KB boundary item: a new problem 9 calls in 10, about
   40 µs of its 400 to optimize and prepare).
@@ -526,9 +575,10 @@ solved without optimizing it.
    constant, a right shift by a constant (each value of `x >> n`
    standing for the 2^n values of `x` giving it), or a lattice
    (`x % m == r`, `x & M == C`, `x | M == x`, ...: see
-   [Lattices](#lattices)); not under an `if`. A variable alone may be on the first side of a `solve_before`
-   (every value of its domain leaves a solution, so drawing from it is
-   the uniform choice `solve_before` asks for) or a `Vec` length (a
+   [Lattices](#lattices)); not under an `if`. A variable alone may be
+   in a group of `solve_order` (every value of its domain leaves a
+   solution, and it is tied to no other, so drawing from it is the
+   uniform choice the order asks for) or a `Vec` length (a
    domain passing the limit is the error of stage 4). Its domain (its
    type's range, an enum's variants, each hard item and each `dist`'s
    ranges of nonzero weight) is a set of intervals; an empty one is
@@ -543,7 +593,7 @@ solved without optimizing it.
    against 30–200 µs through the stages below, nearly all of which went
    to bit-blasting and the SAT calls.
    **All at once** (before the SAT instance is built): without a
-   `solve_before` or a `dist` left, the variables left are drawn
+   `solve_order` or a `dist` left, the variables left are drawn
    together, each uniformly from its own domain (the top-level hard
    items on it alone, the values the branches of an `if` leave it, and
    an enum's variants, narrowed by the items tied to others: see
@@ -555,9 +605,9 @@ solved without optimizing it.
    box of the domains that keep every `soft`, and no SAT is run; else
    the stages below run. Not tried where a length's own domain passes
    its limit, which stage 4 checks.
-   **`solve_before` before the SAT instance** (no `dist` left): the
-   first sides not alone are drawn in order, each from its range
-   (`domain::before_dom`, given those drawn before it), then the rest
+   **`solve_order` before the SAT instance** (no `dist` left): the
+   ordered variables not alone are drawn stage by stage, each from its
+   range (`domain::ordered_dom`, given the stages before), then the rest
    all at once, those drawn read as constants, each from its range given
    the choices where they may narrow it (see [Choosing
    values](#choosing-values-planned)), else its own. A draw that holds is the
@@ -567,8 +617,9 @@ solved without optimizing it.
    division by a size chosen first becomes a constant division, a
    shift or a mask for a power of two). The whole choice is checked
    first, a solution with it holding every prefix; where there is none,
-   each choice in order with those before it, redrawn while it leaves
-   none (8 tries); the last check's model gives the rest (as stage 8's
+   each stage's choice in order with those before it, the stage's whole
+   choice drawn again while it leaves none (8 tries); the last check's
+   model gives the rest (as stage 8's
    would). Every `soft` item must hold there too: where they do not
    all, but the hard items do, the `soft` items kept decide and the
    call goes on to the stages below, as it does where the tries run
@@ -581,9 +632,9 @@ solved without optimizing it.
    holds shows the problem satisfiable, every `soft` kept, which is what
    stages 3 and 5 would find; a problem without a solution, or with a
    `soft` that does not fit, is never drawn and goes to the stages
-   below. req_before1 went from 152 µs to 47 µs a run, req_before2
+   below. req_ordered1 went from 152 µs to 47 µs a run, req_ordered2
    from 111 µs to 34 µs, both drawn without SAT 92 times in 100 and
-   always. aligned_before (an address aligned to a size chosen first,
+   always. aligned_ordered (an address aligned to a size chosen first,
    `addr % (1 << size) == 0`) misses the draw 22 times in 100, the
    larger sizes; with the choice assumed, a call that reached SAT cost
    about 14 ms (a 64-bit division by a shifted variable), with it as a
@@ -599,14 +650,13 @@ solved without optimizing it.
    needs no check; the others by a SAT call.
 5. **`soft`:** highest priority first (later blocks), each soft item's
    selector is added if the instance stays satisfiable.
-6. **`solve_before`:** the variables are fixed in order, each to a
-   value drawn from its range (the choice made before the SAT instance
-   tried first, while the variables before it took theirs;
-   `domain::before_dom`, see
+6. **`solve_order`:** the stages are fixed in order, each stage's
+   variables together to values drawn from their ranges (the choice
+   made before the SAT instance tried first, while the stages before it
+   took theirs; `domain::ordered_dom`, see
    [Choosing values](#choosing-values-planned)) and checked under
-   assumptions (8 tries; none for a range of one value), else to its
-   value in a model; a variable in several groups
-   is fixed once, by the first, and a variable alone is already drawn.
+   assumptions (8 tries; none where each range is one value), else to
+   their values in a model; a variable alone is already drawn.
    Then the variables left are drawn all at once as before the SAT
    instance, those fixed read as constants (not with a `dist`); a draw
    that holds is the solution, uniform over the solutions given the
@@ -691,8 +741,8 @@ per plan, in `Prep`):
 - **Until the domains stay the same**, at most 16 rounds: a pair
   narrowing each other by one a round (`a < b; b < a`) would take as
   many rounds as the values; stopping early narrows less, never wrongly.
-- **What reads them:** the draw all at once, the `solve_before`
-  choices (`before_dom` starts from them), the bits a variable is
+- **What reads them:** the draw all at once, the `solve_order`
+  choices (`ordered_dom` starts from them), the bits a variable is
   declared with in the circuit, and the check of a `Vec` length's
   limit. Only values without a solution are dropped (the arithmetic is
   exact: `+`, `-` and `*` do not overflow), so the draws are as uniform
@@ -707,7 +757,7 @@ per plan, in `Prep`):
   == 0 } else { length >= 1; length <= 16; }` leaves `length` 0 to 16,
   where the items on it alone, all under the `if`, left it its type's
   range. The SAT instance declares it with 5 bits instead of 32: a
-  request with three fields bounded so, drawn without `solve_before`,
+  request with three fields bounded so, drawn without `solve_order`,
   went from 299 µs a run to 92 µs; the benchmark's patterns stay as
   they were. `tests.rs` checks every solution of small random problems
   with nested `if`s is kept.
@@ -757,10 +807,10 @@ values are those of the intervals the lattice allows.
   stride and bits, are not merged. Where a variable's domain must be
   exact (a variable alone), such a pair leaves it to the stages tied to
   others, which check its items; where a superset is enough (the own
-  domains of the draw all at once, the ranges of `solve_before`), the
+  domains of the draw all at once, the ranges of `solve_order`), the
   first lattice is kept. `!`, `!=` and `||` of a lattice hold no
   lattice, and leave the condition out of the forms.
-- `solve_before([mask], [data])` with `data & mask == data` (512 bits):
+- `solve_order([mask], [data])` with `data & mask == data` (512 bits):
   each element's own domain is `mask`'s bits once `mask` is fixed, and
   the draw holds, so that the circuit with `mask` as a constant is not
   built; 699 µs a run to 264 µs. `addr % 4096 == 0` (a 32-bit address):
@@ -825,18 +875,18 @@ above the other, join such variables in a chain, drawn together.
 
 ### Choosing values (planned)
 
-The final model and the candidates of `solve_before` are not uniform:
+The final model and the candidates of `solve_order` are not uniform:
 a model's values follow the bits' polarities, so bounds off powers of
 two skew them (`len` in 1..=32 gives 32 about four times as often), an
-enum's variants too; and a `solve_before` candidate drawn from the whole
+enum's variants too; and a `solve_order` candidate drawn from the whole
 type misses a narrow range eight times out of eight, then falls back to
 the model (`tests/distribution.rs`, `examples/solver_bench.rs`). The
 plan keeps two layers apart:
 
-- **The order** (`solve_before`): the first-side variables are fixed one
-  by one in their order, a variable in several groups once; each value
-  fixed is a premise of the next choices and of the rest. This layer
-  does not say how a value is chosen.
+- **The order** (`solve_order`): the stages are fixed one by one, the
+  variables of a stage together; each choice is a premise of the next
+  stages and of the rest. This layer does not say how a value is
+  chosen.
 - **The choice:** a value drawn uniformly from those that leave the
   problem satisfiable, in steps from the cheapest:
   1. **Defined variables substituted** (done, `optimize.rs`): a
@@ -866,7 +916,7 @@ plan keeps two layers apart:
      equation under an `if` defines nothing; definitions are
      substituted into each other in order, so none reads a defined
      variable, and an expression over 64 nodes is not substituted. Not
-     defined: the first side of a `solve_before` (its value is to be
+     defined: the variables `solve_order` orders (their values are to be
      chosen uniformly, not computed), the lengths checked against their
      limit, enums, and the operands of a `dist`. Narrow (`len` in
      1..=32 tied to `beats`) went from 138 µs to 14 µs a run, div
@@ -878,7 +928,7 @@ plan keeps two layers apart:
   2. **Variables alone, extended:** the items that step 1 leaves on one
      variable count as its own, so more variables are drawn from their
      exact domains, without SAT. In steps:
-     1. `Vec` lengths and the first side of `solve_before` may be alone
+     1. `Vec` lengths and the variables `solve_order` orders may be alone
         (done): array's length went uniform, 790 µs to 479 µs a run.
      2. Linear terms of one variable gathered (`100 - c < c` as `2c >
         100`), for its domain and for moving terms across (done):
@@ -894,7 +944,7 @@ plan keeps two layers apart:
         `if`. A `Vec` length may be defined where the range of its
         expression is within the limit (by the bounds of the variables
         it reads), so the limit's check is kept. req without
-        `solve_before` went from 640 µs to 140 µs a run and uniform: its
+        `solve_order` went from 640 µs to 140 µs a run and uniform: its
         size phase is solved without SAT, as is its elements phase but
         for a write (where `data.len() == beats` still ties `len` and
         `addr`). The optimizer itself takes up to 35 µs a run (req's
@@ -934,7 +984,7 @@ plan keeps two layers apart:
      2. **One by one:** each variable's range found again with the
         values fixed so far substituted, a value drawn and checked by
         SAT (the others are still open); up to a number of tries. Done
-        for `solve_before` (`domain::before_dom`): a variable's own
+        for `solve_order` (`domain::ordered_dom`): a variable's own
         domain, narrowed by each top-level hard item read with the
         values fixed as constants, where it is then on the variable
         alone, or compares the variable with an expression not reading
@@ -942,8 +992,8 @@ plan keeps two layers apart:
         it, the others in the hulls of their own domains. A range of one
         value needs no SAT check (it holds every value left a solution,
         and one is). Then the variables left are drawn all at once. In
-        req_before1, `beats` is drawn in 1..=9 and no longer misses (its
-        `solve_before` calls 3.4 to 1); in req_before2, `beats` is
+        req_ordered1, `beats` is drawn in 1..=9 and no longer misses (its
+        SAT calls for the order 3.4 to 1); in req_ordered2, `beats` is
         fixed by `addr` and `len` without a call (25 calls to 2, 650 µs
         to 380 µs a run).
         **An `if` the choices decide** narrows the range by the branch
@@ -966,19 +1016,19 @@ plan keeps two layers apart:
         solution, so the draws stay uniform. bus_req (a request in
         miniature of pzcorebus's master item, both forms): 706 µs a run to
         24 µs, no SAT call, its length uniform (it was not: the SAT
-        solver gave 16 three times as often); aligned_before 12 µs to
+        solver gave 16 three times as often); aligned_ordered 12 µs to
         7.5 µs; the other patterns as they were. Not done for the variables tied to others
-        without a `solve_before` when the draw all at once misses (an
+        without a `solve_order` when the draw all at once misses (an
         array's increasing elements): a SAT call each would cost more
         than the model, which they still take.
      3. **The model:** a variable still missing takes its value in a
         model, as now.
 
-  `solve_before` uses the one-by-one choice in its order; the rest is
-  solved by steps 1 to 3.
+  `solve_order` uses this choice stage by stage, the variables of a
+  stage drawn together; the rest is solved by steps 1 to 3.
 
-One by one, each value is uniform given those fixed before it: the
-distribution of a `solve_before` over every variable in some order, not
+Stage by stage, each stage's choice is uniform given the stages before
+it: the distribution of a `solve_order` over every variable, not
 a uniform one over the solutions (with `x` in 0..=3, and `y` free only
 when `x == 0`, `x == 0` comes a quarter of the time, not 256 times in
 259). That is the uniformity looked for: the skews that matter in
@@ -1010,9 +1060,9 @@ literals. Notes:
   that the range needs are SAT variables, the others constants (zero,
   or copies of the sign bit for a range with negative values), and the
   constant folding of the gates leaves out the adders', comparators' and
-  dividers' high parts over them. req_before1 went from 875 SAT
+  dividers' high parts over them. req_ordered1 went from 875 SAT
   variables and 2093 clauses a run to 203 and 373, and from 545 µs to
-  220 µs; req_before2 from 375 µs to 155 µs; array from 535 µs to
+  220 µs; req_ordered2 from 375 µs to 155 µs; array from 535 µs to
   370 µs. wide_mask is unchanged: its mask and data are unbounded.
 - The batsat adapter reuses one buffer for the clauses it adds (an
   allocation each before).
@@ -1025,7 +1075,7 @@ literals. Notes:
   extensions) and at most its type's, of which the result is taken
   modulo; a result is extended where its type's extension differs from
   its operands' (a cast, a signed value read as unsigned), and a shift
-  by a constant moves the bits. req_before1's circuit went from 66 µs
+  by a constant moves the bits. req_ordered1's circuit went from 66 µs
   to 54 µs a run (4% of the run). Comparisons with a constant made
   directly were weighed and left out: the ripple comparator already
   takes one gate a bit where the constant has a one and two where it
@@ -1090,8 +1140,7 @@ the call and committed only on success.
   `examples/solver_bench.rs` runs representative patterns (a narrow
   range alone and tied to another variable, a division by a variable,
   an array of increasing elements, spans bounded on one side through
-  an order (`lo < hi; hi < 8`), a bus request in each `solve_before`
-  order, data of 512 bits alone, tied and under a mask, an address
+  an order (`lo < hi; hi < 8`), a bus request in each `solve_order`, data of 512 bits alone, tied and under a mask, an address
   aligned to a size, without an order and with the size first, a mask
   chosen first for the data under it, a request whose fields `if`s on
   its command chosen first decide, an address aligned by a constant
@@ -1116,16 +1165,19 @@ the call and committed only on success.
   a uniform distribution over its allowed values, by Pearson's
   chi-squared statistic for a few values and by the share of ones in
   each bit for a wide one, with limits of about five standard
-  deviations. In a `solve_before` order, the variables chosen first are
+  deviations. Under a `solve_order`, the variables chosen first are
   checked, and the others given their values (`len` is not uniform with
   `beats` first, since a beat count stands for more lengths or fewer).
-  A first side whose values leave solutions of very different sizes
+  A first group whose values leave solutions of very different sizes
   (one of them a single value the draw all at once always misses) is
-  checked uniform, so that a miss is not taken for no solution; and two
-  first sides some of whose choices leave no solution unseen by their
+  checked uniform, so that a miss is not taken for no solution; two
+  variables some of whose choices leave no solution unseen by their
   domains, with a rest the draw misses, so that the circuits with the
-  choices as constants drop those only (drawing the whole choice again
-  instead was seen to fail it).
+  choices as constants drop those only: in one group, uniform over the
+  pairs with a solution, and in two, the first uniform and the second
+  given it (each fails under the other's draw); and an operation and a
+  length one value of which only one operation takes, in one group,
+  uniform over their pairs.
   Each check was seen to fail with the stage it tests turned off.
 
 ## References
@@ -1153,7 +1205,7 @@ the call and committed only on success.
   rggen's), measured to choose the next shapes
 - reusing the CNF across calls (see [IR caching](#ir-caching))
 - choosing values as planned in [Choosing values](#choosing-values-planned):
-  one by one for the variables tied to others without a `solve_before`
+  one by one for the variables tied to others without a `solve_order`
   when the draw all at once misses, if cheaper than the model; ranges by
   SAT; the optimization repeated where a pattern needs it
 - operations on a variable whose domain is a few values (all powers of
@@ -1163,16 +1215,16 @@ the call and committed only on success.
   index into its values (6 bits for the 64 powers of two of a `u64`);
   after the general optimizations, the same circuit with the size chosen
   first being solved by its value as a constant already
-- the ranges given the `solve_before` choices (an `if` they decide) for
+- the ranges given the `solve_order` choices (an `if` they decide) for
   the draw all at once after stage 6 too, as before the SAT instance
 - a lattice's fixed bits declared as constants in the circuit (with the
   bits of a variable's range), where its variable reaches the SAT
   solver; a stride by a variable (`addr % (1 << size) == 0`) without a
-  `solve_before` choosing the size first
+  `solve_order` choosing the size first
 - gates shared by their inputs (structural hashing), if a pattern
   repeats subexpressions: the variables' bits are those of their ranges
   and bit vectors keep only the bits that vary (see
-  [Bit-blasting](#bit-blasting)); what req_before1's circuit still costs
+  [Bit-blasting](#bit-blasting)); what req_ordered1's circuit still costs
   (about 54 µs a run) is mostly batsat's adding of its clauses, three a
   gate
 - loops made independent where they are not yet (see [Loops in the
@@ -1184,7 +1236,7 @@ the call and committed only on success.
   fn`, which the compiler checks), keyed by those values, so that the
   building is skipped (the other blocks built as now; checked against a
   build in debug builds); see [Fixed costs](#fixed-costs)
-- the values `solve_before` fixes in the size phase kept as given
+- the values `solve_order` fixes in the size phase kept as given
   variables instead of constants folded into the items, so that the
   elements phase's plan does not change with them (weighed against the
   folding they allow, such as an `if` decided while building)
@@ -1224,6 +1276,13 @@ SV's:
 - **Out-of-range constant index:** an error, instead of a constraint
   that is silently not generated.
 - **Uniformity** over the whole solution space is not guaranteed.
+- **`solve_order` (§18.5.9):** SV's `solve a, b before c` orders by
+  the statements' partial order, its lists only naming the variables
+  on each side. Here the variables of a group are chosen together, so
+  that a statement putting two in one group and another putting them in
+  order disagree (an error), and groups left unordered but tied by the
+  constraints are an error, where SV leaves their order to the solver:
+  the order would change the distribution without being written.
 
 ## Decisions and rejected alternatives
 
@@ -1243,9 +1302,9 @@ SV's:
   element by element with earlier elements fixed as constants. The
   sequential approach fails on satisfiable problems (e.g. a strictly
   increasing `u8` array after choosing 250 for the first element) and
-  skews the distribution like an implicit `solve_before`. A `sequential`
-  opt-in for very large arrays may be added later, with a feasibility
-  check per element.
+  skews the distribution like an implicit order of the elements. A
+  `sequential` opt-in for very large arrays may be added later, with a
+  feasibility check per element.
 - **A set's fields off by an attribute, not by a hook:** a set's
   `pre_randomize` calling `rand_off` would also do it, and could decide
   from the set's fields, but it changes the object's flags, which then

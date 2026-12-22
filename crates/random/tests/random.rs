@@ -881,7 +881,7 @@ fn nested_objects_are_solved_together() {
     assert!(seen, "the nested object's own constraint is off");
 }
 
-// ---- hooks, soft, dist, solve_before ----
+// ---- hooks, soft, dist, solve_order ----
 
 #[randomize]
 #[derive(Default)]
@@ -1004,7 +1004,7 @@ fn variables_alone() {
 }
 
 #[test]
-fn solve_before_spreads_the_first_variable() {
+fn solve_order_spreads_the_first_variable() {
     set_seed(13);
     let mut d = Dist::default();
     let mut zeros = 0;
@@ -1014,7 +1014,7 @@ fn solve_before_spreads_the_first_variable() {
             if x == 0 {
                 y == 0;
             }
-            solve_before([x], [y]);
+            solve_order([x], [y]);
         })
         .unwrap();
         zeros += (d.x == 0) as u32;
@@ -1026,7 +1026,7 @@ fn solve_before_spreads_the_first_variable() {
 }
 
 #[test]
-fn solve_before_on_a_variable_alone() {
+fn solve_order_on_a_variable_alone() {
     set_seed(15);
     let mut d = Dist::default();
     let mut xs = HashSet::new();
@@ -1034,7 +1034,7 @@ fn solve_before_on_a_variable_alone() {
         randomize_with!(d, {
             x < 4;
             y > 10;
-            solve_before([x], [y]);
+            solve_order([x], [y]);
         })
         .unwrap();
         assert!(d.x < 4 && d.y > 10);
@@ -1044,7 +1044,7 @@ fn solve_before_on_a_variable_alone() {
 }
 
 #[test]
-fn solve_before_fixes_the_first_side_for_arrays() {
+fn solve_order_fixes_the_first_group_for_arrays() {
     set_seed(17);
     let mut x = Arrays::default();
     let mut fours = 0;
@@ -1057,7 +1057,7 @@ fn solve_before_fixes_the_first_side_for_arrays() {
                     list[i] == i * 3;
                 }
             }
-            solve_before([idx], [list]);
+            solve_order([idx], [list]);
         })
         .unwrap();
         assert_eq!(x.list.len(), x.idx as usize);
@@ -1067,6 +1067,97 @@ fn solve_before_fixes_the_first_side_for_arrays() {
         }
     }
     assert!(fours > 10, "idx == 4 drawn: {fours}");
+}
+
+/// Variables for the errors of `solve_order`.
+#[randomize]
+#[derive(Clone, Debug, Default)]
+struct Five {
+    #[rand]
+    a: u8,
+    #[rand]
+    b: u8,
+    #[rand]
+    c: u8,
+    #[rand]
+    d: u8,
+    #[rand]
+    e: u8,
+}
+
+fn order_error(r: Result<(), verald_random::RandError>, text: &str) {
+    let e = r.unwrap_err();
+    assert_eq!(e.kind(), RandErrorKind::Invalid);
+    assert!(e.report().contains(text), "{e}");
+}
+
+#[test]
+fn solve_order_errors() {
+    set_seed(19);
+    let mut f = Five::default();
+    order_error(
+        randomize_with!(f, {
+            solve_order([a], [a]);
+        }),
+        "`solve_order` puts `a` in two groups",
+    );
+    order_error(
+        randomize_with!(f, {
+            solve_order([a], [b]);
+            solve_order([a, b], [c]);
+        }),
+        "`a` and `b` are chosen in order by one `solve_order` and together by another",
+    );
+    order_error(
+        randomize_with!(f, {
+            solve_order([a], [b], [c]);
+            solve_order([c], [a]);
+        }),
+        "order in a cycle: [`a`] before [`b`] before [`c`] before [`a`]",
+    );
+    // `b` and `d` unordered, tied through `e`, which no group names.
+    let e = randomize_with!(f, {
+        solve_order([a], [b]);
+        solve_order([c], [d]);
+        b < e;
+        e < d;
+    })
+    .unwrap_err();
+    assert_eq!(e.kind(), RandErrorKind::Invalid);
+    let r = e.report();
+    assert!(
+        r.contains("`solve_order` leaves [`b`] and [`d`] unordered, but the constraints tie them")
+            && r.contains("b < e")
+            && r.contains("e < d"),
+        "{r}"
+    );
+    let mut x = Arrays::default();
+    order_error(
+        randomize_with!(x, {
+            solve_order([list], [idx]);
+        }),
+        "a `Vec` only in its last group",
+    );
+}
+
+#[test]
+fn solve_order_takes_unordered_groups_untied() {
+    set_seed(20);
+    let mut f = Five::default();
+    for _ in 0..50 {
+        // `b` and `c` unordered, tied only through `a`, chosen before both;
+        // `d` tied to nothing.
+        randomize_with!(f, {
+            solve_order([a], [b]);
+            solve_order([a], [c]);
+            solve_order([d], [b]);
+            a < 100;
+            b > a;
+            c > a;
+        })
+        .unwrap();
+        assert!(f.a < 100 && f.b > f.a && f.c > f.a);
+    }
 }
 
 #[test]
