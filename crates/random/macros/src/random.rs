@@ -996,6 +996,7 @@ impl Parse for DistArgs {
 struct RandFieldSpec {
     ident: Ident,
     name: String,
+    ty: syn::Type,
     rand: bool,
     width: Option<syn::LitInt>,
 }
@@ -1069,6 +1070,7 @@ pub fn randomize(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStr
         specs.push(RandFieldSpec {
             name: ident.unraw().to_string(),
             ident,
+            ty: f.ty.clone(),
             rand,
             width,
         });
@@ -1120,6 +1122,7 @@ pub fn randomize(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStr
             });
         }
     }
+    let list_tys: Vec<&syn::Type> = specs.iter().filter(|s| s.rand).map(|s| &s.ty).collect();
     let name_str = name.to_string();
     let (context_ty, randomize) = match &context {
         None => (
@@ -1229,6 +1232,7 @@ pub fn randomize(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStr
             type Context = #context_ty;
             const FIELDS: &'static [&'static str] = &[#(#field_names),*];
             const NAME: &'static str = ::core::concat!(::core::module_path!(), "::", #name_str);
+            const HAS_LIST: bool = false #(|| <#list_tys as #rt::RandField>::HAS_LIST)*;
 
             fn __state(&self) -> &#rt::RandState<Self> {
                 &self.__rand_state
@@ -1274,6 +1278,8 @@ pub fn randomize(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStr
         }
 
         impl #rt::RandField for #name {
+            const HAS_LIST: bool = <Self as #rt::RandStruct>::HAS_LIST;
+
             fn declare(&self, b: &mut #rt::Builder, path: #rt::PathId, rand: bool,
                        _width: ::core::option::Option<u32>) -> #rt::Operand {
                 #rt::__declare_struct(self, b, path, rand)

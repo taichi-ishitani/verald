@@ -55,9 +55,12 @@ impl<T: 'static> AnalysisPort<T> {
 
     /// Hands `item` to every receiver, in the order they were connected.
     pub fn write(&self, item: &T) {
-        // A snapshot, so that a receiver may connect another meanwhile.
-        let receivers: Vec<Write<T>> = self.receivers.borrow().clone();
-        for receive in receivers {
+        // The receivers connected when the write starts: one connected by
+        // a receiver meanwhile hears the next. Receivers are only added,
+        // so the first `n` stay the same; none is borrowed while called.
+        let n = self.receivers.borrow().len();
+        for i in 0..n {
+            let receive = self.receivers.borrow()[i].clone();
             receive(item);
         }
     }

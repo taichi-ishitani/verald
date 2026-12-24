@@ -32,7 +32,9 @@
 randomize()                             (run time)
   1. pre_randomize (the object's, then its random nested objects')
   2. if there are random `Vec`s: build the IR in the size phase and
-     solve it for the lengths and the scalars `solve_order` orders
+     solve it for the lengths and the scalars `solve_order` orders (a
+     type whose random fields hold none, as their types tell
+     (`RandField::HAS_LIST`), does not build it)
   3. build the IR with those fixed: variables for the random
      fields, constants for the state + the type's constraints + the
      attached sets + per-call constraints
@@ -528,6 +530,26 @@ and dropping expressions, domains, and the SAT solver. In wide_alone,
   fields and literals, so that the inputs of building are known), which
   would leave out what VIPs write: settings passed to constraint
   functions, `if`s on state; the cost was cut where it was instead.
+- **The size phase skipped by type:** its IR was built for every call
+  and dropped where it declared no length, as large as the elements
+  phase's. A type whose random fields' types hold no `Vec` (a scalar, an
+  array of such, a nested object of such: `RandField::HAS_LIST`, which
+  `#[randomize]` gives from the fields) skips it: the patterns without
+  a `Vec` 20 to 40% faster (pair 2.9 µs to 2.1 µs, req 17.5 µs to
+  15.5 µs, sum 2.8 µs to 1.7 µs), the values unchanged.
+- **A value below a bound** (`below_big`, behind every value drawn
+  from a domain) had made a `BigUint` and three vectors for each try. A
+  bound of one word is now drawn and compared as a `u64`, and a wider
+  one compared by its words, the `BigUint` made only for the value
+  taken; the words drawn are the same, and so are the values. The
+  patterns 5 to 18% faster (pair 2.3 µs to 1.9 µs, axi4 316 µs to
+  292 µs).
+- **Not taken, for small gains beside the code they take:** the
+  evaluator reading values in place (a `Cow`) and what a plan fixes (the
+  sets of variables, a domain's size) kept with it, both within the
+  measurement's noise; the texts only a report reads (block names,
+  loops' texts) made only for a report, up to 0.2 µs a call (about 1%
+  of req and axi4).
 - **The values' representation, tried and not taken:**
   - two forms, an `i128` inline and a boxed `BigInt` beyond: 6 to 12%
     off the narrow patterns, but 15 to 25% on the wide ones (a wide

@@ -385,7 +385,12 @@ impl<Req, Rsp> SequencerCore<Req, Rsp> {
             match s.responses.iter().position(|(id, _)| *id == transaction_id) {
                 Some(i) => Poll::Ready(s.responses.remove(i).1),
                 None => {
-                    s.response_waiters.push(cx.waker().clone());
+                    // Once per task: a wait polled again before a response
+                    // (inside `first`, `join` or a fork scope) adds none.
+                    let waker = cx.waker();
+                    if !s.response_waiters.iter().any(|w| w.will_wake(waker)) {
+                        s.response_waiters.push(waker.clone());
+                    }
                     Poll::Pending
                 }
             }

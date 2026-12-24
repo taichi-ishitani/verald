@@ -10,6 +10,15 @@ use std::future::{Future, poll_fn};
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 
+/// Adds `waker` to `waiters` unless it is there already: a wait polled
+/// again before it is woken (inside `first`, `join` or a fork scope, whose
+/// tasks are all polled at each wake) adds no more.
+pub(crate) fn add_waiter(waiters: &mut Vec<Waker>, waker: &Waker) {
+    if !waiters.iter().any(|w| w.will_wake(waker)) {
+        waiters.push(waker.clone());
+    }
+}
+
 fn wake_all(waiters: Vec<Waker>) {
     for waker in waiters {
         waker.wake();
@@ -92,7 +101,7 @@ impl<T: Clone> Event<T> {
             match (&inner.on, &inner.data) {
                 (true, Some(data)) => Poll::Ready(data.clone()),
                 _ => {
-                    inner.waiters.push(cx.waker().clone());
+                    add_waiter(&mut inner.waiters, cx.waker());
                     Poll::Pending
                 }
             }
@@ -107,7 +116,7 @@ impl<T: Clone> Event<T> {
             if inner.triggers > start {
                 Poll::Ready(inner.data.clone().expect("a triggered event has data"))
             } else {
-                inner.waiters.push(cx.waker().clone());
+                add_waiter(&mut inner.waiters, cx.waker());
                 Poll::Pending
             }
         })
@@ -205,7 +214,7 @@ impl<T> Fifo<T> {
             Ok(()) => Poll::Ready(()),
             Err(back) => {
                 item = Some(back);
-                self.inner.borrow_mut().putters.push(cx.waker().clone());
+                add_waiter(&mut self.inner.borrow_mut().putters, cx.waker());
                 Poll::Pending
             }
         })
@@ -236,7 +245,7 @@ impl<T> Fifo<T> {
         poll_fn(|cx| match self.try_get() {
             Some(item) => Poll::Ready(item),
             None => {
-                self.inner.borrow_mut().getters.push(cx.waker().clone());
+                add_waiter(&mut self.inner.borrow_mut().getters, cx.waker());
                 Poll::Pending
             }
         })
@@ -265,7 +274,7 @@ impl<T: Clone> Fifo<T> {
         poll_fn(|cx| match self.try_peek() {
             Some(item) => Poll::Ready(item),
             None => {
-                self.inner.borrow_mut().getters.push(cx.waker().clone());
+                add_waiter(&mut self.inner.borrow_mut().getters, cx.waker());
                 Poll::Pending
             }
         })
@@ -549,6 +558,50 @@ mod tests {
         assert_eq!(semaphore.available(), 0);
         drop(wait);
         assert_eq!(semaphore.available(), 1);
+    }
+
+    /// A waker of its own: one task's, told apart from another's (every
+    /// `Waker::noop()` will wake the same).
+    fn task_waker() -> Waker {
+        struct Task;
+        #[allow(clippy::manual_noop_waker)]
+        impl std::task::Wake for Task {
+            fn wake(self: std::sync::Arc<Self>) {}
+        }
+        Waker::from(std::sync::Arc::new(Task))
+    }
+
+    /// Polls `future` three times with `waker`, as a task does that waits
+    /// inside `first` and is woken by something else each time.
+    fn poll_thrice<F: Future>(future: &mut Pin<Box<F>>, waker: &Waker) {
+        for _ in 0..3 {
+            let pending = future.as_mut().poll(&mut Context::from_waker(waker));
+            assert!(pending.is_pending());
+        }
+    }
+
+    #[test]
+    fn a_wait_polled_again_is_registered_once() {
+        let (a, b) = (task_waker(), task_waker());
+        let event = Event::<()>::new();
+        let mut on = Box::pin(event.wait_on());
+        let mut next = Box::pin(event.wait_trigger());
+        poll_thrice(&mut on, &a);
+        poll_thrice(&mut next, &b);
+        assert_eq!(event.inner.borrow().waiters.len(), 2);
+
+        let fifo = Fifo::<u8>::bounded(1);
+        let mut get = Box::pin(fifo.get());
+        let mut peek = Box::pin(fifo.peek());
+        poll_thrice(&mut get, &a);
+        poll_thrice(&mut peek, &a);
+        poll_thrice(&mut peek, &b);
+        assert_eq!(fifo.inner.borrow().getters.len(), 2);
+        drop((get, peek));
+        fifo.push(0);
+        let mut put = Box::pin(fifo.put(1));
+        poll_thrice(&mut put, &a);
+        assert_eq!(fifo.inner.borrow().putters.len(), 1);
     }
 
     #[test]

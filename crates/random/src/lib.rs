@@ -639,6 +639,10 @@ tuple_constraints!(A, B, C, D, E, F);
 /// A value usable as a field of a `#[randomize]` struct: random values,
 /// arrays and `Vec`s of them, and `#[randomize]` structs.
 pub trait RandField {
+    /// Whether a random value of the type may hold a `Vec`, whose length
+    /// the size phase solves first (true unless known otherwise).
+    #[doc(hidden)]
+    const HAS_LIST: bool = true;
     #[doc(hidden)]
     fn declare(&self, b: &mut Builder, path: PathId, rand: bool, width: Option<u32>) -> Operand;
     /// Writes the solution back, visiting the random scalars and `Vec`
@@ -652,6 +656,8 @@ pub trait RandField {
 }
 
 impl<T: RandValue> RandField for T {
+    const HAS_LIST: bool = false;
+
     fn declare(&self, b: &mut Builder, path: PathId, rand: bool, width: Option<u32>) -> Operand {
         b.scalar(self, path, rand, width)
     }
@@ -664,6 +670,8 @@ impl<T: RandValue> RandField for T {
 }
 
 impl<T: RandField, const N: usize> RandField for [T; N] {
+    const HAS_LIST: bool = T::HAS_LIST;
+
     fn declare(&self, b: &mut Builder, path: PathId, rand: bool, width: Option<u32>) -> Operand {
         Operand::Array(std::rc::Rc::new(
             self.iter()
@@ -748,6 +756,9 @@ pub trait RandStruct: Sized + 'static {
     type Context: 'static;
     const FIELDS: &'static [&'static str];
     const NAME: &'static str;
+    /// Whether a random field may hold a `Vec` (`RandField::HAS_LIST`):
+    /// without one, the size phase is skipped.
+    const HAS_LIST: bool;
     fn __state(&self) -> &RandState<Self>;
     fn __state_mut(&mut self) -> &mut RandState<Self>;
     /// The fields as an operand: variables for random fields.
@@ -863,10 +874,16 @@ fn solve_and_write<T: RandStruct>(
 
     // Sizes first, if there are random `Vec`s; the scalars `solve_order`
     // orders are fixed with them, so that the elements' constraints read
-    // them as constants.
-    let (p, lens, size_slots) = stats::time("ir size", || build(obj, Phase::Size, None))?;
+    // them as constants. A type without one skips the phase.
     let mut given = None;
-    if !lens.is_empty() {
+    let size = if T::HAS_LIST {
+        Some(stats::time("ir size", || build(obj, Phase::Size, None))?)
+    } else {
+        None
+    };
+    if let Some((p, lens, size_slots)) = size
+        && !lens.is_empty()
+    {
         let mut p = p;
         let limit = BigInt::from(MAX_LEN);
         for (path, id) in &lens {

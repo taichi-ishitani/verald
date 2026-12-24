@@ -267,6 +267,7 @@ struct Attempt<L, const W: usize> {
 /// earliest start and counting the attempts merged.
 pub struct Consequent<L, const W: usize> {
     attempts: Vec<Attempt<L, W>>,
+    next: Vec<Attempt<L, W>>,
     out: Out<L, W>,
 }
 
@@ -274,6 +275,7 @@ impl<L, const W: usize> Default for Consequent<L, W> {
     fn default() -> Self {
         Consequent {
             attempts: Vec::new(),
+            next: Vec::new(),
             out: Out::default(),
         }
     }
@@ -288,12 +290,17 @@ pub struct Failed {
 }
 
 impl<L: Clone + PartialEq, const W: usize> Consequent<L, W> {
-    fn push(&mut self, pieces: Vec<(States<W>, L)>, start: u64, merged: u32) {
-        if let Some(a) = self.attempts.iter_mut().find(|a| a.pieces == pieces) {
+    fn push(
+        attempts: &mut Vec<Attempt<L, W>>,
+        pieces: Vec<(States<W>, L)>,
+        start: u64,
+        merged: u32,
+    ) {
+        if let Some(a) = attempts.iter_mut().find(|a| a.pieces == pieces) {
             a.start = a.start.min(start);
             a.merged += merged + 1;
         } else {
-            self.attempts.push(Attempt {
+            attempts.push(Attempt {
                 pieces,
                 start,
                 merged,
@@ -313,7 +320,7 @@ impl<L: Clone + PartialEq, const W: usize> Consequent<L, W> {
             return Err(self.out.failure.expect("a branch died at an element"));
         }
         let pieces = std::mem::take(&mut self.out.pieces);
-        self.push(pieces, start, 0);
+        Self::push(&mut self.attempts, pieces, start, 0);
         Ok(())
     }
 
@@ -325,8 +332,8 @@ impl<L: Clone + PartialEq, const W: usize> Consequent<L, W> {
         mut step: impl FnMut(&States<W>, &L, &mut Out<L, W>),
         mut failed: impl FnMut(Failed),
     ) {
-        let attempts = std::mem::take(&mut self.attempts);
-        for attempt in attempts {
+        self.next.clear();
+        for attempt in self.attempts.drain(..) {
             self.out.clear();
             for (states, lets) in &attempt.pieces {
                 step(states, lets, &mut self.out);
@@ -345,8 +352,9 @@ impl<L: Clone + PartialEq, const W: usize> Consequent<L, W> {
             let mut pieces = attempt.pieces;
             pieces.clear();
             pieces.append(&mut self.out.pieces);
-            self.push(pieces, attempt.start, attempt.merged);
+            Self::push(&mut self.next, pieces, attempt.start, attempt.merged);
         }
+        std::mem::swap(&mut self.attempts, &mut self.next);
     }
 
     /// The attempts running.

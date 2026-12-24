@@ -490,15 +490,11 @@ impl<T: Testbench> HookSubscriber for Runtime<T> {
         if !state::exists() || with_state(|s| s.phase) != Phase::Running {
             return Ok(());
         }
-        let fired: Vec<usize> = with_state(|s| {
-            s.clocks
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| host::fired(c.port))
-                .map(|(i, _)| i)
-                .collect()
-        });
-        for i in fired {
+        // Waking runs no task, so the clocks do not change meanwhile.
+        for i in 0..with_state(|s| s.clocks.len()) {
+            if !with_state(|s| host::fired(s.clocks[i].port)) {
+                continue;
+            }
             let wakers = with_state(|s| s.clocks[i].edge());
             let mut list = wakers;
             for waker in list.drain(..) {

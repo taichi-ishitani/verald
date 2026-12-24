@@ -208,7 +208,7 @@ impl Future for ResetWait {
             if reset.asserted == self.asserted {
                 Poll::Ready(())
             } else {
-                reset.waiters.push(cx.waker().clone());
+                crate::sync::add_waiter(&mut reset.waiters, cx.waker());
                 Poll::Pending
             }
         })
