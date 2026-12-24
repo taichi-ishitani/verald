@@ -49,7 +49,6 @@ pub mod stats;
 mod value;
 mod xor;
 
-use crate::hash::HashSet;
 use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::future::Future;
@@ -58,8 +57,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
-
-use num_bigint::BigInt;
 
 pub use sat::{Lit, SatSolver, SolveResult, Var};
 pub use value::RandValue;
@@ -817,10 +814,6 @@ pub fn __declare_struct<T: RandStruct>(
     op
 }
 
-/// The largest length a `Vec` field may take; a `Vec` whose constraints
-/// allow more is reported as unbounded.
-const MAX_LEN: u32 = 1 << 16;
-
 fn short_name(full: &str) -> &str {
     full.rsplit("::").next().unwrap_or(full)
 }
@@ -869,46 +862,18 @@ fn solve_and_write<T: RandStruct>(
         });
         let lens = std::mem::take(&mut b.lens);
         let slots = std::mem::take(&mut b.slots);
-        b.finish(owner).map(|p| (p, lens, slots))
+        let from_size = std::mem::take(&mut b.from_size);
+        b.finish(owner).map(|problem| solve::Built {
+            problem,
+            lens,
+            slots,
+            from_size,
+        })
     };
 
-    // Sizes first, if there are random `Vec`s; the scalars `solve_order`
-    // orders are fixed with them, so that the elements' constraints read
-    // them as constants. A type without one skips the phase.
-    let mut given = None;
-    let size = if T::HAS_LIST {
-        Some(stats::time("ir size", || build(obj, Phase::Size, None))?)
-    } else {
-        None
-    };
-    if let Some((p, lens, size_slots)) = size
-        && !lens.is_empty()
-    {
-        let mut p = p;
-        let limit = BigInt::from(MAX_LEN);
-        for (path, id) in &lens {
-            p.bounded.push((*id, limit.clone(), path.clone()));
-        }
-        let seed = rng.next_u64();
-        let values = solve::solve(&mut p, &mut rng, &mut || new_solver(seed), timeout)?;
-        // The lengths, and the scalars the elements phase reads as
-        // constants; the other scalars are left free.
-        let first: HashSet<ir::VarId> = p.order.vars().collect();
-        given = Some(
-            size_slots
-                .into_iter()
-                .map(|s| match s {
-                    Slot::Len(id) => Slot::Size(usize::try_from(&values[id]).unwrap_or(0)),
-                    Slot::Var(id) if first.contains(&id) => Slot::Value(values[id].clone()),
-                    s => s,
-                })
-                .collect(),
-        );
-    }
-
-    let (mut p, _, slots) = stats::time("ir elements", || build(obj, Phase::Elements, given))?;
-    let seed = rng.next_u64();
-    let values = solve::solve(&mut p, &mut rng, &mut || new_solver(seed), timeout)?;
+    let mut build = |phase: Phase, given: Option<Vec<Slot>>| build(obj, phase, given);
+    let (values, slots) =
+        solve::solve_object(&mut build, T::HAS_LIST, &mut rng, &new_solver, timeout)?;
     let sol = Solution {
         values,
         slots,

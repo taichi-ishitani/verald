@@ -8,7 +8,7 @@ use num_traits::Zero;
 
 use super::RandError;
 use super::blast::Blaster;
-use super::builder::{PathId, Paths};
+use super::builder::{PathId, Paths, Phase, Slot};
 use super::domain::{self, item_vars};
 use super::ir::{BinOp, DistRange, Expr, Item, Origin, VarId, eval};
 use super::optimize::{self, optimize};
@@ -18,6 +18,180 @@ use super::sat::{Lit, SatSolver, SolveResult};
 use super::stats::{self, Timer};
 use super::value::Ty;
 use std::rc::Rc;
+
+/// The largest length a `Vec` field may take; a `Vec` whose constraints
+/// allow more is reported as unbounded.
+const MAX_LEN: u32 = 1 << 16;
+
+/// An object's constraints as built in one phase: the problem, the random
+/// `Vec`s' lengths it declares (in the size phase) and the slots of its
+/// random scalars and lengths, in the order declared.
+pub(crate) struct Built {
+    pub problem: Problem,
+    pub lens: Vec<(String, VarId)>,
+    pub slots: Vec<Slot>,
+    /// The scalars declared in the elements phase, each with its variable
+    /// of the size phase.
+    pub from_size: Vec<(VarId, VarId)>,
+}
+
+/// Builds an object's constraints in a phase, given the size phase's slots
+/// (in the elements phase).
+pub(crate) type Build<'a> = dyn FnMut(Phase, Option<Vec<Slot>>) -> Result<Built, RandError> + 'a;
+
+/// Solves an object's constraints, built by `build` for each phase the
+/// solving takes: with random `Vec`s (`sized`), their lengths and the
+/// scalars `solve_order` orders first (the size phase), then the elements
+/// with those given (the elements phase). Returns the values and the
+/// slots of the last phase, for writing the solution back.
+pub(crate) fn solve_object(
+    build: &mut Build,
+    sized: bool,
+    rng: &mut SplitMix64,
+    new_solver: &dyn Fn(u64) -> Box<dyn SatSolver>,
+    timeout: Option<Duration>,
+) -> Result<(Vec<BigInt>, Vec<Slot>), RandError> {
+    // Sizes first, if there are random `Vec`s; the scalars `solve_order`
+    // orders are fixed with them, so that the elements' constraints read
+    // them as constants. A type without one skips the phase.
+    let mut given = None;
+    let mut size_values = None;
+    let size = if sized {
+        Some(stats::time("ir size", || build(Phase::Size, None))?)
+    } else {
+        None
+    };
+    if let Some(Built {
+        problem: mut p,
+        lens,
+        slots,
+        ..
+    }) = size
+        && !lens.is_empty()
+    {
+        let limit = BigInt::from(MAX_LEN);
+        for (path, id) in &lens {
+            p.bounded.push((*id, limit.clone(), path.clone()));
+        }
+        let seed = rng.next_u64();
+        let values = solve(&mut p, rng, &mut || new_solver(seed), timeout)?;
+        // The lengths, and the scalars the elements phase reads as
+        // constants; the other scalars are left free.
+        let first: HashSet<VarId> = p.order.vars().collect();
+        given = Some(
+            slots
+                .into_iter()
+                .map(|s| match s {
+                    Slot::Len(id) => Slot::Size(usize::try_from(&values[id]).unwrap_or(0)),
+                    Slot::Var(id) if first.contains(&id) => Slot::Value(values[id].clone()),
+                    s => s,
+                })
+                .collect(),
+        );
+        size_values = Some(values);
+    }
+
+    let Built {
+        problem: mut p,
+        slots,
+        from_size,
+        ..
+    } = stats::time("ir elements", || build(Phase::Elements, given))?;
+    // The scalars the elements do not reach keep the size phase's values.
+    let kept = match &size_values {
+        Some(size) => keep_untied(&mut p, &from_size, size),
+        None => Vec::new(),
+    };
+    let seed = rng.next_u64();
+    let mut values = solve(&mut p, rng, &mut || new_solver(seed), timeout)?;
+    for (id, v) in kept {
+        values[id] = v;
+    }
+    Ok((values, slots))
+}
+
+/// The scalars of the elements phase (`from_size`, each with its variable
+/// of the size phase) that no item ties to a variable of the elements
+/// phase alone (an element), through the others: the size phase solved
+/// them under the same items, so they keep its values (`size`). The items
+/// on them alone are taken out of `p`, so that its plan does not change
+/// with those values; where one does not hold with them (an item the size
+/// phase did not have, as one in a loop over the elements reading no
+/// element), none is, and they are solved again. Returns them with their
+/// values.
+fn keep_untied(
+    p: &mut Problem,
+    from_size: &[(VarId, VarId)],
+    size: &[BigInt],
+) -> Vec<(VarId, BigInt)> {
+    if from_size.is_empty() {
+        return Vec::new();
+    }
+    let n = p.vars.len();
+    let mut size_of: Vec<Option<VarId>> = vec![None; n];
+    for &(id, s) in from_size {
+        size_of[id] = Some(s);
+    }
+    // The variables an item reads are tied together.
+    fn root(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    let mut parent: Vec<usize> = (0..n).collect();
+    let mut vs = Vec::new();
+    for it in &p.items {
+        vs.clear();
+        item_vars(it, &mut vs);
+        for w in vs.windows(2) {
+            let (a, b) = (root(&mut parent, w[0]), root(&mut parent, w[1]));
+            parent[a] = b;
+        }
+    }
+    let mut reaches_elems = vec![false; n];
+    for (id, s) in size_of.iter().enumerate() {
+        if s.is_none() {
+            let r = root(&mut parent, id);
+            reaches_elems[r] = true;
+        }
+    }
+    let untied: Vec<bool> = (0..n)
+        .map(|id| size_of[id].is_some() && !reaches_elems[root(&mut parent, id)])
+        .collect();
+    if !untied.iter().any(|u| *u) {
+        return Vec::new();
+    }
+    let on_untied: Vec<bool> = p
+        .items
+        .iter()
+        .map(|it| {
+            vs.clear();
+            item_vars(it, &mut vs);
+            !vs.is_empty() && vs.iter().all(|v| untied[*v])
+        })
+        .collect();
+    let value = |id: VarId| match size_of[id] {
+        Some(s) if untied[id] => size[s].clone(),
+        _ => BigInt::zero(),
+    };
+    if !p
+        .items
+        .iter()
+        .zip(&on_untied)
+        .filter(|(_, on)| **on)
+        .all(|(it, _)| holds(it, &value, false))
+    {
+        return Vec::new();
+    }
+    let mut on = on_untied.iter();
+    p.items.retain(|_| !on.next().is_some_and(|on| *on));
+    (0..n)
+        .filter(|id| untied[*id])
+        .map(|id| (id, value(id)))
+        .collect()
+}
 
 /// A variable: its type and values, and where it is declared (for the
 /// reports only: not compared nor hashed, so that a plan is found for the

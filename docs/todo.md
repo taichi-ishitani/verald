@@ -104,8 +104,8 @@ From [random-design.md](random-design.md#deferred-items).
 - `randsequence`.
 - The values `solve_order` fixes in the size phase kept as given
   variables instead of constants folded into the items, so that the
-  elements phase's plan does not change with them (weighed against the
-  folding they allow, such as an `if` decided while building).
+  elements phase's plan does not change with them: on hold, tried at a
+  cost to every type with a `Vec` and a `solve_order` (see the design).
 - Loops in the IR: loops over nested objects with constraints of their
   own, loops reading the index as a value, made independent.
 - Caching the IR where its inputs are all known (fields, literals,

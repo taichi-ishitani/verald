@@ -31,17 +31,23 @@
   -> code that builds the constraint IR
 randomize()                             (run time)
   1. pre_randomize (the object's, then its random nested objects')
-  2. if there are random `Vec`s: build the IR in the size phase and
-     solve it for the lengths and the scalars `solve_order` orders (a
-     type whose random fields hold none, as their types tell
-     (`RandField::HAS_LIST`), does not build it)
-  3. build the IR with those fixed: variables for the random
-     fields, constants for the state + the type's constraints + the
-     attached sets + per-call constraints
-  4. solve in stages
-  5. on success: write back, commit the object's generator,
+  2. hand the solver a function that builds the IR in a phase: variables
+     for the random fields, constants for the state + the type's
+     constraints + the attached sets + per-call constraints
+  3. the solver decides the phases: if there are random `Vec`s, it builds
+     the IR in the size phase and solves it for the lengths and the
+     scalars (a type whose random fields hold none, as their types tell
+     (`RandField::HAS_LIST`), does not build it); then it builds the IR
+     in the elements phase with the lengths and the scalars `solve_order`
+     orders fixed, and solves it in stages, the scalars no item ties to
+     an element keeping the size phase's values
+  4. on success: write back, commit the object's generator,
      post_randomize; on failure: return RandError, nothing changed
 ```
+
+The driver (`lib.rs`) only builds and writes back: what is solved in
+which phase, and what one phase gives the next, is the solver's
+(`solve::solve_object`), so that it can narrow by what it knows of both.
 
 The code lives in `crates/random/src/`:
 
@@ -52,7 +58,7 @@ The code lives in `crates/random/src/`:
 | `ir.rs` | typed expressions, typing rules, constant folding, the evaluator |
 | `blast.rs` | bit-blasting to CNF |
 | `sat.rs` | the `SatSolver` trait and the batsat implementation |
-| `solve.rs` | the staged solver |
+| `solve.rs` | the phases and the staged solver |
 | `domain.rs` | the variables solved on their domains, without SAT |
 | `rng.rs` | SplitMix64 |
 | `value.rs` | the values that can be random variables or constants in constraints |
@@ -232,6 +238,21 @@ over 256 elements of 1024 bits) went from 0.6 s, or no solution in
 fixed, as SV fixes them before those after them: fixing every scalar
 would break a constraint tying a scalar to the elements
 (`v.sum() == total`), which the size phase does not see whole.
+
+The other scalars keep the size phase's values where no item of the
+elements phase ties them to an element, through the scalars but those
+`solve_order` fixed (constants there): the size phase solved them under
+the same items, so solving them again draws from the same
+distribution. The items on them alone are taken out, so that the plan
+does not change with their values; where one does not hold with them
+(an item the size phase did not have, as one in a loop over the
+elements reading no element), they are solved again. The AXI4 request
+(axi4 in the benchmark) went from 299 to 230 µs a run, its plan cache
+missing no more (its 4 KB boundary item, on `address`, `burst_size` and
+`burst_length` alone, had been folded with `burst_length`'s value);
+`Req`, whose scalars are none of them tied to its data, 14.5 to 12.1
+µs, 31.6 to 21.6 with a `solve_order`. Values drawn for those types
+differ from before.
 
 An index that is itself random (`v[idx] == 3`) is expanded into one case
 per element: `(idx == 0 -> v_0 == 3) && (idx == 1 -> v_1 == 3) && ...`.
@@ -449,10 +470,9 @@ element when the values are drawn.
   constraints read the elements (`Delay`'s `min <= max` is an item
   outside the loop), a loop reading the index as a value, and one
   reading a variable outside. The plan of the rest still changes with
-  the values `solve_order` fixes in the size phase, folded as
-  constants into the items (the AXI4 request's `burst_length`, 1 to
-  256, in its 4 KB boundary item: a new problem 9 calls in 10, about
-  40 µs of its 400 to optimize and prepare).
+  the values `solve_order` fixes in the size phase where an item ties
+  them to an element, folded as constants into it (`data[i] & mask ==
+  data[i]` unrolled).
 - An index loop was weighed first, made a template where `i` is used
   only as an index of arrays of the loop's length: the macro would
   check the use of `i` and the run the lengths; the form over the
@@ -1385,8 +1405,13 @@ the call and committed only on success.
   build in debug builds); see [Fixed costs](#fixed-costs)
 - the values `solve_order` fixes in the size phase kept as given
   variables instead of constants folded into the items, so that the
-  elements phase's plan does not change with them (weighed against the
-  folding they allow, such as an `if` decided while building)
+  elements phase's plan does not change with them, on hold: tried, it
+  spared an unrolled loop's plan (`data[i] & mask == data[i]`, 221 to
+  170 µs a run), but cost every type with a `Vec` and a `solve_order`
+  its scalars built as variables (about 0.7 µs, 3 to 4%), and a loop
+  over the elements reading one would no longer be independent (its
+  check to take the given values as constants); the gain left, for such
+  a loop, is one small plan a call
 - generic `#[randomize]` structs; a random index into an array of structs
 - a `sequential` mode for very large arrays (see the decisions below)
 - `#[rand_fn]` on a trait's methods (its struct put beside the trait)

@@ -139,6 +139,9 @@ pub struct Builder<'c> {
     in_elems: usize,
     /// Length variables of `Vec`s (size phase).
     pub(crate) lens: Vec<(String, VarId)>,
+    /// The scalars declared in the elements phase, each with its variable
+    /// of the size phase.
+    pub(crate) from_size: Vec<(VarId, VarId)>,
     frames: Vec<Frame>,
     origins: Vec<Origin>,
     /// The `solve_order` statements: each its groups' variables.
@@ -179,6 +182,7 @@ impl<'c> Builder<'c> {
             next_given: 0,
             in_elems: 0,
             lens: Vec::new(),
+            from_size: Vec::new(),
             frames: vec![Frame {
                 items: Vec::new(),
                 cond: None,
@@ -330,14 +334,21 @@ impl<'c> Builder<'c> {
         if !rand {
             return Operand::Scalar(Expr::konst_ty(v.to_bigint(), ty));
         }
-        // Fixed by the size phase (ordered by `solve_order`): a
-        // constant here.
-        if let Some(Slot::Value(v)) = self.given() {
-            let e = Expr::konst_ty(v.clone(), ty);
-            self.slots.push(Slot::Value(v));
-            return Operand::Scalar(e);
-        }
+        let size_var = match self.given() {
+            // Fixed by the size phase (ordered by `solve_order`): a
+            // constant here.
+            Some(Slot::Value(v)) => {
+                let e = Expr::konst_ty(v.clone(), ty);
+                self.slots.push(Slot::Value(v));
+                return Operand::Scalar(e);
+            }
+            Some(Slot::Var(id)) => Some(id),
+            _ => None,
+        };
         let (e, id) = self.new_var(path, ty, T::domain());
+        if let Some(s) = size_var {
+            self.from_size.push((id, s));
+        }
         self.slots.push(Slot::Var(id));
         Operand::Scalar(e)
     }
