@@ -99,6 +99,12 @@ impl<'s> Blaster<'s> {
         self.vars[id] = Some((bits, signed, ty));
     }
 
+    /// A variable's bits that vary (those declared), least significant
+    /// first.
+    pub fn free_bits(&self, id: VarId) -> &[Lit] {
+        &self.vars[id].as_ref().expect("declared variable").0
+    }
+
     /// A variable's bits at its type's width.
     pub fn var_bits(&self, id: VarId) -> Vec<Lit> {
         let (bits, signed, ty) = self.vars[id].as_ref().expect("declared variable");

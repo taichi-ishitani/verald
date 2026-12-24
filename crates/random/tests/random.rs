@@ -1636,3 +1636,58 @@ fn std_randomize_randcase_urandom() {
         assert!((3..=10).contains(&v));
     }
 }
+
+// ---- the SAT solver's XORs ----
+
+/// Wide data under a mask, which the draw all at once seldom keeps: drawn
+/// by the SAT solver, with random XORs.
+#[randomize]
+#[derive(Clone, Debug, Default)]
+struct Masked {
+    #[rand]
+    mask: U256,
+    #[rand]
+    data: U256,
+}
+
+#[constraints]
+impl Masked {
+    fn c() {
+        mask != 0;
+        data & mask == data;
+    }
+}
+
+/// Five draws of an object seeded by `seed`, each after one of another
+/// object's where `other`.
+fn masked_draws(seed: u64, other: bool) -> Vec<(U256, U256)> {
+    let mut m = Masked::default();
+    m.srandom(seed);
+    let mut o = Masked::default();
+    o.srandom(seed + 100);
+    (0..5)
+        .map(|_| {
+            if other {
+                o.randomize().unwrap();
+            }
+            m.randomize().unwrap();
+            assert!(m.mask != n!(0U256) && m.data & m.mask == m.data);
+            (m.mask, m.data)
+        })
+        .collect()
+}
+
+/// The values a seed gives through the SAT solver depend on the object's
+/// own calls only: not on the calls before, nor on another object's.
+#[test]
+fn sat_values_reproduce_whatever_else_is_drawn() {
+    let x = masked_draws(3, false);
+    assert_eq!(x, masked_draws(3, false));
+    assert_eq!(x, masked_draws(3, true));
+    assert_ne!(x, masked_draws(4, false));
+    // Drawn by the SAT solver with the XORs: without them, other values.
+    verald_random::set_xor_limit(0);
+    let plain = masked_draws(3, false);
+    verald_random::set_xor_limit(16);
+    assert_ne!(x, plain);
+}

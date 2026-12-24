@@ -664,9 +664,13 @@ solved without optimizing it.
 7. **`dist`:** a range is picked by its weight and a value in it, and
    assumed if it fits (8 tries); otherwise the value is left to the
    solver.
-8. **The rest:** the final model. Every bit of a random variable gets a
-   random preferred polarity (batsat's user polarity) from the object's
-   generator, which spreads the solutions; uniformity is not guaranteed.
+8. **The rest:** the final model, spread by random XORs over the bits of
+   the variables not fixed yet ([XORs over the model](#xors-over-the-model)):
+   the solutions are split into cells, one drawn uniformly, and the
+   solver's model is one of its solutions. Every bit of a random
+   variable gets a random preferred polarity (batsat's user polarity)
+   from the object's generator, which spreads the solutions within a
+   cell; uniformity is not guaranteed where a cell holds many.
 
 Planned refinements: the way values are chosen (below). `Vec` elements
 whose constraints refer only to themselves are solved apart already,
@@ -692,13 +696,15 @@ diagram's preparation). The stages are ranked so:
    best, for what the shapes miss: uniform, but with a preparation of
    milliseconds per plan. Planned; see [Deferred items](#deferred-items).
 3. **The SAT solver** is the last resort: it always finds a solution
-   or the items that conflict, but its values are not uniform.
+   or the items that conflict; its model, spread by random XORs, is
+   nearly uniform, at a few SAT calls more
+   ([XORs over the model](#xors-over-the-model)).
 
-Every call that reaches the SAT solver is one whose values may not be
-uniform, so widening the first two stages is how both the time and the
-distribution improve; which shapes to add first is decided by measuring
-which reach the SAT solver in real testbenches (`stats`,
-`solver_bench --misses`).
+Every call that reaches the SAT solver is slower, and its values uniform
+only as far as the XORs make them, so widening the first two stages is
+how both the time and the distribution improve; which shapes to add
+first is decided by measuring which reach the SAT solver in real
+testbenches (`stats`, `solver_bench --misses`).
 
 Shapes are added under these rules, so that their number does not make
 choosing among them the cost:
@@ -873,9 +879,108 @@ above the other, join such variables in a chain, drawn together.
   a chain drawn with `<=` taken as `<`, or with its gaps dropped, fails
   them.
 
+### XORs over the model
+
+The SAT solver's model follows its search, so that the solutions it
+finds are not uniform (small problems forced to the solver were 3 to 7
+times the noise of a uniform draw in total variation distance). The
+last stage spreads it (`xor.rs`), so that a problem that reaches the
+solver is drawn nearly uniformly at a small cost:
+
+- **Cells by random XORs:** an XOR over the bits of the variables not
+  fixed yet (each bit in with probability 1/2) with a random parity
+  keeps each solution with probability 1/2, independently of the others
+  two by two; `k` of them split the solutions into `2^k` cells of about
+  `N / 2^k` each, and their parities draw one uniformly. The solver's
+  model is a solution of that cell, its choice within the cell its own
+  (random polarities). The more XORs, the smaller the cell and the more
+  uniform the draw; a cell of one solution is an exact draw.
+- **The count, per draw:** the most XORs that leave a solution, up to
+  the limit (`set_xor_limit`, 16 by default; 0 turns the XORs off), are
+  found by a binary search over the prefixes of the limit's XORs (fewer
+  XORs leave more solutions): one solve where the limit leaves a
+  solution (a problem with many solutions), at most four more where it
+  does not. The model kept is that of the last solve with a solution,
+  which is the count found. Where even one XOR leaves none, the model is
+  the solver's own. Nothing is kept from one call to the next, so that a
+  draw depends only on the object's generator (random stability).
+- **The limit's meaning:** the cell is drawn uniformly among at most
+  `2^limit`; what is left is the solver's choice within a cell of `N /
+  2^limit` solutions. A test drawing far fewer values than `2^limit`
+  from one problem does not see the cells' coarseness. With 16, the
+  mask over 8 bits (about 2^18.6 solutions) kept some bias (0.108 in
+  the marginals' distance against a noise of 0.077); 32 removed it, at
+  about 4 times the cost on grid forced to the solver and a quarter more
+  on wide_mask.
+- **The XORs as a theory of the solver** (`SatSolver::solve_xors`, see
+  [SAT solver](#sat-solver)): in CNF, an XOR over hundreds of bits is
+  hard for CDCL (on some, resolution needs exponentially many steps),
+  and the draws took tens of milliseconds. batsat reasons on them by Gaussian
+  elimination over the values assigned so far: a sum of XORs with one
+  free variable propagates it, one with none and parity 1 is a
+  conflict, each explained by the assigned variables of the XORs
+  summed. The check runs at each of batsat's partial checks once few
+  columns are free (no more than twice the XORs: a dense sum has a
+  single free variable only then), the assigned columns counted along
+  the trail's new part and restored at each backtrack, and at the final
+  check always. A call's XORs and what is learnt from them hold under a
+  fresh literal, assumed in that call only and then set false.
+
+Measured with the default stages (`solver_bench`, µs a run), the
+patterns that reach the solver and how often:
+
+| Pattern | Reaches SAT | Without XORs | With XORs (16) |
+|---|---|---|---|
+| wide_mask | always | 3,280 | 3,800 |
+| grid | 7% | 53 | 75 |
+| req_ordered1 | 5% | 32 | 37 |
+| req | 1% | 15 | 17 |
+
+The others do not reach the solver and are unchanged. Forced to the
+solver, small problems with known solutions (a mask over 4 bits, a grid
+of 2×3 orders, a product bounded, a sum fixed) were drawn within the
+noise of a uniform draw, and the marginals of larger ones (8-bit mask,
+4-bit grid of 16, 8-bit product) too, but the 8-bit mask's above.
+
+Rejected, from an experiment comparing them on these problems (forced
+to the solver):
+
+- **The solver's own randomness** (random decisions, no phase saving),
+  **bits fixed one by one** and **values fixed one by one**, each to a
+  random value where it leaves a solution: no better than the
+  polarities, sometimes worse, at many more calls.
+- **UniGen** (a count estimated by XORs, then a cell of a few dozen
+  solutions enumerated and one picked): uniform, but 4 to 140 ms a draw
+  with the XORs in CNF, and over 30 s on axi4, req, grid and
+  wide_mask.
+- **XORs in CNF**, with Gaussian elimination done once before solving
+  (each XOR given a bit of its own): fast on the small problems, but
+  wide_mask's solve took 45 ms, most of it CDCL over XORs of 800 bits.
+- **XORs over a few bits each** (16): cheaper XORs, but rows so sparse
+  left the cells uneven (the 2×3 grid above the noise).
+- **The count kept per plan** (one more after a draw with a solution,
+  one fewer while none): no search, but a value then depends on the
+  calls before, through the plan cache that objects share (a seed gave
+  other values once the same problem had been drawn before), and
+  a plan made anew for most calls (axi4's, with the size phase's values
+  folded in) never grew past one XOR. Keyed by the object or by a
+  source location instead, it either stays shared or starts anew with
+  each object made for one item.
+- **The count bounded by the solve's cost** (one fewer once the solve
+  with the XORs cost more than a multiple of the solve without them, in
+  propagations): cheaper on the problems with many solutions, but its
+  constants (the multiple, and an allowance for problems cheap either
+  way) had no meaning to choose them by.
+- **The first solve left to the one with the XORs** where nothing comes
+  between: wide_mask down to that without XORs, but the solve without
+  the first one's model and learnt clauses costs more, which took XORs
+  from the small problems; where to do it was chosen only by the
+  patterns measured.
+
 ### Choosing values (planned)
 
-The final model and the candidates of `solve_order` are not uniform:
+The candidates of `solve_order` are not uniform, nor was the final
+model before the XORs ([XORs over the model](#xors-over-the-model)):
 a model's values follow the bits' polarities, so bounds off powers of
 two skew them (`len` in 1..=32 gives 32 about four times as often), an
 enum's variants too; and a `solve_order` candidate drawn from the whole
@@ -1116,8 +1221,15 @@ the call and committed only on success.
       fn value(&self, var: Var) -> bool;
       fn unsat_core(&self) -> &[Lit];
       fn set_stop(&mut self, stop: Arc<AtomicBool>);
+      // Each XOR: the variables whose values' parity is its bool.
+      fn solve_xors(&mut self, assumptions: &[Lit], xors: &[(Vec<Var>, bool)])
+          -> SolveResult; // default: the XORs in CNF, Tseitin gates
   }
   ```
+
+- batsat's `solve_xors` reasons on the XORs by Gaussian elimination, as
+  a theory (batsat's `Theory`; see
+  [XORs over the model](#xors-over-the-model)).
 
 - The batsat implementation is behind a default cargo feature, so
   another solver can be plugged in.
@@ -1179,6 +1291,13 @@ the call and committed only on success.
   length one value of which only one operation takes, in one group,
   uniform over their pairs.
   Each check was seen to fail with the stage it tests turned off.
+- XORs: `solve_xors`, by batsat's theory and in CNF, against every
+  assignment of eight variables under random clauses, XORs and
+  assumptions, several calls on one solver (a call's XORs must not hold
+  in the next); the draw over a small problem's solutions by Pearson's
+  statistic, which the solver's models alone fail; and a problem that
+  reaches the solver giving the same values for a seed whatever another
+  object draws between.
 
 ## References
 
@@ -1204,6 +1323,12 @@ the call and committed only on success.
 - which shapes reach the SAT solver in real testbenches (tvip-axi's,
   rggen's), measured to choose the next shapes
 - reusing the CNF across calls (see [IR caching](#ir-caching))
+- the XORs' theory updated by each assignment rather than eliminating
+  again at each check, if the checks of a problem with many solutions
+  (grid's) weigh
+- the XORs' count kept where it does not change the values (found by a
+  search drawn from the problem alone, and cached with the plan), if
+  the search's solves weigh on problems that reach the solver often
 - choosing values as planned in [Choosing values](#choosing-values-planned):
   one by one for the variables tied to others without a `solve_order`
   when the draw all at once misses, if cheaper than the model; ranges by

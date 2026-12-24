@@ -1040,10 +1040,25 @@ fn solve_items(
         }
     }
 
-    match stats::sat("sat last", bl.sat, &assume) {
-        SolveResult::Sat => {}
-        SolveResult::Unsat => unreachable!("the assumptions were checked"),
-        SolveResult::Interrupted => return Err(RandError::timeout(p)),
+    // The model drawn nearly uniformly by random XORs over the bits of the
+    // variables not fixed yet (`crate::xor`); the solver's own where even
+    // one XOR leaves no solution.
+    let bits: Vec<Lit> = prep
+        .rest_used
+        .iter()
+        .filter(|id| !fixed_ordered.contains_key(id))
+        .flat_map(|&id| bl.free_bits(id).to_vec())
+        .collect();
+    let t = Timer::start();
+    let drawn = crate::xor::draw(&mut bl, &assume, &bits, crate::xor_limit(), rng);
+    t.stop("sat xor");
+    let drawn = drawn.map_err(|_| RandError::timeout(p))?;
+    if !drawn {
+        match stats::sat("sat last", bl.sat, &assume) {
+            SolveResult::Sat => {}
+            SolveResult::Unsat => unreachable!("the assumptions were checked"),
+            SolveResult::Interrupted => return Err(RandError::timeout(p)),
+        }
     }
     for (id, v) in p.vars.iter().enumerate() {
         if used.contains(&id) {

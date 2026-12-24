@@ -117,6 +117,8 @@ From [random-design.md](random-design.md#deferred-items).
 - Which shapes reach the SAT solver in real testbenches, measured to
   choose the next shapes.
 - Reusing the CNF across calls.
+- The XORs' theory updated by each assignment; the XORs' count kept
+  where it does not change the values.
 - Choosing values: one by one for the variables tied to others without
   a `solve_order` when the draw all at once misses; ranges by SAT; the
   optimization repeated where a pattern needs it.

@@ -47,6 +47,7 @@ mod solve;
 #[cfg_attr(not(feature = "stats"), doc(hidden))]
 pub mod stats;
 mod value;
+mod xor;
 
 use crate::hash::HashSet;
 use std::cell::{Cell, RefCell};
@@ -219,6 +220,7 @@ thread_local! {
     static ENTERED: RefCell<Option<SeedSource>> = const { RefCell::new(None) };
     static TIMEOUT: Cell<Option<Duration>> = const { Cell::new(Some(solve::DEFAULT_TIMEOUT)) };
     static FACTORY: Cell<Option<SolverFactory>> = const { Cell::new(None) };
+    static XOR_LIMIT: Cell<usize> = const { Cell::new(xor::DEFAULT_LIMIT) };
 }
 
 /// Makes a SAT solver from a seed.
@@ -347,6 +349,19 @@ fn with_thread_rng<R>(f: impl FnOnce(&mut SplitMix64) -> R) -> R {
 /// The time limit of one `randomize()` on this thread (`None`: no limit).
 pub fn set_timeout(t: Option<Duration>) {
     TIMEOUT.with(|c| c.set(t));
+}
+
+/// The most random XORs a `randomize()` on this thread that reaches the
+/// SAT solver adds to spread its solutions (16 by default; 0: none, the
+/// solver's model as it is). The solutions are split into at most `2^n`
+/// cells, one of which is drawn uniformly; more XORs make the draw more
+/// uniform where there are many solutions, and the call slower.
+pub fn set_xor_limit(n: usize) {
+    XOR_LIMIT.with(|c| c.set(n));
+}
+
+fn xor_limit() -> usize {
+    XOR_LIMIT.with(Cell::get)
 }
 
 /// Replaces the SAT solver on this thread; the function gets a seed.

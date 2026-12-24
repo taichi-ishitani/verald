@@ -815,6 +815,7 @@ Solving settings, per thread:
 |---|---|
 | `random::set_seed(seed)` | seeds the per-thread seed source |
 | `random::set_timeout(Some(d))` | the time limit of one `randomize()` (default 10 s; `None`: no limit) |
+| `random::set_xor_limit(n)` | the most random XORs that spread the SAT solver's solutions (default 16; 0: none; see [random-design.md](random-design.md#xors-over-the-model)) |
 | `random::set_solver_factory(f)` | replaces the SAT solver (see [random-design.md](random-design.md#sat-solver)) |
 
 ## Errors and diagnostics
