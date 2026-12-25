@@ -330,6 +330,25 @@ length]` gives that op 1 draw in 49 (one of the 49 pairs), and `[op],
   one (`x` uniform over those with a solution, then `z` given `x`), and
   the whole choice drawn again gave `x == 0`, with 4 of the 10 pairs, 4
   draws in 10 instead of 1 in 3, which is what a group asks for.
+- **Not taken: a group chosen without the groups after it.** A group's
+  choice would read only the constraints on its stage and those before
+  it, and the problem would fail where the rest has no solution, so
+  that the stages need no check of what follows (nor the size phase a
+  draw again). It fails where a call's constraints narrow a variable
+  after: an AXI request choosing `burst_length` first, a call fixing
+  `address == 0xff8` and `burst_size == 4` leaves it 1 or 2 by the 4 KB
+  boundary, and a `burst_length` drawn from 1 to 256 without them fails
+  nearly every call, unless the call bounds `burst_length` too, which
+  needs the type's constraints known. A VIP's type orders the fields
+  and a sequence narrows some of them, so the check stays. With it,
+  two ways for the variables no group names but the constraints tie to
+  one were weighed too: an error asking their order written, which
+  keeps that failure (a call narrowing a later variable); and putting
+  them in the group of those they are tied to, which weighs the group's
+  choice by how many values they have (`kind` chosen with `addr`, `if
+  kind == Read { addr < 0x100; }`, gives `Read` 256 of 2^32 + 256
+  draws), as `solve_order` is written to avoid. They are drawn after,
+  and the choice before them keeps to values that leave them one.
 
 ## Seeds
 
