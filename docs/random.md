@@ -375,9 +375,8 @@ Notes:
     }
     ```
 
-  - Recursion is not supported. A function calling itself is a compile
-    error; mutual recursion is caught by a limit on the expansion depth
-    when the IR is built, and `randomize()` fails.
+  - Recursion is not supported. A function calling itself, or functions
+    calling each other, is a compile error.
   - A `#[constraint_fn]` function can be called from other modules and
     crates, so a VIP can export constraint functions for its users.
 
@@ -892,8 +891,8 @@ not a goal.
   variables in order in one and in one group in another are an error,
   as is a cycle), and groups none of them orders must not be tied by
   the constraints (an error naming them and the constraints: write
-  their order). A `Vec` may be named only in the last group, with
-  `Vec`s only: its elements are chosen after the scalars anyway.
+  their order). A `Vec` or a fixed-size array (or a struct) stands for
+  its elements (its fields), as if each were named, in any group.
 - **Atomicity:** `randomize()` either writes all random fields and the
   updated hidden state, or changes nothing.
 

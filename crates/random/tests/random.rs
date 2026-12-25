@@ -701,8 +701,9 @@ fn plan_misses_are_kept() {
     let misses: Vec<_> = st
         .plan_misses()
         .into_iter()
-        // The elements phase's (the size phase's are kept too).
-        .filter(|(m, _)| m.vars == ["limit"])
+        // The size phase's: `limit`, which no element reaches, is chosen
+        // there (the elements phase keeps its value).
+        .filter(|(m, _)| m.items.iter().any(|i| i.starts_with("(limit <")))
         .collect();
     assert_eq!(misses.len(), 2, "one shape for each bound: {misses:?}");
     assert!(misses.iter().all(|(m, n)| m.owner == "Lanes" && *n == 1));
@@ -1069,6 +1070,235 @@ fn solve_order_fixes_the_first_group_for_arrays() {
     assert!(fours > 10, "idx == 4 drawn: {fours}");
 }
 
+/// A `Vec` and a scalar, constrained only where used.
+#[randomize]
+#[derive(Default, Debug)]
+struct ListIdx {
+    #[rand]
+    list: Vec<u8>,
+    #[rand]
+    idx: u8,
+}
+
+#[test]
+fn solve_order_takes_a_vec_before_a_scalar() {
+    set_seed(22);
+    let mut x = ListIdx::default();
+    // Unordered, `list[0] < 128` holds about 1 time in 9 (`idx` has one
+    // value there, eight otherwise); its elements first, about half.
+    let mut lows = 0;
+    for _ in 0..200 {
+        randomize_with!(x, {
+            list.len() == 2;
+            idx < 8;
+            if list[0] < 128 {
+                idx == 0;
+            }
+            solve_order([list], [idx]);
+        })
+        .unwrap();
+        assert!(x.list[0] >= 128 || x.idx == 0, "{x:?}");
+        lows += (x.list[0] < 128) as u32;
+    }
+    assert!(
+        (60..140).contains(&lows),
+        "list[0] < 128 about half the time: {lows}"
+    );
+}
+
+/// A fixed-size array and a scalar, constrained only where used.
+#[randomize]
+#[derive(Default, Debug)]
+struct FixedIdx {
+    #[rand]
+    fixed: [u8; 4],
+    #[rand]
+    idx: u8,
+}
+
+#[test]
+fn solve_order_takes_a_fixed_size_array_as_its_elements() {
+    set_seed(18);
+    let mut x = FixedIdx::default();
+    // Unordered, `idx == 0` is one solution against 2^32: about never.
+    let (mut zeros, mut lows) = (0, 0);
+    for _ in 0..200 {
+        randomize_with!(x, {
+            idx.inside([0, 1]);
+            if idx == 0 {
+                for v in fixed {
+                    v == 0;
+                }
+            }
+            solve_order([idx], [fixed]);
+        })
+        .unwrap();
+        if x.idx == 0 {
+            assert_eq!(x.fixed, [0; 4]);
+            zeros += 1;
+        }
+        // The array first: its elements chosen together, then `idx`.
+        randomize_with!(x, {
+            idx < 8;
+            if fixed[0] < 128 {
+                idx == 0;
+            }
+            solve_order([fixed], [idx]);
+        })
+        .unwrap();
+        lows += (x.fixed[0] < 128) as u32;
+    }
+    assert!(
+        (60..140).contains(&zeros),
+        "idx == 0 about half the time: {zeros}"
+    );
+    assert!(
+        (60..140).contains(&lows),
+        "fixed[0] < 128 about half the time: {lows}"
+    );
+}
+
+/// `solve_order` as a constraint function, imported from a module (with
+/// what tells its callers it has one).
+#[cfg(feature = "stats")]
+mod order_fns {
+    use verald_random::constraint_fn;
+
+    #[constraint_fn]
+    pub fn chosen_before(first: u8, then: u8) {
+        solve_order([first], [then]);
+    }
+}
+
+#[cfg(feature = "stats")]
+use order_fns::chosen_before;
+
+#[constraints(for FixedIdx)]
+struct IdxFirst;
+
+#[constraints(for FixedIdx)]
+impl IdxFirst {
+    fn idx_first() {
+        solve_order([idx], [fixed]);
+    }
+}
+
+/// `FixedIdx` with its own `solve_order`.
+#[randomize]
+#[derive(Default, Debug)]
+struct OrderedFixed {
+    #[rand]
+    fixed: [u8; 4],
+    #[rand]
+    idx: u8,
+}
+
+#[constraints]
+impl OrderedFixed {
+    fn idx_first() {
+        solve_order([idx], [fixed]);
+    }
+}
+
+/// Hold a random object with a `solve_order`, and one without.
+#[randomize]
+#[derive(Default, Debug)]
+struct HoldsOrdered {
+    #[rand]
+    inner: OrderedFixed,
+}
+
+#[randomize]
+#[derive(Default, Debug)]
+struct HoldsUnordered {
+    #[rand]
+    inner: FixedIdx,
+}
+
+/// A type with arrays but no `Vec` is built without its elements first
+/// only where a `solve_order` may choose scalars before them: one in its
+/// type's constraints, a set, the call's or a nested object's.
+#[cfg(feature = "stats")]
+#[test]
+fn arrays_solved_first_without_elements_only_with_a_solve_order() {
+    use verald_random::stats;
+    set_seed(35);
+    let size_builds = |f: &mut dyn FnMut()| {
+        stats::reset();
+        f();
+        stats::take().get("ir size").calls
+    };
+    let mut x = FixedIdx::default();
+    assert_eq!(size_builds(&mut || x.randomize().unwrap()), 0, "none");
+    assert_eq!(
+        size_builds(&mut || randomize_with!(x, {
+            solve_order([idx], [fixed]);
+        })
+        .unwrap()),
+        1,
+        "inline"
+    );
+    assert_eq!(
+        size_builds(&mut || randomize_with!(x, {
+            chosen_before(idx, fixed[0]);
+        })
+        .unwrap()),
+        1,
+        "a constraint function"
+    );
+    assert_eq!(
+        size_builds(&mut || x.randomize_with(IdxFirst).unwrap()),
+        1,
+        "a set for the call"
+    );
+    let mut x = FixedIdx::default().with_constraints(IdxFirst);
+    assert_eq!(
+        size_builds(&mut || x.randomize().unwrap()),
+        1,
+        "an attached set"
+    );
+    let mut x = OrderedFixed::default();
+    assert_eq!(size_builds(&mut || x.randomize().unwrap()), 1, "the type's");
+    let mut x = HoldsOrdered::default();
+    assert_eq!(
+        size_builds(&mut || x.randomize().unwrap()),
+        1,
+        "a nested object's"
+    );
+    let mut x = HoldsUnordered::default();
+    assert_eq!(
+        size_builds(&mut || x.randomize().unwrap()),
+        0,
+        "a nested object without"
+    );
+}
+
+#[test]
+fn a_choice_leaving_the_elements_no_solution_is_drawn_again() {
+    set_seed(21);
+    let mut x = FixedIdx::default();
+    let mut counts = [0u32; 4];
+    for _ in 0..300 {
+        // `idx == 0` leaves the elements no solution: chosen without them
+        // (the size phase), it is drawn again, so that the others stay as
+        // likely.
+        randomize_with!(x, {
+            idx < 4;
+            for v in fixed {
+                v < idx;
+            }
+            solve_order([idx], [fixed]);
+        })
+        .unwrap();
+        assert!(x.idx != 0 && x.fixed.iter().all(|v| *v < x.idx), "{x:?}");
+        counts[x.idx as usize] += 1;
+    }
+    assert!(
+        counts[1..].iter().all(|c| (70..130).contains(c)),
+        "idx uniform over 1..4: {counts:?}"
+    );
+}
+
 /// Variables for the errors of `solve_order`.
 #[randomize]
 #[derive(Clone, Debug, Default)]
@@ -1130,13 +1360,6 @@ fn solve_order_errors() {
             && r.contains("b < e")
             && r.contains("e < d"),
         "{r}"
-    );
-    let mut x = Arrays::default();
-    order_error(
-        randomize_with!(x, {
-            solve_order([list], [idx]);
-        }),
-        "a `Vec` only in its last group",
     );
 }
 

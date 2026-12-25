@@ -19,7 +19,8 @@ use std::time::Instant;
 
 use patterns::{
     Aligned, Alone, Array, AxiConfig, AxiRequest, BusReq, Div, Grid, MaskFixed, MaskTied, ModConst,
-    ModOdd, Narrow, Pair, Poset, Req, ReqOrder, Spans, Sum, SumTied, WideAlone, WideMask, WideTied,
+    ModOdd, Narrow, Pair, Poset, Req, ReqOrder, Spans, Sum, SumTied, WideAlone, WideMask,
+    WideMaskArray, WideTied,
 };
 use verald_random::stats;
 
@@ -70,6 +71,9 @@ fn main() {
     case!("wide_mask", WideMask::default(), |o| o.randomize().unwrap());
     case!("wide_mask_ordered", WideMask::default(), |o| o
         .randomize_mask_first());
+    case!("wide_mask_array", WideMaskArray::default(), |o| o
+        .randomize()
+        .unwrap());
     case!("mod_const", ModConst::default(), |o| o.randomize().unwrap());
     case!("mod_odd", ModOdd::default(), |o| o.randomize().unwrap());
     case!("mask_fixed", MaskFixed::default(), |o| o

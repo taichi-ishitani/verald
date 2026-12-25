@@ -384,6 +384,36 @@ impl WideMask {
     }
 }
 
+/// `WideMask` over a fixed-size array, the mask chosen first: chosen in
+/// the size phase, it is a constant to the loop, solved element by
+/// element. The
+/// elements are named one by one, as a version without arrays in
+/// `solve_order` takes them, for the benchmark to compare.
+#[randomize]
+#[derive(Clone, Debug, Default)]
+pub struct WideMaskArray {
+    #[rand]
+    pub mask: U512,
+    #[rand]
+    pub data: [U512; 8],
+}
+
+#[constraints]
+impl WideMaskArray {
+    fn c() {
+        mask != 0;
+        for x in data {
+            x & mask == x;
+        }
+        solve_order(
+            [mask],
+            [
+                data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
+            ],
+        );
+    }
+}
+
 /// An address aligned by a constant modulus (4 KB): one draw in 4096
 /// holds, if drawn from the whole range.
 #[randomize]

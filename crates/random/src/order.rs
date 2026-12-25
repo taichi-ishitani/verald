@@ -23,14 +23,20 @@ impl Order {
         self.0.iter().flatten().flatten().copied()
     }
 
-    /// The statements with their variables numbered by `map`.
+    /// The statements with their variables numbered by `map`, those it
+    /// maps to `usize::MAX` left out.
     pub fn renumber(&self, map: &[usize]) -> Order {
         Order(
             self.0
                 .iter()
                 .map(|st| {
                     st.iter()
-                        .map(|g| g.iter().map(|&id| map[id]).collect())
+                        .map(|g| {
+                            g.iter()
+                                .map(|&id| map[id])
+                                .filter(|&id| id != usize::MAX)
+                                .collect()
+                        })
                         .collect()
                 })
                 .collect(),

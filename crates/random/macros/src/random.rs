@@ -99,6 +99,10 @@ struct Cg {
     each_index_read: bool,
     /// Field names used, for the compile-time check.
     fields: Vec<(String, Span)>,
+    /// Whether the constraints hold a `solve_order`, and the paths of the
+    /// constraint functions they call, whose own may.
+    has_order: bool,
+    fn_calls: Vec<TokenStream2>,
     tmp: usize,
 }
 
@@ -112,8 +116,18 @@ impl Cg {
             each_index: Vec::new(),
             each_index_read: false,
             fields: Vec::new(),
+            has_order: false,
+            fn_calls: Vec::new(),
             tmp: 0,
         }
+    }
+
+    /// Whether the constraints hold a `solve_order`, as a `const`
+    /// expression: theirs, or one of the constraint functions they call.
+    fn order_expr(&self) -> TokenStream2 {
+        let own = self.has_order;
+        let calls = &self.fn_calls;
+        quote!(#own #(|| #calls::__RV_ORDER)*)
     }
 
     fn tmp(&mut self) -> Ident {
@@ -186,6 +200,7 @@ impl Cg {
                     let g = self.operand_list(g)?;
                     groups.extend(quote!(__rv_g.push(#g);));
                 }
+                self.has_order = true;
                 Ok(quote! { { #groups #b.solve_order(__rv_g); } })
             }
             _ => {
@@ -749,6 +764,12 @@ impl Cg {
             names.push(quote!(#t));
         }
         let f = &fp.path;
+        // The function's companion, of its name (`#[constraint_fn]`).
+        let mut companion = f.clone();
+        if let Some(last) = companion.segments.last_mut() {
+            last.arguments = syn::PathArguments::None;
+        }
+        self.fn_calls.push(quote!(#companion));
         // Spanned at the call, so that a type error (a function returning
         // nothing used as a value) points at it.
         Ok(quote_spanned!(c.span()=> { #binds #f(#b, #(#names),*) }))
@@ -1089,6 +1110,7 @@ pub fn randomize(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStr
     let mut write_back = TokenStream2::new();
     let mut pre = TokenStream2::new();
     let mut post = TokenStream2::new();
+    let mut has_order = TokenStream2::new();
     for s in &specs {
         let (id, n) = (&s.ident, &s.name);
         if s.rand {
@@ -1114,6 +1136,7 @@ pub fn randomize(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStr
             });
             pre.extend(quote!(#rt::RandField::pre(&mut self.#id);));
             post.extend(quote!(#rt::RandField::post(&mut self.#id);));
+            has_order.extend(quote!(|| #rt::RandField::has_order(&self.#id)));
         } else {
             declare.extend(quote! {
                 let __rv_p = #b.join(__rv_path, #n);
@@ -1232,6 +1255,7 @@ pub fn randomize(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStr
             type Context = #context_ty;
             const FIELDS: &'static [&'static str] = &[#(#field_names),*];
             const NAME: &'static str = ::core::concat!(::core::module_path!(), "::", #name_str);
+            const HAS_ELEMS: bool = false #(|| <#list_tys as #rt::RandField>::HAS_ELEMS)*;
             const HAS_LIST: bool = false #(|| <#list_tys as #rt::RandField>::HAS_LIST)*;
 
             fn __state(&self) -> &#rt::RandState<Self> {
@@ -1257,6 +1281,14 @@ pub fn randomize(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStr
                 (&#rt::TcProbe::<Self>::new()).type_blocks(self, #b)
             }
 
+            fn __has_order(&self) -> bool {
+                #[allow(unused_imports)]
+                use #rt::{TcReal as _, TcNone as _};
+                (&#rt::TcProbe::<Self>::new()).has_order()
+                    || self.__rand_state.__has_order()
+                    #has_order
+            }
+
             #[allow(unused_variables)]
             fn __write_back(&mut self, __rv_sol: &#rt::Solution) {
                 #write_back
@@ -1278,7 +1310,12 @@ pub fn randomize(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStr
         }
 
         impl #rt::RandField for #name {
+            const HAS_ELEMS: bool = <Self as #rt::RandStruct>::HAS_ELEMS;
             const HAS_LIST: bool = <Self as #rt::RandStruct>::HAS_LIST;
+
+            fn has_order(&self) -> bool {
+                #rt::RandStruct::__has_order(self)
+            }
 
             fn declare(&self, b: &mut #rt::Builder, path: #rt::PathId, rand: bool,
                        _width: ::core::option::Option<u32>) -> #rt::Operand {
@@ -1438,9 +1475,11 @@ pub fn constraints(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenS
         Some(t) => cg.context_binding(&quote!(#t)),
         None => cg.context_binding(&quote!(#self_ty)),
     };
+    let order = cg.order_expr();
     let tr = match &target {
         None => quote! {
             impl #rt::TypeConstraints for #self_ty {
+                const HAS_ORDER: bool = #order;
                 #[allow(unused_variables, unused_braces, clippy::all)]
                 fn __type_blocks(&self, #b: &mut #rt::Builder) {
                     #binding
@@ -1461,6 +1500,9 @@ pub fn constraints(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenS
                     #replaces
                 }
                 #rand_off_fn
+                fn __has_order(&self) -> bool {
+                    #order
+                }
             }
 
             // Given to one call of a `#[rand_fn]` function.
@@ -1473,6 +1515,9 @@ pub fn constraints(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenS
                 }
                 fn __fn_rand_off(&self, __rv_f: &str) -> bool {
                     <Self as #rt::Constraints<#t>>::__rand_off(self, __rv_f)
+                }
+                fn __fn_has_order(&self) -> bool {
+                    #order
                 }
             }
         },
@@ -1573,6 +1618,24 @@ pub fn constraint_fn(attr: TokenStream2, item: TokenStream2) -> syn::Result<Toke
     let fname = name.to_string();
     let vis = &f.vis;
     let attrs = &f.attrs;
+    // Beside the function, a type of its name (in the other namespace, so
+    // that importing the function imports it too) telling whether its
+    // constraints hold a `solve_order`, for its callers' to tell theirs.
+    let cfgs: Vec<_> = attrs.iter().filter(|a| a.path().is_ident("cfg")).collect();
+    let companion = |order: TokenStream2| {
+        quote! {
+            #(#cfgs)*
+            #[doc(hidden)]
+            #[allow(non_camel_case_types, dead_code)]
+            #vis struct #name {}
+
+            #(#cfgs)*
+            impl #name {
+                #[doc(hidden)]
+                pub const __RV_ORDER: bool = #order;
+            }
+        }
+    };
     // Returning nothing: constraint items, `soft` and `dist!` among them,
     // added to the caller's as if written there.
     let ReturnType::Type(_, ret) = &f.sig.output else {
@@ -1580,7 +1643,10 @@ pub fn constraint_fn(attr: TokenStream2, item: TokenStream2) -> syn::Result<Toke
         for s in &f.block.stmts {
             body.extend(cg.stmt(s, true)?);
         }
+        let companion = companion(cg.order_expr());
         return Ok(quote! {
+            #companion
+
             #(#attrs)*
             #[allow(unused_variables, unused_braces, clippy::all)]
             #vis fn #name(#b: &mut #rt::Builder, #new_inputs) -> #rt::ConstraintItems {
@@ -1625,7 +1691,9 @@ pub fn constraint_fn(attr: TokenStream2, item: TokenStream2) -> syn::Result<Toke
             #b.fn_exit_value::<#ret>(__rv_tail)
         }
     };
+    let companion = companion(cg.order_expr());
     Ok(quote! {
+        #companion
         #(#attrs)*
         #[allow(unused_variables, unused_braces, clippy::all)]
         #vis fn #name(#b: &mut #rt::Builder, #new_inputs) -> #rt::Operand {
@@ -1754,6 +1822,7 @@ pub fn randomize_with(input: TokenStream2) -> syn::Result<TokenStream2> {
     let b = bv();
     let mut cg = Cg::new(Mode::Inline);
     let body = cg.block(&block)?;
+    let order = cg.order_expr();
     match context {
         None => {
             if cg.uses_context {
@@ -1769,6 +1838,7 @@ pub fn randomize_with(input: TokenStream2) -> syn::Result<TokenStream2> {
                         #[allow(unused_braces)]
                         { #body }
                     },
+                    #order,
                 )
             })
         }
@@ -1781,6 +1851,7 @@ pub fn randomize_with(input: TokenStream2) -> syn::Result<TokenStream2> {
                         #[allow(unused_braces)]
                         { #body }
                     },
+                    #order,
                     context,
                 )
             }
@@ -1896,13 +1967,14 @@ pub fn with(input: TokenStream2) -> syn::Result<TokenStream2> {
             "`with!` has no `context`: read the caller's values as `local::x` or `{ .. }`",
         ));
     }
+    let order = cg.order_expr();
     Ok(quote! {
         #rt::FnBlocks(|#b: &mut #rt::Builder| {
             #b.inline_block(|#b| {
                 #[allow(unused_braces)]
                 { #body }
             });
-        })
+        }, #order)
     })
 }
 
@@ -2101,6 +2173,7 @@ fn rand_fn_one(
             #b.block(#rt::ConstraintName::new(#owner_str, #name), |#b| { #body });
         });
     }
+    let order = cg.order_expr();
 
     // The signature: the constraints in place of the random arguments.
     let mut sig = sig.clone();
@@ -2145,7 +2218,7 @@ fn rand_fn_one(
             };
             {
                 #[allow(unused_variables, unused_braces, clippy::all)]
-                let __rv_own = #rt::FnBlocks(|#b: &mut #rt::Builder| { #blocks });
+                let __rv_own = #rt::FnBlocks(|#b: &mut #rt::Builder| { #blocks }, #order);
                 #rt::__randomize_fn(&mut __rv_args, &(__rv_own, __rv_constraints))?;
             }
             #(#binds)*

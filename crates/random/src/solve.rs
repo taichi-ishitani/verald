@@ -40,23 +40,48 @@ pub(crate) struct Built {
 pub(crate) type Build<'a> = dyn FnMut(Phase, Option<Vec<Slot>>) -> Result<Built, RandError> + 'a;
 
 /// Solves an object's constraints, built by `build` for each phase the
-/// solving takes: with random `Vec`s (`sized`), their lengths and the
-/// scalars `solve_order` orders first (the size phase), then the elements
-/// with those given (the elements phase). Returns the values and the
-/// slots of the last phase, for writing the solution back.
+/// solving takes: with random elements (`elems`, a `Vec`'s or a
+/// fixed-size array's), first without them where `first` says so (the
+/// size phase: random `Vec`s, or a `solve_order`), for the `Vec`s'
+/// lengths and the scalars `solve_order` orders, where there are any;
+/// then with those given (the elements phase), where the elements'
+/// constraints may find no solution with the values chosen without
+/// them: drawn again then, a few times. Returns the values and the slots
+/// of the last phase, for writing the solution back.
 pub(crate) fn solve_object(
     build: &mut Build,
-    sized: bool,
+    first: bool,
     rng: &mut SplitMix64,
     new_solver: &dyn Fn(u64) -> Box<dyn SatSolver>,
     timeout: Option<Duration>,
 ) -> Result<(Vec<BigInt>, Vec<Slot>), RandError> {
-    // Sizes first, if there are random `Vec`s; the scalars `solve_order`
-    // orders are fixed with them, so that the elements' constraints read
-    // them as constants. A type without one skips the phase.
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let mut again = false;
+        let r = solve_phases(build, first, rng, new_solver, timeout, &mut again);
+        if !(again && tries < PICK_TRIES) {
+            return r;
+        }
+    }
+}
+
+/// One try of `solve_object`; `again` set where it fails for the size
+/// phase's values, which may be drawn again.
+fn solve_phases(
+    build: &mut Build,
+    first: bool,
+    rng: &mut SplitMix64,
+    new_solver: &dyn Fn(u64) -> Box<dyn SatSolver>,
+    timeout: Option<Duration>,
+    again: &mut bool,
+) -> Result<(Vec<BigInt>, Vec<Slot>), RandError> {
+    // Without the elements first, where `first` says so; the scalars
+    // `solve_order` orders are fixed there, so that the elements'
+    // constraints read them as constants.
     let mut given = None;
     let mut size_values = None;
-    let size = if sized {
+    let size = if first {
         Some(stats::time("ir size", || build(Phase::Size, None))?)
     } else {
         None
@@ -67,7 +92,7 @@ pub(crate) fn solve_object(
         slots,
         ..
     }) = size
-        && !lens.is_empty()
+        && (!lens.is_empty() || !p.order.is_empty())
     {
         let limit = BigInt::from(MAX_LEN);
         for (path, id) in &lens {
@@ -91,6 +116,7 @@ pub(crate) fn solve_object(
         size_values = Some(values);
     }
 
+    let sized = given.is_some();
     let Built {
         problem: mut p,
         slots,
@@ -103,7 +129,11 @@ pub(crate) fn solve_object(
         None => Vec::new(),
     };
     let seed = rng.next_u64();
-    let mut values = solve(&mut p, rng, &mut || new_solver(seed), timeout)?;
+    let mut values = solve(&mut p, rng, &mut || new_solver(seed), timeout).inspect_err(|e| {
+        // The values chosen without the elements left them no solution:
+        // drawn again, so that they are uniform over those that leave one.
+        *again = sized && e.kind() == super::RandErrorKind::Unsatisfiable;
+    })?;
     for (id, v) in kept {
         values[id] = v;
     }
@@ -425,6 +455,7 @@ fn solve_rest(
         paths: p.paths.clone(),
         vars: kept.iter().map(|&id| p.vars[id].clone()).collect(),
         items,
+        // The leaves a group names, left out with them.
         order: p.order.renumber(&map),
         bounded: p
             .bounded
@@ -476,15 +507,16 @@ fn renumber(it: &Item, map: &[usize]) -> Item {
 /// element (see "Loops in the IR" in `random-design.md`): its body reads
 /// its pass's leaves and constants only (not the index, for now), each of
 /// its leaves is read once in the problem (by it: no other item, other
-/// loop, other pass or `solve_order` reads it), and its passes' leaves
-/// are alike (one type and domain at each position).
+/// loop or other pass reads it), and its passes' leaves are alike (one
+/// type and domain at each position). A `solve_order` group may name its
+/// leaves: tied to nothing else, their stage, and what they are chosen
+/// with, do not change the distribution.
 fn independent_loops(p: &Problem) -> Vec<bool> {
     let mut reads: HashMap<VarId, usize> = HashMap::default();
     let mut vs = Vec::new();
     for it in &p.items {
         domain::item_vars(it, &mut vs);
     }
-    vs.extend(p.order.vars());
     for id in vs {
         *reads.entry(id).or_default() += 1;
     }

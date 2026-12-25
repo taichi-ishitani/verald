@@ -48,6 +48,14 @@ impl Builder<'_> {
         Operand::Scalar(Expr::Skip)
     }
 
+    /// `skip` for an element in the size phase, out of the way of the
+    /// scalars declared.
+    #[cold]
+    #[inline(never)]
+    fn skip_elem(&mut self) -> Operand {
+        self.skip()
+    }
+
     /// Whether `e` holds `Expr::Skip`: looked through only once an
     /// operand has been skipped.
     fn has_skip(&self, e: &Expr) -> bool {
@@ -287,16 +295,18 @@ impl<'c> Builder<'c> {
         s
     }
 
-    /// Around the elements of a `Vec`: those of a random one in the
-    /// elements phase were not declared in the size phase.
+    /// Around the elements of a `Vec` or of a fixed-size array (a `Vec`
+    /// whose length is known): those of a random one are solved in the
+    /// elements phase, not declared in the size phase (a `Vec`'s are not
+    /// reached there, its length unknown; an array's scalars are skipped).
     pub fn elems_begin(&mut self, rand: bool) {
-        if rand && self.phase == Phase::Elements {
+        if rand {
             self.in_elems += 1;
         }
     }
 
     pub fn elems_end(&mut self, rand: bool) {
-        if rand && self.phase == Phase::Elements {
+        if rand {
             self.in_elems -= 1;
         }
     }
@@ -333,6 +343,10 @@ impl<'c> Builder<'c> {
         };
         if !rand {
             return Operand::Scalar(Expr::konst_ty(v.to_bigint(), ty));
+        }
+        // An element: not declared in the size phase.
+        if self.in_elems > 0 && self.phase == Phase::Size {
+            return self.skip_elem();
         }
         let size_var = match self.given() {
             // Fixed by the size phase (ordered by `solve_order`): a
@@ -971,38 +985,62 @@ impl<'c> Builder<'c> {
     }
 
     /// `solve_order(g1, g2, ..)`: the variables of each group chosen
-    /// together, after those of the groups before it. A `Vec` only says
-    /// that its elements come after (they are solved after the sizes and
-    /// the scalars ordered), so it may be only in the last group, with
-    /// other `Vec`s; a scalar fixed already (a constant) is left out.
+    /// together, after those of the groups before it. A `Vec`, a
+    /// fixed-size array or a struct puts its elements or fields in the
+    /// group, as if each were named; a scalar fixed already (a constant) is
+    /// left out. The elements are solved in the elements phase: the size
+    /// phase orders the groups before the first holding one (an element
+    /// not declared there, or a `Vec` not sized), and leaves it and those
+    /// after it to the elements phase.
     pub fn solve_order(&mut self, groups: Vec<Vec<Operand>>) {
         if groups.len() < 2 {
             self.fail("`solve_order` takes two groups or more");
             return;
         }
-        let last = groups.len() - 1;
-        let mut stmt = Vec::with_capacity(groups.len());
-        for (i, group) in groups.into_iter().enumerate() {
-            let lists = group
-                .iter()
-                .filter(|op| matches!(op, Operand::List { .. }))
-                .count();
-            if lists > 0 && (i != last || lists != group.len()) {
-                self.fail("`solve_order` takes a `Vec` only in its last group, with `Vec`s only");
-                return;
-            }
-            let mut ids = Vec::new();
-            for op in group {
-                match op {
-                    Operand::List { .. } | Operand::Scalar(Expr::Skip | Expr::Const(..)) => {}
-                    Operand::Scalar(Expr::Var(id, _)) => ids.push(id),
-                    _ => {
-                        self.fail("`solve_order` takes random variables and `Vec`s");
-                        return;
+        // The scalars of an operand, into `ids`; whether it holds an
+        // element not declared in this phase (into `elems`), or `None`
+        // where it is not a variable.
+        fn vars(op: &Operand, ids: &mut Vec<VarId>, elems: &mut bool) -> Option<()> {
+            match op {
+                Operand::Scalar(Expr::Skip) => *elems = true,
+                Operand::Scalar(Expr::Const(..)) => {}
+                Operand::Scalar(Expr::Var(id, _)) => ids.push(*id),
+                Operand::List {
+                    elems: e, sized, ..
+                } => {
+                    *elems |= !sized;
+                    for e in e.iter() {
+                        vars(e, ids, elems)?;
                     }
                 }
+                Operand::Array(e) => {
+                    for e in e.iter() {
+                        vars(e, ids, elems)?;
+                    }
+                }
+                Operand::Struct(fields) => {
+                    for (_, f) in fields.iter() {
+                        vars(f, ids, elems)?;
+                    }
+                }
+                _ => return None,
             }
-            stmt.push(ids);
+            Some(())
+        }
+        let mut stmt = Vec::with_capacity(groups.len());
+        let mut cut = false;
+        for group in groups {
+            let (mut ids, mut elems) = (Vec::new(), false);
+            for op in &group {
+                if vars(op, &mut ids, &mut elems).is_none() {
+                    self.fail("`solve_order` takes random variables, arrays and `Vec`s");
+                    return;
+                }
+            }
+            // A group holding elements not declared now: it and those
+            // after it are left to the elements phase.
+            cut |= elems;
+            stmt.push(if cut { Vec::new() } else { ids });
         }
         self.order.push(stmt);
     }
@@ -1387,12 +1425,16 @@ impl<T> TcProbe<T> {
 }
 
 pub trait TcReal<T> {
+    fn has_order(&self) -> bool;
     fn type_blocks(&self, o: &T, b: &mut Builder);
     fn pre_randomize(&self, o: &mut T);
     fn post_randomize(&self, o: &mut T);
 }
 
 impl<T: super::TypeConstraints> TcReal<T> for TcProbe<T> {
+    fn has_order(&self) -> bool {
+        T::HAS_ORDER
+    }
     fn type_blocks(&self, o: &T, b: &mut Builder) {
         o.__type_blocks(b)
     }
@@ -1405,6 +1447,9 @@ impl<T: super::TypeConstraints> TcReal<T> for TcProbe<T> {
 }
 
 pub trait TcNone<T> {
+    fn has_order(&self) -> bool {
+        false
+    }
     fn type_blocks(&self, _o: &T, _b: &mut Builder) {}
     fn pre_randomize(&self, _o: &mut T) {}
     fn post_randomize(&self, _o: &mut T) {}

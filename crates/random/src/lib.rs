@@ -427,6 +427,14 @@ impl<T: ?Sized> Default for RandState<T> {
     }
 }
 
+impl<T: ?Sized + 'static> RandState<T> {
+    /// Whether an attached set's constraints hold a `solve_order`.
+    #[doc(hidden)]
+    pub fn __has_order(&self) -> bool {
+        self.sets.iter().any(Constraints::__has_order)
+    }
+}
+
 impl<T: ?Sized> Clone for RandState<T> {
     fn clone(&self) -> Self {
         RandState {
@@ -488,6 +496,11 @@ pub trait Constraints<T: ?Sized>: Send + Sync + 'static {
     fn __rand_off(&self, _field: &str) -> bool {
         false
     }
+    /// Whether the set's constraints hold a `solve_order`.
+    #[doc(hidden)]
+    fn __has_order(&self) -> bool {
+        false
+    }
 }
 
 /// A shared constraint set, as kept by an object.
@@ -515,6 +528,9 @@ impl<T: ?Sized + 'static> Constraints<T> for ConstraintSet<T> {
     fn __rand_off(&self, field: &str) -> bool {
         self.0.__rand_off(field)
     }
+    fn __has_order(&self) -> bool {
+        self.0.__has_order()
+    }
 }
 
 impl<T: ?Sized> Constraints<T> for () {
@@ -539,6 +555,11 @@ macro_rules! tuple_constraints {
                 let ($($n,)*) = self;
                 false $(|| $n.__rand_off(field))*
             }
+            #[allow(non_snake_case)]
+            fn __has_order(&self) -> bool {
+                let ($($n,)*) = self;
+                false $(|| $n.__has_order())*
+            }
         }
     };
 }
@@ -554,6 +575,11 @@ pub trait FnConstraints<T: ?Sized> {
     fn __fn_replaces(&self, _out: &mut Vec<ConstraintName>) {}
     #[doc(hidden)]
     fn __fn_rand_off(&self, _field: &str) -> bool {
+        false
+    }
+    /// Whether the constraints hold a `solve_order`.
+    #[doc(hidden)]
+    fn __fn_has_order(&self) -> bool {
         false
     }
 }
@@ -572,15 +598,22 @@ impl<T: ?Sized + 'static> FnConstraints<T> for ConstraintSet<T> {
     fn __fn_rand_off(&self, field: &str) -> bool {
         self.0.__rand_off(field)
     }
+    fn __fn_has_order(&self) -> bool {
+        self.0.__has_order()
+    }
 }
 
-/// Blocks built by a closure: `with!`'s, and a `#[rand_fn]` function's own.
+/// Blocks built by a closure: `with!`'s, and a `#[rand_fn]` function's
+/// own; and whether they hold a `solve_order`.
 #[doc(hidden)]
-pub struct FnBlocks<F>(pub F);
+pub struct FnBlocks<F>(pub F, pub bool);
 
 impl<T: ?Sized, F: Fn(&mut Builder)> FnConstraints<T> for FnBlocks<F> {
     fn __fn_blocks(&self, b: &mut Builder) {
         (self.0)(b)
+    }
+    fn __fn_has_order(&self) -> bool {
+        self.1
     }
 }
 
@@ -596,6 +629,9 @@ impl<T: ?Sized + 'static> FnConstraints<T> for SetRef<'_, T> {
     }
     fn __fn_rand_off(&self, field: &str) -> bool {
         self.0.__rand_off(field)
+    }
+    fn __fn_has_order(&self) -> bool {
+        self.0.__has_order()
     }
 }
 
@@ -617,6 +653,11 @@ macro_rules! tuple_fn_constraints {
                 let ($($n,)*) = self;
                 false $(|| $n.__fn_rand_off(field))*
             }
+            #[allow(non_snake_case)]
+            fn __fn_has_order(&self) -> bool {
+                let ($($n,)*) = self;
+                false $(|| $n.__fn_has_order())*
+            }
         }
     };
 }
@@ -636,10 +677,21 @@ tuple_constraints!(A, B, C, D, E, F);
 /// A value usable as a field of a `#[randomize]` struct: random values,
 /// arrays and `Vec`s of them, and `#[randomize]` structs.
 pub trait RandField {
+    /// Whether a random value of the type may hold elements (a `Vec`'s or
+    /// a fixed-size array's), solved after the size phase (true unless
+    /// known otherwise).
+    #[doc(hidden)]
+    const HAS_ELEMS: bool = true;
     /// Whether a random value of the type may hold a `Vec`, whose length
     /// the size phase solves first (true unless known otherwise).
     #[doc(hidden)]
     const HAS_LIST: bool = true;
+    /// Whether the constraints of the random objects it holds hold a
+    /// `solve_order`.
+    #[doc(hidden)]
+    fn has_order(&self) -> bool {
+        false
+    }
     #[doc(hidden)]
     fn declare(&self, b: &mut Builder, path: PathId, rand: bool, width: Option<u32>) -> Operand;
     /// Writes the solution back, visiting the random scalars and `Vec`
@@ -653,6 +705,7 @@ pub trait RandField {
 }
 
 impl<T: RandValue> RandField for T {
+    const HAS_ELEMS: bool = false;
     const HAS_LIST: bool = false;
 
     fn declare(&self, b: &mut Builder, path: PathId, rand: bool, width: Option<u32>) -> Operand {
@@ -669,16 +722,22 @@ impl<T: RandValue> RandField for T {
 impl<T: RandField, const N: usize> RandField for [T; N] {
     const HAS_LIST: bool = T::HAS_LIST;
 
+    fn has_order(&self) -> bool {
+        self.iter().any(RandField::has_order)
+    }
+
     fn declare(&self, b: &mut Builder, path: PathId, rand: bool, width: Option<u32>) -> Operand {
-        Operand::Array(std::rc::Rc::new(
-            self.iter()
-                .enumerate()
-                .map(|(i, e)| {
-                    let p = b.elem(path, i);
-                    e.declare(b, p, rand, width)
-                })
-                .collect(),
-        ))
+        b.elems_begin(rand);
+        let elems = self
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let p = b.elem(path, i);
+                e.declare(b, p, rand, width)
+            })
+            .collect();
+        b.elems_end(rand);
+        Operand::Array(std::rc::Rc::new(elems))
     }
 
     fn write_back(&mut self, sol: &Solution, rand: bool) {
@@ -697,6 +756,10 @@ impl<T: RandField, const N: usize> RandField for [T; N] {
 }
 
 impl<T: RandField + Default> RandField for Vec<T> {
+    fn has_order(&self) -> bool {
+        self.iter().any(RandField::has_order)
+    }
+
     fn declare(&self, b: &mut Builder, path: PathId, rand: bool, width: Option<u32>) -> Operand {
         let (len, n) = b.list_len(path, self.len(), rand);
         let Some(n) = n else {
@@ -753,8 +816,9 @@ pub trait RandStruct: Sized + 'static {
     type Context: 'static;
     const FIELDS: &'static [&'static str];
     const NAME: &'static str;
-    /// Whether a random field may hold a `Vec` (`RandField::HAS_LIST`):
-    /// without one, the size phase is skipped.
+    /// Whether a random field may hold elements (`RandField::HAS_ELEMS`).
+    const HAS_ELEMS: bool;
+    /// Whether a random field may hold a `Vec` (`RandField::HAS_LIST`).
     const HAS_LIST: bool;
     fn __state(&self) -> &RandState<Self>;
     fn __state_mut(&mut self) -> &mut RandState<Self>;
@@ -762,6 +826,9 @@ pub trait RandStruct: Sized + 'static {
     fn __fields(&self, b: &mut Builder, path: PathId, rand: bool) -> Operand;
     /// The type's constraints (by `#[constraints]`), if any.
     fn __type_blocks(&self, b: &mut Builder);
+    /// Whether the object's constraints (its type's and its attached
+    /// sets') or its random nested objects' hold a `solve_order`.
+    fn __has_order(&self) -> bool;
     fn __write_back(&mut self, sol: &Solution);
     /// `pre_randomize` of this object and of its random nested objects.
     fn __pre(&mut self);
@@ -771,6 +838,8 @@ pub trait RandStruct: Sized + 'static {
 /// Implemented by `#[constraints]` for the type's own constraints.
 #[doc(hidden)]
 pub trait TypeConstraints {
+    /// Whether the constraints hold a `solve_order`.
+    const HAS_ORDER: bool = false;
     fn __type_blocks(&self, b: &mut Builder);
     fn __pre_randomize(&mut self) {}
     fn __post_randomize(&mut self) {}
@@ -814,6 +883,14 @@ pub fn __declare_struct<T: RandStruct>(
     op
 }
 
+/// The constraints `randomize_with!` gives one call, and whether they
+/// hold a `solve_order`.
+#[derive(Clone, Copy)]
+struct Inline<'a> {
+    blocks: &'a dyn Fn(&mut Builder),
+    has_order: bool,
+}
+
 fn short_name(full: &str) -> &str {
     full.rsplit("::").next().unwrap_or(full)
 }
@@ -821,7 +898,7 @@ fn short_name(full: &str) -> &str {
 fn run<T: RandStruct>(
     obj: &mut T,
     extra: Option<&dyn FnConstraints<T>>,
-    inline: Option<&dyn Fn(&mut Builder)>,
+    inline: Option<Inline>,
     context: Option<&T::Context>,
 ) -> Result<(), RandError> {
     // The fields this call's constraints turn off, for this call only.
@@ -837,7 +914,7 @@ fn run<T: RandStruct>(
 fn solve_and_write<T: RandStruct>(
     obj: &mut T,
     extra: Option<&dyn FnConstraints<T>>,
-    inline: Option<&dyn Fn(&mut Builder)>,
+    inline: Option<Inline>,
     context: Option<&T::Context>,
 ) -> Result<(), RandError> {
     let context = context.map(|c| c as &dyn std::any::Any);
@@ -857,7 +934,7 @@ fn solve_and_write<T: RandStruct>(
         b.with_this(root, |b| {
             __constraints(obj, b, extra);
             if let Some(f) = inline {
-                b.inline_block(|b| f(b));
+                b.inline_block(|b| (f.blocks)(b));
             }
         });
         let lens = std::mem::take(&mut b.lens);
@@ -871,9 +948,15 @@ fn solve_and_write<T: RandStruct>(
         })
     };
 
+    // Without the elements first where a `Vec`'s lengths are solved first,
+    // or where a `solve_order` may choose scalars before the elements.
+    let first = T::HAS_LIST
+        || (T::HAS_ELEMS
+            && (obj.__has_order()
+                || extra.is_some_and(|e| e.__fn_has_order())
+                || inline.is_some_and(|f| f.has_order)));
     let mut build = |phase: Phase, given: Option<Vec<Slot>>| build(obj, phase, given);
-    let (values, slots) =
-        solve::solve_object(&mut build, T::HAS_LIST, &mut rng, &new_solver, timeout)?;
+    let (values, slots) = solve::solve_object(&mut build, first, &mut rng, &new_solver, timeout)?;
     let sol = Solution {
         values,
         slots,
@@ -915,17 +998,38 @@ pub trait Randomize: RandStruct {
     }
 
     #[doc(hidden)]
-    fn __randomize_inline(&mut self, f: &dyn Fn(&mut Builder)) -> Result<(), RandError> {
-        run(self, None, Some(f), None)
+    fn __randomize_inline(
+        &mut self,
+        f: &dyn Fn(&mut Builder),
+        has_order: bool,
+    ) -> Result<(), RandError> {
+        run(
+            self,
+            None,
+            Some(Inline {
+                blocks: f,
+                has_order,
+            }),
+            None,
+        )
     }
 
     #[doc(hidden)]
     fn __randomize_inline_in(
         &mut self,
         f: &dyn Fn(&mut Builder),
+        has_order: bool,
         context: &Self::Context,
     ) -> Result<(), RandError> {
-        run(self, None, Some(f), Some(context))
+        run(
+            self,
+            None,
+            Some(Inline {
+                blocks: f,
+                has_order,
+            }),
+            Some(context),
+        )
     }
 
     /// Attaches a constraint set, kept by the object.

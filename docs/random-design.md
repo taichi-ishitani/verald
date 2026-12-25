@@ -34,13 +34,16 @@ randomize()                             (run time)
   2. hand the solver a function that builds the IR in a phase: variables
      for the random fields, constants for the state + the type's
      constraints + the attached sets + per-call constraints
-  3. the solver decides the phases: if there are random `Vec`s, it builds
-     the IR in the size phase and solves it for the lengths and the
-     scalars (a type whose random fields hold none, as their types tell
-     (`RandField::HAS_LIST`), does not build it); then it builds the IR
-     in the elements phase with the lengths and the scalars `solve_order`
-     orders fixed, and solves it in stages, the scalars no item ties to
-     an element keeping the size phase's values
+  3. the solver decides the phases: if there are random `Vec`s, or
+     random fixed-size arrays and a `solve_order` (as the types and the
+     macro tell, without building: see "The size phase skipped by
+     type"), it builds the IR in the size phase, without the elements,
+     and solves it for the lengths and the scalars; then it builds the
+     IR in the elements phase with the lengths and the scalars
+     `solve_order` orders before the elements fixed, and solves it in
+     stages, the scalars no item ties to an element keeping the size
+     phase's values; where those values leave the elements no
+     solution, the size phase is solved again (a few times)
   4. on success: write back, commit the object's generator,
      post_randomize; on failure: return RandError, nothing changed
 ```
@@ -123,8 +126,15 @@ The macros are in `crates/random/macros/src/random.rs`.
   Instead it generates an ordinary function that takes the arguments as
   IR and returns IR, and the expansion happens when the IR is built.
   Because the parameters are IR, not Rust values, a `{ expr }` inside the
-  body cannot use them (compile error), except `#[constant]` ones. Direct recursion is detected by
-  the macro; mutual recursion by a depth limit while building the IR.
+  body cannot use them (compile error), except `#[constant]` ones.
+  Beside it, a type of its name (in the type namespace, so that a `use`
+  of the function brings it) holds whether its constraints hold a
+  `solve_order`, its own or those of the functions it calls, as a
+  `const`, which its callers read for theirs (see "The size phase
+  skipped by type"). Direct recursion is detected by the macro; mutual
+  recursion makes those `const`s a cycle, a compile error (it had been
+  caught by a depth limit while building the IR, which still guards
+  it, and failed every call).
   - Its kind follows its signature, not where it is called. A function
     returning a value has one expression as its body, after `let`s if
     any (anything else does not compile), which the call stands for: a `bool` as its truth,
@@ -228,7 +238,8 @@ The macros are in `crates/random/macros/src/random.rs`.
    variables are solved together as one problem with the rest of the
    object. A constant index outside the array is an error.
 
-The scalars `solve_order` orders are fixed with the sizes: their values
+The scalars `solve_order` orders before the elements (see
+[solve_order](#solve_order)) are fixed with the sizes: their values
 from the size phase become constants of the elements phase (and are
 written back as such). An `if` on them is then folded, and the elements
 under it become variables alone (see "Variables alone" below), solved
@@ -294,11 +305,24 @@ length]` gives that op 1 draw in 49 (one of the 49 pairs), and `[op],
   written. Untied, their stages do not change the distribution. The plan
   checks it (`order::tied`, a breadth-first search over the items for
   each pair unordered), so once per problem.
-- **A `Vec`** says only that its elements come after: they are solved
-  in the elements phase, after the sizes and the scalars ordered. So it
-  may be only in the last group of a statement, with `Vec`s only, and
-  adds nothing to the order. A scalar that is a constant (not random,
-  or fixed by the size phase) is left out of its group.
+- **Elements in a group** (of a `Vec`, of a fixed-size array, or one
+  element; a struct stands for its fields): elements are solved in the
+  elements phase, a fixed-size array as a `Vec` whose length is known
+  (its elements are not declared in the size phase either). The size
+  phase follows the groups before the first holding elements, in any
+  statement, and fixes their scalars; that group and those after it are
+  left to the elements phase, which follows them, the scalars after the
+  elements drawn there, after them. Where the values fixed leave the
+  elements no solution, the size phase is solved again (`PICK_TRIES`
+  times at most), so that the choice stays uniform over those that
+  leave one, as a group's choice drawn again does. A scalar that is a
+  constant (not random, or fixed by the size phase) is left out of its
+  group. Before, a `Vec` could be only in the last group, with `Vec`s
+  only, and a fixed-size array put its elements in the group in every
+  phase: a loop over it reading a scalar chosen first was unrolled with
+  the choice, where the scalar is now a constant to an independent
+  loop. `data & mask == data` over 8 elements of 512 bits, `mask` first
+  (wide_mask_array in the benchmark), went from 522 to 316 µs a run.
 - **A group's choice drawn again:** drawn from the box of its variables'
   ranges, and drawn again where it leaves no solution, it is uniform
   over those that leave one. Drawing the whole choice again once failed
@@ -455,9 +479,11 @@ element when the values are drawn.
   unrolling as its `unsat`.
 - **In the solver:** a loop is independent where its body reads its
   pass's leaves and constants only and each of its leaves is read once
-  in the problem (by it; not by another item, another loop, another
-  pass or `solve_order`), its passes' leaves of one type and domain
-  at each position. The rest of the problem (its other items, the
+  in the problem (by it; not by another item, another loop or another
+  pass), its passes' leaves of one type and domain at each position.
+  A `solve_order` group may name its leaves: tied to nothing else, their
+  stage, and what they are chosen with, do not change the distribution
+  (the rest's order leaves them out). The rest of the problem (its other items, the
   loops tied to it unrolled) is solved first, without the independent
   loops' leaves and its variables numbered again, so that its plan
   does not change with the loops' lengths; then each independent loop,
@@ -556,7 +582,15 @@ and dropping expressions, domains, and the SAT solver. In wide_alone,
   array of such, a nested object of such: `RandField::HAS_LIST`, which
   `#[randomize]` gives from the fields) skips it: the patterns without
   a `Vec` 20 to 40% faster (pair 2.9 µs to 2.1 µs, req 17.5 µs to
-  15.5 µs, sum 2.8 µs to 1.7 µs), the values unchanged.
+  15.5 µs, sum 2.8 µs to 1.7 µs), the values unchanged. One with
+  fixed-size arrays (`RandField::HAS_ELEMS`) builds it only where a
+  `solve_order` may choose scalars before their elements: the macro
+  knows whether each body of constraints holds one (a type's, a set's,
+  a call's, a constraint function's), and the call gathers those in
+  effect, the attached sets' and the nested objects' with them
+  (`RandStruct::__has_order`), without building. Building the size
+  phase to see whether it ordered anything had cost grid (arrays, no
+  `solve_order`) a build, 3 µs (+4%) a run.
 - **A value below a bound** (`below_big`, behind every value drawn
   from a domain) had made a `BigUint` and three vectors for each try. A
   bound of one word is now drawn and compared as a `u64`, and a wider
